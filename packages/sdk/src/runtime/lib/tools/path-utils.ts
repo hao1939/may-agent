@@ -320,8 +320,8 @@ export function checkCrossEditGuard(
   const paths = [...new Set(absolutePaths)]
     .map((path) => relative(resolve(policy?.root ?? projectRoot), path).split(sep).join("/"))
     .filter((path) => path !== ".." && !path.startsWith("../"));
-  // The policy itself is operator-owned. A file-tool grant cannot rewrite its own authority.
-  if (paths.includes("shared/file-write-policy.json")) return deny();
+  // The policy and shared model catalog are operator-owned; file-tool grants cannot rewrite them.
+  if (paths.includes("shared/file-write-policy.json") || paths.includes("shared/models.json")) return deny();
   const matches = (patterns: readonly string[]) =>
     patterns.some((pattern) => paths.some((path) => matchesGlob(path, pattern)));
   if (policy?.grants.some((grant) => grant.writers.includes(agentName) && matches(grant.paths)))

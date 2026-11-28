@@ -6,6 +6,7 @@ import {
   agentsRootForAgentDir,
   buildAgentDefinition,
   canonicalCallableName,
+  createModelRegistry,
   listRuntimeAgentDirectories,
   readFileWritePolicy,
 } from "@may-agent/sdk/runtime";
@@ -43,6 +44,7 @@ export interface LoadResult {
 
 export interface PreparedAgentGeneration extends LoadResult {
   definitions: readonly SubagentDefinition[];
+  models?: Record<string, ModelWithApiKey>;
 }
 
 export interface AgentGenerationPublication {
@@ -98,8 +100,13 @@ export async function prepareAgents(
   opts: AgentLoaderOptions,
   runtime: AgentRegistryRuntime,
 ): Promise<PreparedAgentGeneration> {
-  const { agentsRoot, projectRoot, projectsRoot, models, manager } = opts;
-  const fileWritePolicy = readFileWritePolicy(opts.definitionSharedRoot ?? opts.sharedRoot ?? resolve(opts.projectRoot, "shared"), opts.projectRoot);
+  const { agentsRoot, projectRoot, projectsRoot, manager } = opts;
+  const effectiveSharedRoot = opts.definitionSharedRoot ?? opts.sharedRoot ?? resolve(opts.projectRoot, "shared");
+  const fileWritePolicy = readFileWritePolicy(effectiveSharedRoot, opts.projectRoot);
+  const sharedModelsPath = resolve(effectiveSharedRoot, "models.json");
+  const models: Record<string, ModelWithApiKey> = existsSync(sharedModelsPath)
+    ? { ...opts.models, ...createModelRegistry(process.env, { modelsFile: sharedModelsPath }) }
+    : opts.models;
   const allErrors: ValidationError[] = [];
   const requestedNames = opts.agentNames ? new Set(opts.agentNames.map((name) => name.trim()).filter(Boolean)) : null;
   const selected = new Map<
@@ -184,6 +191,7 @@ export async function prepareAgents(
   const names = definitions.map((definition) => canonicalCallableName(definition.projectId, definition.name));
   return {
     definitions: Object.freeze(definitions),
+    ...(existsSync(sharedModelsPath) ? { models } : {}),
     added: names.filter((name) => !manager.hasAgent(name)),
     updated: names.filter((name) => manager.hasAgent(name)),
   };
@@ -210,15 +218,26 @@ export function publishAgentGeneration(
       .map((name) => [name, manager.getAgentDefinition?.(name)] as const)
       .filter((entry): entry is readonly [string, SubagentDefinition] => Boolean(entry[1])),
   );
+  const previousModels = generation.models ? { ...opts.models } : undefined;
   const nextNames = new Set(
     generation.definitions.map((definition) => canonicalCallableName(definition.projectId, definition.name)),
   );
   try {
+    if (generation.models) {
+      for (const key of Object.keys(opts.models)) {
+        if (!(key in generation.models)) delete opts.models[key];
+      }
+      Object.assign(opts.models, generation.models);
+    }
     for (const name of agentNames()) {
       if (!nextNames.has(name)) unregister(name);
     }
     for (const definition of generation.definitions) opts.manager.register(definition);
   } catch (error) {
+    if (previousModels) {
+      for (const key of Object.keys(opts.models)) delete opts.models[key];
+      Object.assign(opts.models, previousModels);
+    }
     for (const name of agentNames()) {
       if (!previous.has(name)) unregister(name);
     }
@@ -231,6 +250,10 @@ export function publishAgentGeneration(
     rollback() {
       if (settled) return;
       settled = true;
+      if (previousModels) {
+        for (const key of Object.keys(opts.models)) delete opts.models[key];
+        Object.assign(opts.models, previousModels);
+      }
       for (const name of agentNames()) {
         if (!previous.has(name)) unregister(name);
       }

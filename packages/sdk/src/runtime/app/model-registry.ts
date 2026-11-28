@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import type { ModelWithApiKey } from "../lib/manager-utils.js";
@@ -190,7 +192,164 @@ export type ModelWithFallback = ModelWithApiKey & {
 
 export type ModelRegistry = Record<string, ModelWithFallback>;
 
-export function createModelRegistry(env: NodeJS.ProcessEnv = process.env): ModelRegistry {
+export type ModelCostJson = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  tiers?: Array<{
+    inputTokensAbove: number;
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  }>;
+};
+
+export type ModelJsonEntry = {
+  id: string;
+  name?: string;
+  api?: Api;
+  baseUrl?: string;
+  reasoning?: boolean;
+  input?: Array<"text" | "image">;
+  contextWindow?: number;
+  maxTokens?: number;
+  cost?: ModelCostJson | null;
+  headers?: Record<string, string>;
+  compat?: Record<string, unknown>;
+  thinkingLevelMap?: Record<string, string | null | undefined>;
+  inputLimits?: Record<string, unknown>;
+  samplingParams?: Record<string, unknown>;
+  /** Optional configured model ID used when the primary provider credential is unavailable. */
+  fallback?: string;
+};
+
+export type ProviderJsonEntry = {
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  api?: Api;
+  headers?: Record<string, string>;
+  compat?: Record<string, unknown>;
+  models?: ModelJsonEntry[];
+};
+
+/** Pi-style declarative models.json schema (`providers.<id>.models[]`). */
+export type ModelsJsonConfig = {
+  providers: Record<string, ProviderJsonEntry>;
+};
+
+export type CreateModelRegistryOptions = {
+  /** Explicit path to a pi-style models.json file. */
+  modelsFile?: string;
+  /** Shared definition root containing optional `models.json`. */
+  sharedRoot?: string;
+};
+
+function resolveProviderEndpoint(
+  providerId: string,
+  provider: ProviderJsonEntry,
+  env: NodeJS.ProcessEnv,
+  defaultBaseUrl: string,
+  defaultApiKey: string,
+): { baseUrl: string; apiKey: string } | null {
+  const resolveToken = (raw: string | undefined, fallback: string): { value: string; fromCustomEnv?: string; missingCustomEnv?: string } => {
+    if (!raw) return { value: fallback };
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("$")) return { value: trimmed };
+    const varName = trimmed.slice(1);
+    if (varName === "MODEL_BASE_URL") return { value: defaultBaseUrl };
+    if (varName === "MODEL_API_KEY") return { value: defaultApiKey };
+    const actual = env[varName]?.trim();
+    return actual ? { value: actual, fromCustomEnv: varName } : { value: "", missingCustomEnv: varName };
+  };
+
+  const resolvedUrl = resolveToken(provider.baseUrl, defaultBaseUrl);
+  const resolvedKey = resolveToken(provider.apiKey, defaultApiKey);
+  if (resolvedUrl.missingCustomEnv || resolvedKey.missingCustomEnv) {
+    if (resolvedUrl.fromCustomEnv || resolvedKey.fromCustomEnv) {
+      const label = provider.name ?? providerId;
+      const reqVars = [provider.baseUrl, provider.apiKey]
+        .filter((v): v is string => Boolean(v?.startsWith("$")))
+        .map((v) => v.slice(1));
+      throw new Error(`${label} model configuration requires both ${reqVars.join(" and ")}`);
+    }
+    return null;
+  }
+  return { baseUrl: resolvedUrl.value, apiKey: resolvedKey.value };
+}
+
+export function applyModelsJsonConfig(
+  registry: ModelRegistry,
+  config: ModelsJsonConfig,
+  env: NodeJS.ProcessEnv,
+  defaultHeaders: Record<string, string>,
+): Array<[string, string]> {
+  const defaultBaseUrl = env.MODEL_BASE_URL || "http://localhost:4000";
+  const defaultApiKey = env.MODEL_API_KEY || "not-needed";
+  const pendingFallbacks: Array<[string, string]> = [];
+
+  if (!config || typeof config !== "object" || !config.providers || typeof config.providers !== "object") {
+    throw new Error("models.json requires a top-level 'providers' object");
+  }
+
+  for (const [providerId, provider] of Object.entries(config.providers)) {
+    if (!provider || typeof provider !== "object") continue;
+    const endpoint = resolveProviderEndpoint(providerId, provider, env, defaultBaseUrl, defaultApiKey);
+    if (!endpoint) continue;
+    const providerApi: Api = (provider.api ?? "openai-responses") as Api;
+    const providerHeaders = provider.headers ?? (providerId === "github-copilot" ? defaultHeaders : undefined);
+
+    for (const entry of provider.models ?? []) {
+      const id = entry?.id?.trim();
+      if (!id) throw new Error(`Provider '${providerId}' in models.json contains a model without a non-empty 'id'`);
+      const existing = registry[id];
+      const api = (entry.api ?? existing?.api ?? providerApi) as Api;
+      const cost =
+        entry.cost !== undefined
+          ? entry.cost === null
+            ? { input: Number.NaN, output: Number.NaN, cacheRead: Number.NaN, cacheWrite: Number.NaN }
+            : entry.cost
+          : (existing?.cost ?? { input: Number.NaN, output: Number.NaN, cacheRead: Number.NaN, cacheWrite: Number.NaN });
+      const mergedCompat = {
+        ...(existing?.compat as Record<string, unknown> | undefined),
+        ...provider.compat,
+        ...entry.compat,
+      };
+      registry[id] = {
+        ...(existing ?? {}),
+        id,
+        name: entry.name ?? existing?.name ?? id,
+        api,
+        provider: providerId as Model<Api>["provider"],
+        reasoning: entry.reasoning ?? existing?.reasoning ?? true,
+        input: entry.input ?? (existing?.input as Array<"text" | "image"> | undefined) ?? ["text", "image"],
+        contextWindow: entry.contextWindow ?? existing?.contextWindow ?? 200_000,
+        maxTokens: entry.maxTokens ?? existing?.maxTokens ?? 65_536,
+        cost,
+        ...(providerHeaders || entry.headers
+          ? { headers: { ...(providerHeaders ?? {}), ...(entry.headers ?? {}) } }
+          : {}),
+        ...(Object.keys(mergedCompat).length > 0 ? { compat: mergedCompat as Model<Api>["compat"] } : {}),
+        ...(entry.thinkingLevelMap ? { thinkingLevelMap: entry.thinkingLevelMap as never } : {}),
+        ...(entry.inputLimits ? { inputLimits: entry.inputLimits as never } : {}),
+        ...(entry.samplingParams ? { samplingParams: entry.samplingParams as never } : {}),
+        baseUrl: entry.baseUrl ? resolveProviderEndpoint(providerId, { baseUrl: entry.baseUrl }, env, defaultBaseUrl, defaultApiKey)?.baseUrl ?? endpoint.baseUrl : endpoint.baseUrl,
+        apiKey: endpoint.apiKey,
+      } as ModelWithFallback;
+      if (entry.fallback?.trim()) {
+        pendingFallbacks.push([id, entry.fallback.trim()]);
+      }
+    }
+  }
+  return pendingFallbacks;
+}
+
+export function createModelRegistry(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: CreateModelRegistryOptions,
+): ModelRegistry {
   const baseUrl = env.MODEL_BASE_URL || "http://localhost:4000";
   const apiKey = env.MODEL_API_KEY || "not-needed";
   const deepseekBaseUrl = env.DEEPSEEK_BASE_URL?.trim();
@@ -359,13 +518,32 @@ export function createModelRegistry(env: NodeJS.ProcessEnv = process.env): Model
       apiKey,
     },
   };
+  // Overlay declarative pi-style models.json when present in shared/ or MAY_MODELS_FILE
+  // so operators and Apps can add or tune models via JSON + /reload without rebuilding Host.
+  const modelsFilePath =
+    options?.modelsFile?.trim() ||
+    env.MAY_MODELS_FILE?.trim() ||
+    (options?.sharedRoot ? join(options.sharedRoot, "models.json") : undefined);
+  if (modelsFilePath && existsSync(modelsFilePath)) {
+    const parsed = JSON.parse(readFileSync(modelsFilePath, "utf8")) as ModelsJsonConfig;
+    const defaultCopilotHeaders = getBuiltinModel("github-copilot", "gpt-6.1-sol").headers ?? {};
+    const fallbacks = applyModelsJsonConfig(registry, parsed, env, defaultCopilotHeaders);
+    for (const [modelId, fallbackId] of fallbacks) {
+      const target = registry[fallbackId];
+      if (!target) {
+        throw new Error(`Model '${modelId}' in ${modelsFilePath} references unknown fallback '${fallbackId}'`);
+      }
+      registry[modelId]!.fallbackModel = target;
+    }
+  }
+
   // This configured endpoint supports the Responses strict field. Pi otherwise
   // omits it for Copilot catalog entries; omission can make optional tool fields
   // required upstream. Support lets Pi send its default strict:false without
   // rewriting schemas or changing model/tool validation.
   for (const model of Object.values(registry)) {
     if (model.api === "openai-responses") {
-      model.compat = { ...model.compat, supportsStrictMode: true };
+      model.compat = { supportsStrictMode: true, ...model.compat };
     }
   }
   return registry;

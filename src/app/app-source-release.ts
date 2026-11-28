@@ -200,6 +200,7 @@ function assertCommittedDefinitionSource(projectRoot: string, commit: string, re
     "agents",
     "shared/common-sense.md",
     "shared/file-write-policy.json",
+    "shared/models.json",
     "shared/skills",
     "shared/tools",
     ...trackedNames.map((name) => `projects/${name}`),
@@ -252,6 +253,7 @@ function assertCommittedDefinitionSource(projectRoot: string, commit: string, re
         path.startsWith("shared/tools/") ||
         path === "shared/common-sense.md" ||
         path === "shared/file-write-policy.json" ||
+        path === "shared/models.json" ||
         skillRoots.some((root) => resolve(canonicalProjectRoot, path).startsWith(`${root}${sep}`))
       ) {
         return true;
@@ -278,6 +280,7 @@ function extractCommittedDefinitions(projectRoot: string, commit: string, stageR
     .filter((name) => name.endsWith(".app"))
     .sort();
   const sharedPolicy = execFileSync("git", ["-C", projectRoot, "ls-tree", "--name-only", commit, "--", "shared/file-write-policy.json"], { encoding: "utf8" }).trim();
+  const sharedModels = execFileSync("git", ["-C", projectRoot, "ls-tree", "--name-only", commit, "--", "shared/models.json"], { encoding: "utf8" }).trim();
   const globalAgents = execFileSync("git", ["-C", projectRoot, "ls-tree", "--name-only", commit, "--", "agents"], { encoding: "utf8" }).trim();
   const archivePath = join(stageRoot, ".apps.tar");
   const archiveFd = openSync(archivePath, "w");
@@ -297,6 +300,7 @@ function extractCommittedDefinitions(projectRoot: string, commit: string, stageR
         "shared/skills",
         ...(sharedTools ? [sharedTools] : []),
         ...(sharedPolicy ? [sharedPolicy] : []),
+        ...(sharedModels ? [sharedModels] : []),
         ...trackedNames.map((name) => `projects/${name}`),
       ],
       { stdio: ["ignore", archiveFd, "pipe"] },
@@ -354,6 +358,8 @@ function copyFilesystemDefinitions(projectRoot: string, stageRoot: string): void
   else writeFileSync(join(targetSharedRoot, "common-sense.md"), "", "utf8");
   const policy = join(sourceSharedRoot, "file-write-policy.json");
   if (existsSync(policy)) cpSync(policy, join(targetSharedRoot, "file-write-policy.json"));
+  const modelsJson = join(sourceSharedRoot, "models.json");
+  if (existsSync(modelsJson)) cpSync(modelsJson, join(targetSharedRoot, "models.json"));
   for (const directory of ["skills", "tools"]) {
     const source = join(sourceSharedRoot, directory);
     if (existsSync(source)) {

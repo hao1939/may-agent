@@ -161,7 +161,12 @@ if (EMIT_MODE) {
 
 if (taskWorkerMode) {
   try {
-    const models = createModelRegistry();
+    const parsedSource = appArgs.taskWorkerSource
+      ? parseTaskWorkerDefinitionSource(appArgs.taskWorkerSource)
+      : undefined;
+    const models = createModelRegistry(process.env, {
+      sharedRoot: parsedSource?.sharedRoot ?? ROOTS.sharedRoot,
+    });
     const workerInput = {
       roots: {
         projectRoot: PROJECT_ROOT,
@@ -170,9 +175,7 @@ if (taskWorkerMode) {
         persistDir: PERSIST_DIR,
       },
       models,
-      ...(appArgs.taskWorkerSource
-        ? { definitionSource: parseTaskWorkerDefinitionSource(appArgs.taskWorkerSource) }
-        : {}),
+      ...(parsedSource ? { definitionSource: parsedSource } : {}),
     };
     if (appArgs.taskAdmissionWorker) {
       await runTaskAdmissionWorker({
@@ -198,7 +201,7 @@ if (taskWorkerMode) {
 
 // ── Models ──────────────────────────────────────────────────────────────
 
-const models = createModelRegistry();
+const models = createModelRegistry(process.env, { sharedRoot: ROOTS.sharedRoot });
 const PROCESS_START_TIME = Date.now();
 const writeIdentity = createIdentityWriter({ persistDir: PERSIST_DIR, instanceLabel: INSTANCE_LABEL });
 

@@ -376,4 +376,51 @@ describe("agent registry loader", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("hot-reloads brand-new models from captured shared/models.json and restores on rollback", async () => {
+    const root = tempRoot();
+    try {
+      const agentsRoot = join(root, "agents");
+      const agentDir = join(agentsRoot, "solo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(root, "shared"), { recursive: true });
+      mkdirSync(join(root, "projects"), { recursive: true });
+      writeFileSync(join(agentDir, "agent.json"), makeAgentJson("solo", "gemini-4-custom"));
+      writeFileSync(
+        join(root, "shared", "models.json"),
+        JSON.stringify({
+          providers: {
+            "github-copilot": {
+              baseUrl: "http://gateway:4000",
+              apiKey: "gw-key",
+              api: "openai-responses",
+              models: [{ id: "gemini-4-custom", contextWindow: 1_000_000, maxTokens: 65_536 }],
+            },
+          },
+        }),
+      );
+      const opts = makeOpts(root, agentsRoot, join(root, "projects"));
+      expect(opts.models["gemini-4-custom"]).toBeUndefined();
+
+      const release = new DefinitionSourceReleaseStore(root, opts.persistDir).stage();
+      const generation = await prepareAgents(
+        {
+          ...opts,
+          agentsRoot: release.agentsRoot,
+          projectsRoot: release.projectsRoot,
+          sharedRoot: release.sharedRoot,
+          definitionSharedRoot: release.sharedRoot,
+        },
+        makeRuntime(),
+      );
+      const publication = publishAgentGeneration(opts, makeRuntime(), generation);
+      expect(opts.models["gemini-4-custom"]?.id).toBe("gemini-4-custom");
+      expect(opts.manager.agentNames()).toEqual(["global/solo"]);
+
+      publication.rollback();
+      expect(opts.models["gemini-4-custom"]).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

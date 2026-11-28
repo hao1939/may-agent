@@ -2335,7 +2335,9 @@ export async function run<TInput = unknown>(
     : stateDir
       ? join(stateDir, "output")
       : mkdtempSync(join(tmpdir(), "may-run-"));
-  const models = options.models ? { ...createModelRegistry(), ...options.models } : createModelRegistry();
+  const models = options.models
+    ? { ...createModelRegistry(process.env, { sharedRoot }), ...options.models }
+    : createModelRegistry(process.env, { sharedRoot });
 
   const callerOwner = rawTarget.slice(0, rawTarget.indexOf("/"));
   const attemptNumber = persistedState ? persistedState.attemptNumber + 1 : (options.attemptNumber ?? 1);

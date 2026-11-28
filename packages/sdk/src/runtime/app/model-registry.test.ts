@@ -205,4 +205,58 @@ describe("model registry", () => {
       }
     }
   });
+
+  it("loads declarative pi-style shared/models.json without Host code changes", async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const sharedRoot = mkdtempSync(join(tmpdir(), "may-models-json-"));
+    try {
+      writeFileSync(
+        join(sharedRoot, "models.json"),
+        JSON.stringify({
+          providers: {
+            "github-copilot": {
+              baseUrl: "$MODEL_BASE_URL",
+              apiKey: "$MODEL_API_KEY",
+              api: "openai-responses",
+              compat: { supportsStrictMode: true },
+              models: [
+                {
+                  id: "gpt-6.3-future",
+                  name: "GPT-6.3 Future",
+                  contextWindow: 400_000,
+                  maxTokens: 128_000,
+                  cost: { input: 1.5, output: 8, cacheRead: 0.1, cacheWrite: 2 },
+                  fallback: "claude-opus-5",
+                },
+                {
+                  id: "unpriced-experimental",
+                  contextWindow: 200_000,
+                },
+              ],
+            },
+          },
+        }),
+      );
+      const registry = createModelRegistry(
+        { MODEL_BASE_URL: "http://gateway:4000", MODEL_API_KEY: "gw-key" },
+        { sharedRoot },
+      );
+      expect(registry["gpt-6.3-future"]).toMatchObject({
+        id: "gpt-6.3-future",
+        name: "GPT-6.3 Future",
+        api: "openai-responses",
+        baseUrl: "http://gateway:4000",
+        apiKey: "gw-key",
+        contextWindow: 400_000,
+        maxTokens: 128_000,
+        compat: { supportsStrictMode: true },
+      });
+      expect(registry["gpt-6.3-future"]?.fallbackModel).toBe(registry["claude-opus-5"]);
+      expect(Number.isNaN(registry["unpriced-experimental"]?.cost.input)).toBe(true);
+    } finally {
+      rmSync(sharedRoot, { recursive: true, force: true });
+    }
+  });
 });
