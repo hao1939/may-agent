@@ -165,6 +165,22 @@ function validateRelease(root: string): DefinitionSourceRelease {
   ) {
     throw new Error(`Definition source release contains no shared prompt/skills source: ${sharedRoot}`);
   }
+  const capturedModels = join(sharedRoot, "models.json");
+  const modelsStat = lstatSync(capturedModels, { throwIfNoEntry: false });
+  if (modelsStat) {
+    const canonicalRoot = realpathSync(root);
+    let resolvedModels = "";
+    try {
+      resolvedModels = realpathSync(capturedModels);
+    } catch (error) {
+      throw new Error(
+        `Invalid shared/models.json in captured App source: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (resolvedModels !== canonicalRoot && !resolvedModels.startsWith(`${canonicalRoot}${sep}`)) {
+      throw new Error(`Invalid shared/models.json in captured App source: ${resolvedModels} escapes ${canonicalRoot}`);
+    }
+  }
   validateCapturedSkillRoots(root);
   return Object.freeze({
     id: parsed.id,

@@ -117,11 +117,22 @@ export async function prepareAgents(
   const baseModels = getStableBaseModels(opts.models);
   const hasReleaseModelsFile = existsSync(resolve(effectiveSharedRoot, "models.json"));
   const hasCustomBaseModels = Object.keys(baseModels).length > 0;
-  const models: Record<string, ModelWithApiKey> =
-    hasReleaseModelsFile || !hasCustomBaseModels
-      ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
-      : { ...baseModels };
   const allErrors: ValidationError[] = [];
+  let models: Record<string, ModelWithApiKey>;
+  try {
+    models =
+      hasReleaseModelsFile || !hasCustomBaseModels
+        ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
+        : { ...baseModels };
+  } catch (error) {
+    allErrors.push({
+      agent: "shared/models.json",
+      field: "models",
+      message: error instanceof Error ? error.message : String(error),
+    });
+    reportInvalidGeneration(opts.bus, allErrors);
+    throw new Error(`Agent generation validation failed:\n${validationReport(allErrors)}`);
+  }
   const requestedNames = opts.agentNames ? new Set(opts.agentNames.map((name) => name.trim()).filter(Boolean)) : null;
   const selected = new Map<
     string,
