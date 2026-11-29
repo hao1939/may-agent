@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { invalidateRuntimeModuleCache } from "@may-agent/sdk/runtime";
+import { createModelRegistry, invalidateRuntimeModuleCache } from "@may-agent/sdk/runtime";
 import { DefinitionSourceReleaseStore } from "../app-source-release.js";
 import {
   loadAgents,
@@ -372,6 +372,165 @@ describe("agent registry loader", () => {
       publication.rollback();
       expect(opts.manager.agentNames()).toEqual(["global/old"]);
       expect(opts.manager.getAgentDefinition("global/old")).toBe(previous);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("hot-reloads brand-new models from captured shared/models.json and restores on rollback", async () => {
+    const root = tempRoot();
+    try {
+      const agentsRoot = join(root, "agents");
+      const agentDir = join(agentsRoot, "solo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(root, "shared"), { recursive: true });
+      mkdirSync(join(root, "projects"), { recursive: true });
+      writeFileSync(join(agentDir, "agent.json"), makeAgentJson("solo", "gemini-4-custom"));
+      writeFileSync(
+        join(root, "shared", "models.json"),
+        JSON.stringify({
+          providers: {
+            "github-copilot": {
+              baseUrl: "http://gateway:4000",
+              apiKey: "gw-key",
+              api: "openai-responses",
+              models: [{ id: "gemini-4-custom", contextWindow: 1_000_000, maxTokens: 65_536 }],
+            },
+          },
+        }),
+      );
+      const opts = makeOpts(root, agentsRoot, join(root, "projects"));
+      expect(opts.models["gemini-4-custom"]).toBeUndefined();
+
+      const release = new DefinitionSourceReleaseStore(root, opts.persistDir).stage();
+      const generation = await prepareAgents(
+        {
+          ...opts,
+          agentsRoot: release.agentsRoot,
+          projectsRoot: release.projectsRoot,
+          sharedRoot: release.sharedRoot,
+          definitionSharedRoot: release.sharedRoot,
+        },
+        makeRuntime(),
+      );
+      const publication = publishAgentGeneration(opts, makeRuntime(), generation);
+      expect(opts.models["gemini-4-custom"]?.id).toBe("gemini-4-custom");
+      expect(opts.manager.agentNames()).toEqual(["global/solo"]);
+
+      publication.rollback();
+      expect(opts.models["gemini-4-custom"]).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("evicts removed models on entry deletion and file deletion, and preserves pre-v7 releases despite dirty working-tree models.json", async () => {
+    const root = tempRoot();
+    try {
+      const agentsRoot = join(root, "agents");
+      const agentDir = join(agentsRoot, "solo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(root, "shared"), { recursive: true });
+      mkdirSync(join(root, "projects"), { recursive: true });
+      writeFileSync(join(agentDir, "agent.json"), makeAgentJson("solo", "model-keep"));
+      writeFileSync(
+        join(root, "shared", "models.json"),
+        JSON.stringify({
+          providers: {
+            "github-copilot": {
+              models: [{ id: "model-keep" }, { id: "model-temp" }],
+            },
+          },
+        }),
+      );
+
+      // Start with a populated initial model map (including gpt-5.4) to verify enabled:false also removes initial entries
+      const opts = {
+        ...makeOpts(root, agentsRoot, join(root, "projects")),
+        models: createModelRegistry({ MODEL_BASE_URL: "http://local-gw:4000", MODEL_API_KEY: "gw-key" }),
+      };
+      const store = new DefinitionSourceReleaseStore(root, opts.persistDir);
+
+      // 1. Publish generation with model-keep + model-temp
+      const rel1 = store.stage();
+      const gen1 = await prepareAgents(
+        { ...opts, agentsRoot: rel1.agentsRoot, projectsRoot: rel1.projectsRoot, sharedRoot: rel1.sharedRoot, definitionSharedRoot: rel1.sharedRoot },
+        makeRuntime(),
+      );
+      publishAgentGeneration(opts, makeRuntime(), gen1).finalize();
+      expect(opts.models["model-keep"]?.id).toBe("model-keep");
+      expect(opts.models["model-temp"]?.id).toBe("model-temp");
+
+      // 2. Delete model-temp and disable built-in gpt-5.4 via enabled:false -> both must be absent
+      writeFileSync(
+        join(root, "shared", "models.json"),
+        JSON.stringify({
+          providers: {
+            "github-copilot": {
+              models: [{ id: "model-keep" }, { id: "gpt-5.4", enabled: false }],
+            },
+          },
+        }),
+      );
+      const rel2 = store.stage();
+      const gen2 = await prepareAgents(
+        { ...opts, agentsRoot: rel2.agentsRoot, projectsRoot: rel2.projectsRoot, sharedRoot: rel2.sharedRoot, definitionSharedRoot: rel2.sharedRoot },
+        makeRuntime(),
+      );
+      publishAgentGeneration(opts, makeRuntime(), gen2).finalize();
+      expect(opts.models["model-keep"]?.id).toBe("model-keep");
+      expect(opts.models["model-temp"]).toBeUndefined();
+      expect(opts.models["gpt-5.4"]).toBeUndefined();
+
+      // 3. Delete models.json completely -> custom model-keep is evicted while built-in defaults (including gpt-5.4) return
+      rmSync(join(root, "shared", "models.json"));
+      rmSync(agentDir, { recursive: true, force: true });
+      const rel3 = store.stage();
+      const gen3 = await prepareAgents(
+        { ...opts, agentsRoot: rel3.agentsRoot, projectsRoot: rel3.projectsRoot, sharedRoot: rel3.sharedRoot, definitionSharedRoot: rel3.sharedRoot },
+        makeRuntime(),
+      );
+      publishAgentGeneration(opts, makeRuntime(), gen3).finalize();
+      expect(opts.models["model-keep"]).toBeUndefined();
+      expect(opts.models["gpt-5.4"]?.id).toBe("gpt-5.4");
+      expect(opts.models["claude-opus-5"]?.id).toBe("claude-opus-5");
+
+      // 4. Pre-v7 accepted release compatibility even when working-tree shared/models.json is malformed/dirty!
+      const preV7Root = join(opts.persistDir, "releases", "app-definitions", "legacy-definitions-v6");
+      mkdirSync(join(preV7Root, "agents", "legacy-worker"), { recursive: true });
+      mkdirSync(join(preV7Root, "shared", "skills"), { recursive: true });
+      mkdirSync(join(preV7Root, "projects"), { recursive: true });
+      writeFileSync(join(preV7Root, "shared", "common-sense.md"), "");
+      writeFileSync(
+        join(preV7Root, "release.json"),
+        JSON.stringify({ version: 3, id: "legacy-definitions-v6" }),
+      );
+      writeFileSync(
+        join(preV7Root, "agents", "legacy-worker", "agent.json"),
+        makeAgentJson("legacy-worker", "claude-opus-4-6"),
+      );
+      // Corrupt mutable working-tree shared/models.json AND set conflicting MAY_MODELS_FILE!
+      writeFileSync(join(root, "shared", "models.json"), "{ broken-unaccepted-json");
+      const prevEnvModelsFile = process.env.MAY_MODELS_FILE;
+      process.env.MAY_MODELS_FILE = join(root, "shared", "models.json");
+      try {
+        const preV7Gen = await prepareAgents(
+          {
+            ...opts,
+            agentsRoot: join(preV7Root, "agents"),
+            projectsRoot: join(preV7Root, "projects"),
+            sharedRoot: join(root, "shared"),
+            definitionSharedRoot: join(preV7Root, "shared"),
+          },
+          makeRuntime(),
+        );
+        publishAgentGeneration(opts, makeRuntime(), preV7Gen).finalize();
+        expect(opts.manager.agentNames()).toEqual(["global/legacy-worker"]);
+        expect(opts.models["claude-opus-4-6"]?.id).toBe("claude-opus-4-6");
+      } finally {
+        if (prevEnvModelsFile === undefined) delete process.env.MAY_MODELS_FILE;
+        else process.env.MAY_MODELS_FILE = prevEnvModelsFile;
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
