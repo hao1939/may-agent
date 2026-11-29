@@ -43,7 +43,8 @@ const fallbackTestModel = {
   api: "anthropic-messages",
   provider: "anthropic",
   id: "claude-opus-5",
-} as Model<any>;
+  apiKey: "fallback-test-key",
+} as Model<any> & { apiKey: string };
 
 const streamTestModel = {
   api: "openai-responses",
@@ -129,7 +130,7 @@ describe("GitHub Copilot IDE token recovery", () => {
     expect(calls[0]?.context).toBe(context);
     expect(calls[1]?.context).toBe(context);
     expect(calls[0]?.options).toBe(options);
-    expect(calls[1]?.options).toBe(options);
+    expect(calls[1]?.options).toEqual({ apiKey: "fallback-test-key" });
     expect(context.messages).toBe(originalMessages);
     expect(context.messages).toHaveLength(2);
     expect(getCurrentSystemPrompt(context.messages)).toBe("Keep the current instructions");
