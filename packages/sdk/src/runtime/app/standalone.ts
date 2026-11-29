@@ -2329,13 +2329,15 @@ export async function run<TInput = unknown>(
   const agentsRoot = resolve(options.agentsRoot ?? globalAgentsRoot);
 
   const sharedRoot = resolve(options.sharedRoot ?? join(projectRoot, "shared"));
+  const models = options.models
+    ? { ...createModelRegistry(process.env, { sharedRoot }), ...options.models }
+    : createModelRegistry(process.env, { sharedRoot });
   const ownsTempOutputRoot = !options.outputRoot && !stateDir;
   const outputRoot = options.outputRoot
     ? resolve(options.outputRoot)
     : stateDir
       ? join(stateDir, "output")
       : mkdtempSync(join(tmpdir(), "may-run-"));
-  const models = options.models ? { ...createModelRegistry(), ...options.models } : createModelRegistry();
 
   const callerOwner = rawTarget.slice(0, rawTarget.indexOf("/"));
   const attemptNumber = persistedState ? persistedState.attemptNumber + 1 : (options.attemptNumber ?? 1);

@@ -117,7 +117,7 @@ function computeTokensWithScale(
   const isModelMessage = (message: AgentMessage): message is Message =>
     message.role === "system" ||
     message.role === "user" ||
-    message.role === "assistant" ||
+    (message.role === "assistant" && Boolean((message as Partial<AssistantMessage>).usage)) ||
     message.role === "toolResult";
   const modelMessages = messages.filter(isModelMessage);
   const estimate = estimateContextTokens(modelMessages);
@@ -389,9 +389,17 @@ function trimKeptToolResults(messages: readonly AgentMessage[]): AgentMessage[] 
   });
 }
 
-export function createCompactionTransform(model: Model<any>, options: CompactionOptions = {}) {
+export function createCompactionTransform(
+  model: Model<any> & { fallbackModel?: Model<any> },
+  options: CompactionOptions = {},
+) {
   const threshold = options.threshold ?? DEFAULT_THRESHOLD;
   const keepRatio = options.keepRatio ?? DEFAULT_KEEP_RATIO;
+  const fallbackWindow = model.fallbackModel?.contextWindow;
+  const effectiveContextWindow =
+    typeof fallbackWindow === "number" && Number.isFinite(fallbackWindow) && fallbackWindow > 0
+      ? Math.min(model.contextWindow, fallbackWindow)
+      : model.contextWindow;
   let compactionCount = 0;
   let stickyUsageScale = 1;
 
@@ -401,7 +409,7 @@ export function createCompactionTransform(model: Model<any>, options: Compaction
     const measured = computeTokensWithScale(messages, stickyUsageScale);
     stickyUsageScale = measured.scale;
     const tokensBefore = measured.tokens;
-    if (tokensBefore < model.contextWindow * threshold) return messages;
+    if (tokensBefore < effectiveContextWindow * threshold) return messages;
 
     // Pi stores instructions and tool declarations in system messages. Replay
     // those exactly; only conversation history may become a lossy summary.
@@ -417,7 +425,7 @@ export function createCompactionTransform(model: Model<any>, options: Compaction
     const summary = buildSummary(compacted, previousSummary);
     let result = [...(baseline ? [baseline] : []), textMessage(summary), ...kept];
     let tokensAfter = estimateTokens(result, stickyUsageScale);
-    if (tokensAfter > model.contextWindow * 0.5) {
+    if (tokensAfter > effectiveContextWindow * 0.5) {
       result = [...(baseline ? [baseline] : []), textMessage(summary), ...trimKeptToolResults(kept)];
       tokensAfter = estimateTokens(result, stickyUsageScale);
     }
@@ -992,7 +1000,8 @@ const GITHUB_COPILOT_IDE_TOKEN_EXPIRED_PATTERN =
   /Github_copilotException\s*-\s*IDE token expired:\s*unauthorized:\s*token expired/i;
 
 type ModelWithDeclaredFallback = Parameters<StreamFunction>[0] & {
-  fallbackModel?: Parameters<StreamFunction>[0];
+  apiKey?: string;
+  fallbackModel?: Parameters<StreamFunction>[0] & { apiKey?: string };
 };
 
 export function isGithubCopilotIdeTokenExpired(message: AssistantMessage): boolean {
@@ -1027,10 +1036,30 @@ function streamFailureMessage(model: Parameters<StreamFunction>[0], error: unkno
 
 type SimpleStreamFunction = StreamFunction<Api, SimpleStreamOptions>;
 
+function estimateFullRequestInputTokens(
+  context: Parameters<SimpleStreamFunction>[1],
+  rewrittenScale?: number,
+): number {
+  const messages = Array.isArray(context.messages) ? (context.messages as unknown as AgentMessage[]) : [];
+  const rawCtx = context as { systemPrompt?: unknown; tools?: unknown };
+  const sysChars = typeof rawCtx.systemPrompt === "string" ? rawCtx.systemPrompt.length : 0;
+  const toolChars = Array.isArray(rawCtx.tools) && rawCtx.tools.length > 0 ? JSON.stringify(rawCtx.tools).length : 0;
+  const sysToolTokens = Math.ceil((sysChars + toolChars) / 3);
+  if (rewrittenScale !== undefined) {
+    return Math.ceil((estimateTranscriptTokens(messages) + sysToolTokens) * rewrittenScale);
+  }
+  const measured = computeTokensWithScale(messages);
+  return Math.max(
+    measured.tokens,
+    Math.ceil((estimateTranscriptTokens(messages) + sysToolTokens) * measured.scale),
+  );
+}
+
 /**
- * Switch once to a model's independent fallback when GitHub Copilot immediately
- * reports its IDE credential expired. The caller's context and options objects are
- * reused unchanged, preserving transcript/session ownership across the provider hop.
+ * Switch once to a model's same-gateway fallback when GitHub Copilot immediately
+ * reports its IDE credential expired. Compacts context to fit the fallback window
+ * and aborts cleanly if uncompactable input (including instructions/tools/last message)
+ * still exceeds the fallback model's contextWindow.
  */
 export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction): SimpleStreamFunction {
   return (model, context, options) => {
@@ -1047,7 +1076,64 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
           primary.fallbackModel &&
           isGithubCopilotIdeTokenExpired(event.error)
         ) {
-          const fallbackResponse = stream(primary.fallbackModel, context, options);
+          const primaryBaseUrl = typeof primary.baseUrl === "string" ? primary.baseUrl.trim() : "";
+          const fallbackBaseUrl =
+            typeof primary.fallbackModel.baseUrl === "string" ? primary.fallbackModel.baseUrl.trim() : "";
+          const declaredPrimaryKey = typeof primary.apiKey === "string" ? primary.apiKey.trim() : "";
+          const fallbackKey =
+            typeof primary.fallbackModel.apiKey === "string" ? primary.fallbackModel.apiKey.trim() : "";
+          const optionKey = options?.apiKey !== undefined ? options.apiKey.trim() : undefined;
+          if (
+            !primaryBaseUrl ||
+            !fallbackBaseUrl ||
+            primaryBaseUrl !== fallbackBaseUrl ||
+            !declaredPrimaryKey ||
+            !fallbackKey ||
+            declaredPrimaryKey !== fallbackKey ||
+            (optionKey !== undefined && optionKey !== fallbackKey)
+          ) {
+            const credErr = streamFailureMessage(
+              primary,
+              new Error(
+                "Copilot IDE token recovery aborted: fallback route must share an explicit endpoint and verified streaming credential",
+              ),
+            );
+            recovered.push({ type: "error", reason: "error", error: credErr });
+            recovered.end(credErr);
+            return;
+          }
+
+          let fallbackContext = context;
+          const fbWindow = primary.fallbackModel.contextWindow;
+          if (typeof fbWindow === "number" && Number.isFinite(fbWindow) && fbWindow > 0) {
+            let rewrittenScale: number | undefined;
+            if (Array.isArray(context.messages)) {
+              const origMessages = context.messages as unknown as AgentMessage[];
+              const preCompaction = computeTokensWithScale(origMessages);
+              const compacted = await createCompactionTransform(primary.fallbackModel)(origMessages);
+              if (compacted !== origMessages) {
+                rewrittenScale = preCompaction.scale;
+                fallbackContext = {
+                  ...context,
+                  messages: compacted as unknown as typeof context.messages,
+                };
+              }
+            }
+            const totalInputTokens = estimateFullRequestInputTokens(fallbackContext, rewrittenScale);
+            if (totalInputTokens > fbWindow) {
+              const budgetErr = streamFailureMessage(
+                primary.fallbackModel,
+                new Error(
+                  `Copilot IDE token recovery aborted: fallback input (${totalInputTokens} estimated tokens) exceeds ${primary.fallbackModel.id} context window (${fbWindow})`,
+                ),
+              );
+              recovered.push({ type: "error", reason: "error", error: budgetErr });
+              recovered.end(budgetErr);
+              return;
+            }
+          }
+
+          const fallbackResponse = stream(primary.fallbackModel, fallbackContext, options);
           for await (const fallbackEvent of fallbackResponse) {
             recovered.push(fallbackEvent as AssistantMessageEvent);
           }
@@ -1059,6 +1145,7 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
     })().catch((error) => {
       const failure = streamFailureMessage(model, error);
       recovered.push({ type: "error", reason: "error", error: failure });
+      recovered.end(failure);
     });
     return recovered;
   };

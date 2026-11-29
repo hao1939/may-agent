@@ -6,6 +6,7 @@ import {
   agentsRootForAgentDir,
   buildAgentDefinition,
   canonicalCallableName,
+  createModelRegistry,
   listRuntimeAgentDirectories,
   readFileWritePolicy,
 } from "@may-agent/sdk/runtime";
@@ -14,6 +15,17 @@ import type { AppRegistry } from "../core/apps/registry.js";
 import type { EventBus } from "../core/events/bus.js";
 import { readAgentConfigFile, validateAgentConfig, type AgentConfig, type ValidationError } from "@may-agent/sdk/runtime";
 import { buildTools } from "./toolset-loader.js";
+
+const baseModelsByTarget = new WeakMap<object, Record<string, ModelWithApiKey>>();
+
+function getStableBaseModels(target: Record<string, ModelWithApiKey>): Record<string, ModelWithApiKey> {
+  let base = baseModelsByTarget.get(target);
+  if (!base) {
+    base = { ...target };
+    baseModelsByTarget.set(target, base);
+  }
+  return base;
+}
 
 export interface AgentLoaderOptions {
   /** Published App addresses; discovery does not depend on Task scheduling. */
@@ -43,6 +55,7 @@ export interface LoadResult {
 
 export interface PreparedAgentGeneration extends LoadResult {
   definitions: readonly SubagentDefinition[];
+  models?: Record<string, ModelWithApiKey>;
 }
 
 export interface AgentGenerationPublication {
@@ -98,9 +111,28 @@ export async function prepareAgents(
   opts: AgentLoaderOptions,
   runtime: AgentRegistryRuntime,
 ): Promise<PreparedAgentGeneration> {
-  const { agentsRoot, projectRoot, projectsRoot, models, manager } = opts;
-  const fileWritePolicy = readFileWritePolicy(opts.definitionSharedRoot ?? opts.sharedRoot ?? resolve(opts.projectRoot, "shared"), opts.projectRoot);
+  const { agentsRoot, projectRoot, projectsRoot, manager } = opts;
+  const effectiveSharedRoot = opts.definitionSharedRoot ?? opts.sharedRoot ?? resolve(opts.projectRoot, "shared");
+  const fileWritePolicy = readFileWritePolicy(effectiveSharedRoot, opts.projectRoot);
+  const baseModels = getStableBaseModels(opts.models);
+  const hasReleaseModelsFile = existsSync(resolve(effectiveSharedRoot, "models.json"));
+  const hasCustomBaseModels = Object.keys(baseModels).length > 0;
   const allErrors: ValidationError[] = [];
+  let models: Record<string, ModelWithApiKey>;
+  try {
+    models =
+      hasReleaseModelsFile || !hasCustomBaseModels
+        ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
+        : { ...baseModels };
+  } catch (error) {
+    allErrors.push({
+      agent: "shared/models.json",
+      field: "models",
+      message: error instanceof Error ? error.message : String(error),
+    });
+    reportInvalidGeneration(opts.bus, allErrors);
+    throw new Error(`Agent generation validation failed:\n${validationReport(allErrors)}`);
+  }
   const requestedNames = opts.agentNames ? new Set(opts.agentNames.map((name) => name.trim()).filter(Boolean)) : null;
   const selected = new Map<
     string,
@@ -184,6 +216,7 @@ export async function prepareAgents(
   const names = definitions.map((definition) => canonicalCallableName(definition.projectId, definition.name));
   return {
     definitions: Object.freeze(definitions),
+    models,
     added: names.filter((name) => !manager.hasAgent(name)),
     updated: names.filter((name) => manager.hasAgent(name)),
   };
@@ -210,15 +243,26 @@ export function publishAgentGeneration(
       .map((name) => [name, manager.getAgentDefinition?.(name)] as const)
       .filter((entry): entry is readonly [string, SubagentDefinition] => Boolean(entry[1])),
   );
+  const previousModels = generation.models ? { ...opts.models } : undefined;
   const nextNames = new Set(
     generation.definitions.map((definition) => canonicalCallableName(definition.projectId, definition.name)),
   );
   try {
+    if (generation.models) {
+      for (const key of Object.keys(opts.models)) {
+        if (!(key in generation.models)) delete opts.models[key];
+      }
+      Object.assign(opts.models, generation.models);
+    }
     for (const name of agentNames()) {
       if (!nextNames.has(name)) unregister(name);
     }
     for (const definition of generation.definitions) opts.manager.register(definition);
   } catch (error) {
+    if (previousModels) {
+      for (const key of Object.keys(opts.models)) delete opts.models[key];
+      Object.assign(opts.models, previousModels);
+    }
     for (const name of agentNames()) {
       if (!previous.has(name)) unregister(name);
     }
@@ -231,6 +275,10 @@ export function publishAgentGeneration(
     rollback() {
       if (settled) return;
       settled = true;
+      if (previousModels) {
+        for (const key of Object.keys(opts.models)) delete opts.models[key];
+        Object.assign(opts.models, previousModels);
+      }
       for (const name of agentNames()) {
         if (!previous.has(name)) unregister(name);
       }
