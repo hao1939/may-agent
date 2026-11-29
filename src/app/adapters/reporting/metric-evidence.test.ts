@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { openDatabase, type SqliteDb } from "../../../lib/db.js";
 import { applyDbSchema } from "../../../lib/db/schema.js";
 import { createMetricService } from "../../../lib/metrics.js";
@@ -168,6 +168,44 @@ test("only accepted Task decisions appear, with exact breach and Task provenance
       `metric-disposition:${JSON.stringify({ ...decision, alertId: null })}`,
     ] },
   });
+  insert("other-metric", end - 30, {
+    acceptedResult: { facts: [`metric-disposition:${JSON.stringify({ ...decision, metricId: "other.metric" })}`] },
+  });
+  const prepare = db.prepare.bind(db);
+  let filteredSql = "";
+  const capture = spyOn(db, "prepare").mockImplementation((sql) => {
+    if (sql.includes("CROSS JOIN json_each") && sql.includes("LIMIT 13")) filteredSql = sql;
+    return prepare(sql);
+  });
+  try {
+    readMetricEvidence(db, "admission.failures", { end, windowMs, alertId: 42 });
+  } finally { capture.mockRestore(); }
+  const args = [JSON.stringify(JSON.stringify(decision.metricId)).slice(1, -1), decision.metricId, end, 42, 42];
+  const filteredPlan = prepare(`EXPLAIN QUERY PLAN ${filteredSql}`).all(...args);
+  expect(filteredPlan.some((row) => String(row.detail).includes("idx_metric_disposition_attempts"))).toBe(true);
+  expect(filteredPlan.some((row) => String(row.detail) === "SCAN a")).toBe(false);
+  const code = prepare(`EXPLAIN ${filteredSql}`).all(...args);
+  const expand = code.findIndex((op) => op.opcode === "VFilter");
+  const checks = code.slice(0, expand).filter((op) => op.p4 === "instr(2)");
+  expect(checks).toHaveLength(3); // Needle, alternate Unicode spelling, alternate slash spelling.
+  const skip = code[Number(checks[2]!.addr) + 1]!;
+  expect(skip.opcode).toBe("Le");
+  expect(Number(skip.p2)).toBeGreaterThan(expand);
+  expect(code[Number(skip.p2)]?.opcode).toBe("Prev");
+  // Every failed candidate filter bypasses json_each; the excluded attempt has
+  // neither the needle nor alternate escape spellings, unlike these valid facts.
+  for (const [id, encode, count] of [
+    ['quote"back\\control\n\t\r', (text: string) => text, 1],
+    ["unicode/slash", (text: string) => text.replace("unicode", "\\u0075nicode"), 1],
+    ["unicode/slash", (text: string) => text.replace("/", "\\/"), 2],
+  ] as const) {
+    createMetricService({ getDb: () => db }).define({ id });
+    insert(`escaped-${JSON.stringify(id)}-${encode("unicode/")}`, end - 40, {
+      acceptedResult: { facts: [`metric-disposition:${encode(JSON.stringify({ ...decision, metricId: id }))}`] },
+    });
+    expect(readMetricEvidence(db, id, { end, windowMs }).dispositions?.map((row) => row.decision.metricId))
+      .toEqual(Array(count).fill(id));
+  }
   const evidence = readMetricEvidence(db, "admission.failures", { end, windowMs, alertId: 42 });
   expect(evidence.dispositions).toHaveLength(1);
   expect(evidence.dispositions?.[0]).toMatchObject({

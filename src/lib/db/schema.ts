@@ -81,15 +81,17 @@ CREATE INDEX IF NOT EXISTS idx_app_inbox_recovery_candidates
   WHERE recovery_json IS NOT NULL AND recovery_json != '{}';
 `;
 
-const METRIC_DISPOSITION_VIEW = `CREATE VIEW metric_dispositions AS
-WITH facts AS (
+// Inner JSON need not be canonical: Unicode/slash escapes bypass the substring
+// filter conservatively; the exact decoded metric_id check remains authoritative.
+export const metricDispositionSql = (singleMetric = false) => `WITH facts AS (
   SELECT a.app_id, a.task_id, a.attempt_id,
     CAST(unixepoch(json_extract(a.attempt_json, '$.finishedAt'), 'subsec') * 1000 AS INTEGER) AS timestamp,
     CASE WHEN f.type = 'text' AND substr(f.value, 1, 19) = 'metric-disposition:'
       AND length(f.value) <= 4000 AND json_valid(substr(f.value, 20))
       THEN substr(f.value, 20) ELSE '{}' END AS data
-  FROM app_task_attempts a, json_each(a.attempt_json, '$.acceptedResult.facts') f
+  FROM app_task_attempts a CROSS JOIN json_each(a.attempt_json, '$.acceptedResult.facts') f
   WHERE instr(a.attempt_json, 'metric-disposition:') > 0
+    ${singleMetric ? "AND (instr(a.attempt_json, ?) > 0 OR instr(a.attempt_json, char(92) || 'u') > 0 OR instr(a.attempt_json, char(92) || '/') > 0)" : ""}
 )
 SELECT app_id, task_id, attempt_id, timestamp, data,
   json_extract(data, '$.metricId') AS metric_id,
@@ -102,6 +104,7 @@ WHERE json_extract(data, '$.version') = 1
   AND (json_type(data, '$.alertId') = 'null'
     OR (json_type(data, '$.alertId') = 'integer' AND json_extract(data, '$.alertId') > 0))
   AND timestamp IS NOT NULL`;
+const METRIC_DISPOSITION_VIEW = `CREATE VIEW metric_dispositions AS\n${metricDispositionSql()}`;
 
 /** Canonical runtime schema. Historical schemas are not supported. */
 export const SCHEMA = `
