@@ -373,9 +373,11 @@ function copyFilesystemDefinitions(projectRoot: string, stageRoot: string): void
   if (existsSync(commonSense)) cpSync(commonSense, join(targetSharedRoot, "common-sense.md"));
   else writeFileSync(join(targetSharedRoot, "common-sense.md"), "", "utf8");
   const policy = join(sourceSharedRoot, "file-write-policy.json");
-  if (existsSync(policy)) cpSync(policy, join(targetSharedRoot, "file-write-policy.json"));
+  if (existsSync(policy)) cpSync(policy, join(targetSharedRoot, "file-write-policy.json"), { verbatimSymlinks: true });
   const modelsJson = join(sourceSharedRoot, "models.json");
-  if (existsSync(modelsJson)) cpSync(modelsJson, join(targetSharedRoot, "models.json"));
+  if (lstatSync(modelsJson, { throwIfNoEntry: false })) {
+    cpSync(modelsJson, join(targetSharedRoot, "models.json"), { verbatimSymlinks: true });
+  }
   for (const directory of ["skills", "tools"]) {
     const source = join(sourceSharedRoot, directory);
     if (existsSync(source)) {

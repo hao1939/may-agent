@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { checkCrossEditGuard, type FileWritePolicy } from "@may-agent/sdk/runtime";
 
 const root = "/tmp/file-policy-fixture";
@@ -66,5 +69,35 @@ describe("file-tool policy", () => {
     expect(checkCrossEditGuard("/tmp/task-checkout/agents/worker/agent.json", "maintainer", "/tmp/task-checkout", rebound).blocked).toBe(false);
     expect(checkCrossEditGuard("/tmp/task-checkout/projects/support.app/agents/worker/agent.json", "maintainer", "/tmp/task-checkout", rebound).blocked).toBe(true);
     expect(checkCrossEditGuard("/tmp/task-checkout/criteria/rules.md", "worker", "/tmp/task-checkout", rebound).blocked).toBe(true);
+  });
+  test("blocks symlink, dangling-symlink, and symlinked-directory overwrites of shared/models.json and file-write-policy.json", () => {
+    const ws = mkdtempSync(join(tmpdir(), "cross-edit-symlink-"));
+    try {
+      mkdirSync(join(ws, "shared"), { recursive: true });
+      mkdirSync(join(ws, "agents", "worker", "scratch"), { recursive: true });
+      writeFileSync(join(ws, "shared", "file-write-policy.json"), "{}\n");
+      const broadPolicy: FileWritePolicy = {
+        root: ws,
+        protectedPaths: [],
+        grants: [{ paths: ["**"], writers: ["maintainer"] }],
+      };
+
+      // 1. Existing target via file symlink
+      const policyLink = join(ws, "agents", "worker", "scratch", "policy-link.json");
+      symlinkSync(join(ws, "shared", "file-write-policy.json"), policyLink);
+      expect(checkCrossEditGuard(policyLink, "maintainer", ws, broadPolicy).blocked).toBe(true);
+
+      // 2. Dangling file symlink to not-yet-created shared/models.json
+      const danglingModelsLink = join(ws, "agents", "worker", "scratch", "models-link.json");
+      symlinkSync("../../../shared/models.json", danglingModelsLink);
+      expect(checkCrossEditGuard(danglingModelsLink, "maintainer", ws, broadPolicy).blocked).toBe(true);
+
+      // 3. Symlinked directory pointing at shared/
+      const sharedDirLink = join(ws, "agents", "worker", "scratch", "shared-dir");
+      symlinkSync("../../../shared", sharedDirLink);
+      expect(checkCrossEditGuard(join(sharedDirLink, "models.json"), "maintainer", ws, broadPolicy).blocked).toBe(true);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

@@ -140,7 +140,6 @@ export function applyModelsJsonConfig(
     if (!provider || typeof provider !== "object") continue;
     const endpoint = resolveProviderEndpoint(providerId, provider, env, defaultBaseUrl, defaultApiKey);
     if (!endpoint) continue;
-    const providerApi: Api = (provider.api ?? "openai-responses") as Api;
 
     for (const entry of provider.models ?? []) {
       const id = entry?.id?.trim();
@@ -169,7 +168,7 @@ export function applyModelsJsonConfig(
       }
 
       const prior = registry[id];
-      const api = (entry.api ?? prior?.api ?? providerApi) as Api;
+      const api = (entry.api ?? provider.api ?? prior?.api ?? "openai-responses") as Api;
       const cost =
         entry.cost !== undefined
           ? entry.cost === null

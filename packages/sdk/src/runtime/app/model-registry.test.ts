@@ -132,6 +132,27 @@ describe("model registry", () => {
       const sameGwNoFallback = { ...baseline["gpt-6.1-sol"]!, fallbackModel: undefined };
       const replacedSameGw = createModelRegistry({}, { baseModels: { "gpt-6.1-sol": sameGwNoFallback } });
       expect(replacedSameGw["gpt-6.1-sol"]?.fallbackModel).toBeUndefined();
+
+      // Provider-level api in an overlay beats prior.api when entry.api is omitted, while omitting provider.api preserves prior.api.
+      const rehomed = createModelRegistry(
+        {},
+        {
+          config: {
+            providers: {
+              "responses-gateway": {
+                api: "openai-responses",
+                models: [{ id: "claude-opus-5" }],
+              },
+              anthropic: {
+                models: [{ id: "claude-opus-4-6", maxTokens: 32_000 }],
+              },
+            },
+          },
+        },
+      );
+      expect(rehomed["claude-opus-5"]?.api).toBe("openai-responses");
+      expect(rehomed["claude-opus-4-6"]?.api).toBe("anthropic-messages");
+      expect(rehomed["claude-opus-4-6"]?.maxTokens).toBe(32_000);
     } finally {
       rmSync(emptyShared, { recursive: true, force: true });
     }
