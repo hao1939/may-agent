@@ -12,7 +12,7 @@ import { execSync } from "node:child_process";
 import packageIdentity from "../../package.json" with { type: "json" };
 import { createIdentityWriter } from "./daemon.js";
 import { runEmitMode } from "./modes/emit.js";
-import { createModelRegistry } from "@may-agent/sdk/runtime";
+import type { ModelRegistry } from "@may-agent/sdk/runtime";
 import { parseAppArgs } from "./app-args.js";
 import { runAppRuntime } from "./app-runtime.js";
 import { createAppReporting } from "./composition/reporting.js";
@@ -161,7 +161,11 @@ if (EMIT_MODE) {
 
 if (taskWorkerMode) {
   try {
-    const models = createModelRegistry();
+    const parsedSource = appArgs.taskWorkerSource
+      ? parseTaskWorkerDefinitionSource(appArgs.taskWorkerSource)
+      : undefined;
+    // Defer model catalog loading to prepareAgents against the worker's pinned release.
+    const models: ModelRegistry = {};
     const workerInput = {
       roots: {
         projectRoot: PROJECT_ROOT,
@@ -170,9 +174,7 @@ if (taskWorkerMode) {
         persistDir: PERSIST_DIR,
       },
       models,
-      ...(appArgs.taskWorkerSource
-        ? { definitionSource: parseTaskWorkerDefinitionSource(appArgs.taskWorkerSource) }
-        : {}),
+      ...(parsedSource ? { definitionSource: parsedSource } : {}),
     };
     if (appArgs.taskAdmissionWorker) {
       await runTaskAdmissionWorker({
@@ -198,7 +200,8 @@ if (taskWorkerMode) {
 
 // ── Models ──────────────────────────────────────────────────────────────
 
-const models = createModelRegistry();
+// Defer model catalog loading until runAppRuntime selects the accepted release.
+const models: ModelRegistry = {};
 const PROCESS_START_TIME = Date.now();
 const writeIdentity = createIdentityWriter({ persistDir: PERSIST_DIR, instanceLabel: INSTANCE_LABEL });
 

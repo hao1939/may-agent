@@ -165,6 +165,22 @@ function validateRelease(root: string): DefinitionSourceRelease {
   ) {
     throw new Error(`Definition source release contains no shared prompt/skills source: ${sharedRoot}`);
   }
+  const capturedModels = join(sharedRoot, "models.json");
+  const modelsStat = lstatSync(capturedModels, { throwIfNoEntry: false });
+  if (modelsStat) {
+    const canonicalRoot = realpathSync(root);
+    let resolvedModels = "";
+    try {
+      resolvedModels = realpathSync(capturedModels);
+    } catch (error) {
+      throw new Error(
+        `Invalid shared/models.json in captured App source: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (resolvedModels !== canonicalRoot && !resolvedModels.startsWith(`${canonicalRoot}${sep}`)) {
+      throw new Error(`Invalid shared/models.json in captured App source: ${resolvedModels} escapes ${canonicalRoot}`);
+    }
+  }
   validateCapturedSkillRoots(root);
   return Object.freeze({
     id: parsed.id,
@@ -200,6 +216,7 @@ function assertCommittedDefinitionSource(projectRoot: string, commit: string, re
     "agents",
     "shared/common-sense.md",
     "shared/file-write-policy.json",
+    "shared/models.json",
     "shared/skills",
     "shared/tools",
     ...trackedNames.map((name) => `projects/${name}`),
@@ -252,6 +269,7 @@ function assertCommittedDefinitionSource(projectRoot: string, commit: string, re
         path.startsWith("shared/tools/") ||
         path === "shared/common-sense.md" ||
         path === "shared/file-write-policy.json" ||
+        path === "shared/models.json" ||
         skillRoots.some((root) => resolve(canonicalProjectRoot, path).startsWith(`${root}${sep}`))
       ) {
         return true;
@@ -278,6 +296,7 @@ function extractCommittedDefinitions(projectRoot: string, commit: string, stageR
     .filter((name) => name.endsWith(".app"))
     .sort();
   const sharedPolicy = execFileSync("git", ["-C", projectRoot, "ls-tree", "--name-only", commit, "--", "shared/file-write-policy.json"], { encoding: "utf8" }).trim();
+  const sharedModels = execFileSync("git", ["-C", projectRoot, "ls-tree", "--name-only", commit, "--", "shared/models.json"], { encoding: "utf8" }).trim();
   const globalAgents = execFileSync("git", ["-C", projectRoot, "ls-tree", "--name-only", commit, "--", "agents"], { encoding: "utf8" }).trim();
   const archivePath = join(stageRoot, ".apps.tar");
   const archiveFd = openSync(archivePath, "w");
@@ -297,6 +316,7 @@ function extractCommittedDefinitions(projectRoot: string, commit: string, stageR
         "shared/skills",
         ...(sharedTools ? [sharedTools] : []),
         ...(sharedPolicy ? [sharedPolicy] : []),
+        ...(sharedModels ? [sharedModels] : []),
         ...trackedNames.map((name) => `projects/${name}`),
       ],
       { stdio: ["ignore", archiveFd, "pipe"] },
@@ -353,7 +373,11 @@ function copyFilesystemDefinitions(projectRoot: string, stageRoot: string): void
   if (existsSync(commonSense)) cpSync(commonSense, join(targetSharedRoot, "common-sense.md"));
   else writeFileSync(join(targetSharedRoot, "common-sense.md"), "", "utf8");
   const policy = join(sourceSharedRoot, "file-write-policy.json");
-  if (existsSync(policy)) cpSync(policy, join(targetSharedRoot, "file-write-policy.json"));
+  if (existsSync(policy)) cpSync(policy, join(targetSharedRoot, "file-write-policy.json"), { verbatimSymlinks: true });
+  const modelsJson = join(sourceSharedRoot, "models.json");
+  if (lstatSync(modelsJson, { throwIfNoEntry: false })) {
+    cpSync(modelsJson, join(targetSharedRoot, "models.json"), { verbatimSymlinks: true });
+  }
   for (const directory of ["skills", "tools"]) {
     const source = join(sourceSharedRoot, directory);
     if (existsSync(source)) {
@@ -417,8 +441,8 @@ export class DefinitionSourceReleaseStore {
     }
     mkdirSync(this.releasesRoot, { recursive: true });
     if (commit) assertCommittedDefinitionSource(this.projectRoot, commit, !expectedSourceCommit);
-    // v6 applies the filesystem non-source policy to Git captures too.
-    const id = commit ? `${commit}-definitions-v6` : `filesystem-${Date.now()}-${randomUUID()}-definitions-v6`;
+    // v7 captures optional shared/models.json alongside shared tools and file-write policy.
+    const id = commit ? `${commit}-definitions-v7` : `filesystem-${Date.now()}-${randomUUID()}-definitions-v7`;
     const releaseRoot = join(this.releasesRoot, id);
     if (existsSync(releaseRoot)) return validateRelease(releaseRoot);
 

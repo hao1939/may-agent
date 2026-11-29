@@ -367,6 +367,27 @@ describe("createCompactionTransform", () => {
     expect(onCompact).toHaveBeenCalledTimes(1);
   });
 
+  it("bounds compaction threshold to a smaller fallback model context window (200k-240k transcript)", async () => {
+    const primary400kWith200kFallback = {
+      ...fakeModel(400_000),
+      fallbackModel: fakeModel(200_000),
+    };
+    const onCompact = vi.fn();
+    const transform = createCompactionTransform(primary400kWith200kFallback, { onCompact });
+
+    // ~210k estimated tokens (4 x 52,500): below 60% of 400k (240k), above 60% of 200k fallback (120k)
+    const messages = [
+      userMsg(longText(52_500)),
+      assistantMsg(longText(52_500)),
+      userMsg(longText(52_500)),
+      assistantMsg(longText(52_500)),
+    ];
+
+    const result = await transform(messages);
+    expect(onCompact).toHaveBeenCalledTimes(1);
+    expect(result.length).toBeLessThan(messages.length);
+  });
+
   it("does not modify the original messages array", async () => {
     const model = fakeModel(1000);
     const transform = createCompactionTransform(model, { threshold: 0.3, keepRatio: 0.1 });
