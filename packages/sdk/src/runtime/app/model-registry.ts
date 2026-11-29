@@ -69,10 +69,12 @@ export type ModelsJsonConfig = {
 export type CreateModelRegistryOptions = {
   /** Explicit path to a pi-style models.json overlay file. */
   modelsFile?: string;
-  /** Shared definition root containing optional `models.json`. */
+  /** Shared definition root containing optional `models.json`. Takes precedence over `env.MAY_MODELS_FILE` so pinned releases never read mutable external files. */
   sharedRoot?: string;
   /** Inline pi-style overlay config (useful for isolated tests without temporary files). */
   config?: ModelsJsonConfig;
+  /** Initial caller-supplied models merged before the overlay so `enabled: false` removes matching entries. */
+  baseModels?: Record<string, ModelWithApiKey>;
 };
 
 const UNPRICED_COST = {
@@ -232,20 +234,38 @@ export function createModelRegistry(
 
   applyModelsJsonConfig(registry, defaultModels as unknown as ModelsJsonConfig, env, pendingFallbacks);
 
+  if (options?.baseModels) {
+    for (const [id, model] of Object.entries(options.baseModels)) {
+      const copy = { ...model } as ModelWithFallback;
+      if (copy.fallbackModel?.id) {
+        pendingFallbacks.set(id, copy.fallbackModel.id);
+        delete copy.fallbackModel;
+      }
+      registry[id] = copy;
+    }
+  }
+
   let overlayLabel = "default-models.json";
   if (options?.config) {
     overlayLabel = "inline models config";
     applyModelsJsonConfig(registry, options.config, env, pendingFallbacks);
-  } else {
-    const modelsFilePath =
-      options?.modelsFile?.trim() ||
-      env.MAY_MODELS_FILE?.trim() ||
-      (options?.sharedRoot ? join(options.sharedRoot, "models.json") : undefined);
-    if (modelsFilePath && existsSync(modelsFilePath)) {
-      const parsed = JSON.parse(readFileSync(modelsFilePath, "utf8")) as ModelsJsonConfig;
-      overlayLabel = modelsFilePath;
+  } else if (options?.modelsFile?.trim()) {
+    const explicitFile = options.modelsFile.trim();
+    const parsed = JSON.parse(readFileSync(explicitFile, "utf8")) as ModelsJsonConfig;
+    overlayLabel = explicitFile;
+    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
+  } else if (options?.sharedRoot !== undefined) {
+    const sharedModelsFile = join(options.sharedRoot, "models.json");
+    if (existsSync(sharedModelsFile)) {
+      const parsed = JSON.parse(readFileSync(sharedModelsFile, "utf8")) as ModelsJsonConfig;
+      overlayLabel = sharedModelsFile;
       applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
     }
+  } else if (env.MAY_MODELS_FILE?.trim()) {
+    const envModelsFile = env.MAY_MODELS_FILE.trim();
+    const parsed = JSON.parse(readFileSync(envModelsFile, "utf8")) as ModelsJsonConfig;
+    overlayLabel = envModelsFile;
+    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
   }
 
   for (const [modelId, fallbackId] of pendingFallbacks.entries()) {

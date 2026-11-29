@@ -1036,13 +1036,23 @@ function streamFailureMessage(model: Parameters<StreamFunction>[0], error: unkno
 
 type SimpleStreamFunction = StreamFunction<Api, SimpleStreamOptions>;
 
-function estimateFullRequestInputTokens(context: Parameters<SimpleStreamFunction>[1]): number {
+function estimateFullRequestInputTokens(
+  context: Parameters<SimpleStreamFunction>[1],
+  rewrittenScale?: number,
+): number {
   const messages = Array.isArray(context.messages) ? (context.messages as unknown as AgentMessage[]) : [];
-  const msgTokens = computeTokensWithScale(messages).tokens;
   const rawCtx = context as { systemPrompt?: unknown; tools?: unknown };
   const sysChars = typeof rawCtx.systemPrompt === "string" ? rawCtx.systemPrompt.length : 0;
   const toolChars = Array.isArray(rawCtx.tools) && rawCtx.tools.length > 0 ? JSON.stringify(rawCtx.tools).length : 0;
-  return msgTokens + Math.ceil((sysChars + toolChars) / 3);
+  const sysToolTokens = Math.ceil((sysChars + toolChars) / 3);
+  if (rewrittenScale !== undefined) {
+    return Math.ceil((estimateTranscriptTokens(messages) + sysToolTokens) * rewrittenScale);
+  }
+  const measured = computeTokensWithScale(messages);
+  return Math.max(
+    measured.tokens,
+    Math.ceil((estimateTranscriptTokens(messages) + sysToolTokens) * measured.scale),
+  );
 }
 
 /**
@@ -1066,15 +1076,27 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
           primary.fallbackModel &&
           isGithubCopilotIdeTokenExpired(event.error)
         ) {
+          const primaryBaseUrl = typeof primary.baseUrl === "string" ? primary.baseUrl.trim() : "";
+          const fallbackBaseUrl =
+            typeof primary.fallbackModel.baseUrl === "string" ? primary.fallbackModel.baseUrl.trim() : "";
+          const declaredPrimaryKey = typeof primary.apiKey === "string" ? primary.apiKey.trim() : "";
+          const fallbackKey =
+            typeof primary.fallbackModel.apiKey === "string" ? primary.fallbackModel.apiKey.trim() : "";
+          const optionKey = options?.apiKey !== undefined ? options.apiKey.trim() : undefined;
           if (
-            (primary.fallbackModel.baseUrl && primary.baseUrl && primary.fallbackModel.baseUrl !== primary.baseUrl) ||
-            (primary.fallbackModel.apiKey !== undefined &&
-              primary.apiKey !== undefined &&
-              primary.fallbackModel.apiKey !== primary.apiKey)
+            !primaryBaseUrl ||
+            !fallbackBaseUrl ||
+            primaryBaseUrl !== fallbackBaseUrl ||
+            !declaredPrimaryKey ||
+            !fallbackKey ||
+            declaredPrimaryKey !== fallbackKey ||
+            (optionKey !== undefined && optionKey !== fallbackKey)
           ) {
             const credErr = streamFailureMessage(
               primary,
-              new Error("Copilot IDE token recovery aborted: fallback route must share the primary endpoint and credential"),
+              new Error(
+                "Copilot IDE token recovery aborted: fallback route must share an explicit endpoint and verified streaming credential",
+              ),
             );
             recovered.push({ type: "error", reason: "error", error: credErr });
             recovered.end(credErr);
@@ -1084,18 +1106,20 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
           let fallbackContext = context;
           const fbWindow = primary.fallbackModel.contextWindow;
           if (typeof fbWindow === "number" && Number.isFinite(fbWindow) && fbWindow > 0) {
+            let rewrittenScale: number | undefined;
             if (Array.isArray(context.messages)) {
-              const compacted = await createCompactionTransform(primary.fallbackModel)(
-                context.messages as unknown as AgentMessage[],
-              );
-              if (compacted !== (context.messages as unknown as AgentMessage[])) {
+              const origMessages = context.messages as unknown as AgentMessage[];
+              const preCompaction = computeTokensWithScale(origMessages);
+              const compacted = await createCompactionTransform(primary.fallbackModel)(origMessages);
+              if (compacted !== origMessages) {
+                rewrittenScale = preCompaction.scale;
                 fallbackContext = {
                   ...context,
                   messages: compacted as unknown as typeof context.messages,
                 };
               }
             }
-            const totalInputTokens = estimateFullRequestInputTokens(fallbackContext);
+            const totalInputTokens = estimateFullRequestInputTokens(fallbackContext, rewrittenScale);
             if (totalInputTokens > fbWindow) {
               const budgetErr = streamFailureMessage(
                 primary.fallbackModel,

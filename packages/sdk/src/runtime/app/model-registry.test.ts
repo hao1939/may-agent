@@ -95,7 +95,10 @@ describe("model registry", () => {
   it("loads the declarative default-models.json baseline when shared/models.json is absent, and allows enabled:false removal", () => {
     const emptyShared = mkdtempSync(join(tmpdir(), "may-empty-models-"));
     try {
-      const baseline = createModelRegistry({}, { sharedRoot: emptyShared });
+      const baseline = createModelRegistry(
+        { MAY_MODELS_FILE: join(emptyShared, "conflicting-external-models.json") },
+        { sharedRoot: emptyShared },
+      );
       expect(baseline["gemini-4-neon"]?.id).toBe("gemini-4-neon");
       expect(baseline["gpt-6.1-sol"]?.id).toBe("gpt-6.1-sol");
       expect(baseline["claude-opus-5"]?.id).toBe("claude-opus-5");
@@ -447,7 +450,19 @@ describe("model registry", () => {
       { role: "user" as const, content: longChunk, timestamp: 1 },
       { role: "assistant" as const, content: [{ type: "text" as const, text: longChunk }], timestamp: 2 },
       { role: "user" as const, content: longChunk, timestamp: 3 },
-      { role: "assistant" as const, content: [{ type: "text" as const, text: longChunk }], timestamp: 4 },
+      {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: longChunk }],
+        usage: {
+          input: 210_000,
+          output: 500,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 210_500,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        timestamp: 4,
+      },
     ];
     const okMsg = await wrapped(primary, { messages: multiTurnMessages as any }, { apiKey: primary.apiKey }).result();
     expect(okMsg.stopReason).toBe("stop");
@@ -455,6 +470,39 @@ describe("model registry", () => {
     expect(seenCalls[1]?.modelId).toBe("claude-opus-5");
     expect(seenCalls[1]?.msgCount).toBeLessThan(multiTurnMessages.length);
     expect(multiTurnMessages).toHaveLength(4);
+
+    // Reject unverified endpoints, option-only credentials, and mismatched supplied apiKey without calling fallback!
+    for (const badCase of [
+      {
+        label: "missing baseUrl",
+        model: { ...primary, baseUrl: "", fallbackModel: { ...primary.fallbackModel!, baseUrl: "" } },
+        opts: { apiKey: primary.apiKey },
+      },
+      {
+        label: "option-only credential",
+        model: {
+          ...primary,
+          apiKey: undefined,
+          fallbackModel: { ...primary.fallbackModel!, apiKey: undefined },
+        },
+        opts: { apiKey: "option-only-secret" },
+      },
+      {
+        label: "mismatched supplied apiKey",
+        model: primary,
+        opts: { apiKey: "different-supplied-secret" },
+      },
+    ]) {
+      seenCalls.length = 0;
+      const res = await wrapped(
+        badCase.model as any,
+        { messages: [{ role: "user" as const, content: "hi", timestamp: 1 }] as any },
+        badCase.opts,
+      ).result();
+      expect(res.stopReason, badCase.label).toBe("error");
+      expect(res.errorMessage, badCase.label).toContain("verified streaming credential");
+      expect(seenCalls, badCase.label).toHaveLength(1);
+    }
 
     // Oversized single newest user message (>200k tokens) cannot fit in fallback window -> rejected before streaming!
     seenCalls.length = 0;

@@ -43,12 +43,16 @@ const fallbackTestModel = {
   api: "anthropic-messages",
   provider: "anthropic",
   id: "claude-opus-5",
+  baseUrl: "http://gateway.test/v1",
+  apiKey: "opaque-test-key",
 } as Model<any>;
 
 const streamTestModel = {
   api: "openai-responses",
   provider: "github-copilot",
   id: "gpt-5.6-sol",
+  baseUrl: "http://gateway.test/v1",
+  apiKey: "opaque-test-key",
   fallbackModel: fallbackTestModel,
 } as Model<any> & { fallbackModel: Model<any> };
 

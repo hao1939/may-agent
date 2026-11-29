@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { invalidateRuntimeModuleCache } from "@may-agent/sdk/runtime";
+import { createModelRegistry, invalidateRuntimeModuleCache } from "@may-agent/sdk/runtime";
 import { DefinitionSourceReleaseStore } from "../app-source-release.js";
 import {
   loadAgents,
@@ -444,8 +444,11 @@ describe("agent registry loader", () => {
         }),
       );
 
-      // Start with empty daemon models (just like may.ts)
-      const opts = { ...makeOpts(root, agentsRoot, join(root, "projects")), models: {} };
+      // Start with a populated initial model map (including gpt-5.4) to verify enabled:false also removes initial entries
+      const opts = {
+        ...makeOpts(root, agentsRoot, join(root, "projects")),
+        models: createModelRegistry({ MODEL_BASE_URL: "http://local-gw:4000", MODEL_API_KEY: "gw-key" }),
+      };
       const store = new DefinitionSourceReleaseStore(root, opts.persistDir);
 
       // 1. Publish generation with model-keep + model-temp
@@ -506,22 +509,28 @@ describe("agent registry loader", () => {
         join(preV7Root, "agents", "legacy-worker", "agent.json"),
         makeAgentJson("legacy-worker", "claude-opus-4-6"),
       );
-      // Corrupt mutable working-tree shared/models.json!
+      // Corrupt mutable working-tree shared/models.json AND set conflicting MAY_MODELS_FILE!
       writeFileSync(join(root, "shared", "models.json"), "{ broken-unaccepted-json");
-
-      const preV7Gen = await prepareAgents(
-        {
-          ...opts,
-          agentsRoot: join(preV7Root, "agents"),
-          projectsRoot: join(preV7Root, "projects"),
-          sharedRoot: join(root, "shared"),
-          definitionSharedRoot: join(preV7Root, "shared"),
-        },
-        makeRuntime(),
-      );
-      publishAgentGeneration(opts, makeRuntime(), preV7Gen).finalize();
-      expect(opts.manager.agentNames()).toEqual(["global/legacy-worker"]);
-      expect(opts.models["claude-opus-4-6"]?.id).toBe("claude-opus-4-6");
+      const prevEnvModelsFile = process.env.MAY_MODELS_FILE;
+      process.env.MAY_MODELS_FILE = join(root, "shared", "models.json");
+      try {
+        const preV7Gen = await prepareAgents(
+          {
+            ...opts,
+            agentsRoot: join(preV7Root, "agents"),
+            projectsRoot: join(preV7Root, "projects"),
+            sharedRoot: join(root, "shared"),
+            definitionSharedRoot: join(preV7Root, "shared"),
+          },
+          makeRuntime(),
+        );
+        publishAgentGeneration(opts, makeRuntime(), preV7Gen).finalize();
+        expect(opts.manager.agentNames()).toEqual(["global/legacy-worker"]);
+        expect(opts.models["claude-opus-4-6"]?.id).toBe("claude-opus-4-6");
+      } finally {
+        if (prevEnvModelsFile === undefined) delete process.env.MAY_MODELS_FILE;
+        else process.env.MAY_MODELS_FILE = prevEnvModelsFile;
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

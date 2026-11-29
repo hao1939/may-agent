@@ -119,7 +119,7 @@ export async function prepareAgents(
   const hasCustomBaseModels = Object.keys(baseModels).length > 0;
   const models: Record<string, ModelWithApiKey> =
     hasReleaseModelsFile || !hasCustomBaseModels
-      ? { ...baseModels, ...createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot }) }
+      ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
       : { ...baseModels };
   const allErrors: ValidationError[] = [];
   const requestedNames = opts.agentNames ? new Set(opts.agentNames.map((name) => name.trim()).filter(Boolean)) : null;
