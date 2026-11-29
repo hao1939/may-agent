@@ -115,13 +115,12 @@ export async function prepareAgents(
   const effectiveSharedRoot = opts.definitionSharedRoot ?? opts.sharedRoot ?? resolve(opts.projectRoot, "shared");
   const fileWritePolicy = readFileWritePolicy(effectiveSharedRoot, opts.projectRoot);
   const baseModels = getStableBaseModels(opts.models);
-  const models: Record<string, ModelWithApiKey> = {
-    ...baseModels,
-    ...createModelRegistry(process.env, {
-      sharedRoot: effectiveSharedRoot,
-      projectRoot: opts.projectRoot,
-    }),
-  };
+  const hasReleaseModelsFile = existsSync(resolve(effectiveSharedRoot, "models.json"));
+  const hasCustomBaseModels = Object.keys(baseModels).length > 0;
+  const models: Record<string, ModelWithApiKey> =
+    hasReleaseModelsFile || !hasCustomBaseModels
+      ? { ...baseModels, ...createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot }) }
+      : { ...baseModels };
   const allErrors: ValidationError[] = [];
   const requestedNames = opts.agentNames ? new Set(opts.agentNames.map((name) => name.trim()).filter(Boolean)) : null;
   const selected = new Map<

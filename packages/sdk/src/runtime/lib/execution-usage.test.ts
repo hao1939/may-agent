@@ -29,24 +29,11 @@ test("usage counts new model replies, caches and fallback separately, including 
   expect(before.totals.replies).toBe(1);
 });
 
-test("an unpriced declarative model preserves usage without claiming a zero-cost estimate", () => {
-  const model = createModelRegistry(
-    {
-      DEEPSEEK_BASE_URL: "https://deepseek.example.test/v1",
-      DEEPSEEK_API_KEY: "synthetic-unused",
-    },
-    {
-      config: {
-        providers: {
-          deepseek: {
-            baseUrl: "$DEEPSEEK_BASE_URL",
-            apiKey: "$DEEPSEEK_API_KEY",
-            models: [{ id: "deepseek-v4-flash", cost: null }],
-          },
-        },
-      },
-    },
-  )["deepseek-v4-flash"]!;
+test("the registered DeepSeek model preserves usage without claiming a zero-cost estimate", () => {
+  const model = createModelRegistry({
+    DEEPSEEK_BASE_URL: "https://deepseek.example.test/v1",
+    DEEPSEEK_API_KEY: "synthetic-unused",
+  })["deepseek-v4-flash"]!;
   const collector = createExecutionUsage(preparationFixture);
   const usage = usageReply().usage;
   calculateCost(model, usage);

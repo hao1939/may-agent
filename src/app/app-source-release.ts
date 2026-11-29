@@ -407,48 +407,11 @@ export class DefinitionSourceReleaseStore {
 
   ensureCurrent(): DefinitionSourceRelease {
     const active = this.current();
-    if (active && existsSync(active.agentsRoot) && existsSync(join(active.sharedRoot, "common-sense.md"))) {
-      // Upgrade an accepted pre-v7 release in-place from its immutable sourceCommit when that commit
-      // already tracked shared/models.json, without consulting mutable working-tree files or newer HEADs.
-      if (active.sourceCommit && !active.id.endsWith("-definitions-v7")) {
-        try {
-          execFileSync("git", ["-C", this.projectRoot, "cat-file", "-e", `${active.sourceCommit}:shared/models.json`], {
-            stdio: "ignore",
-          });
-          const migrated = this.stagePinnedCommit(active.sourceCommit);
-          this.activate(migrated);
-          return migrated;
-        } catch {
-          // Commit predates shared/models.json; preserve the accepted pre-v7 release as-is.
-        }
-      }
+    if (active && existsSync(active.agentsRoot) && existsSync(join(active.sharedRoot, "common-sense.md")))
       return active;
-    }
     const candidate = this.stage();
     this.activate(candidate);
     return candidate;
-  }
-
-  private stagePinnedCommit(commit: string): DefinitionSourceRelease {
-    mkdirSync(this.releasesRoot, { recursive: true });
-    assertCommittedDefinitionSource(this.projectRoot, commit, false);
-    const id = `${commit}-definitions-v7`;
-    const releaseRoot = join(this.releasesRoot, id);
-    if (existsSync(releaseRoot)) return validateRelease(releaseRoot);
-
-    const stageRoot = join(this.releasesRoot, `.next-${id}-${process.pid}-${randomUUID()}`);
-    mkdirSync(stageRoot, { recursive: true });
-    try {
-      extractCommittedDefinitions(this.projectRoot, commit, stageRoot);
-      validateCapturedSkillRoots(stageRoot);
-      const manifest: ReleaseManifest = { version: 3, id, sourceCommit: commit };
-      writeFileSync(join(stageRoot, "release.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-      renameSync(stageRoot, releaseRoot);
-    } catch (error) {
-      rmSync(stageRoot, { recursive: true, force: true });
-      throw error;
-    }
-    return validateRelease(releaseRoot);
   }
 
   stage(expectedSourceCommit?: string): DefinitionSourceRelease {
@@ -460,7 +423,7 @@ export class DefinitionSourceReleaseStore {
     }
     mkdirSync(this.releasesRoot, { recursive: true });
     if (commit) assertCommittedDefinitionSource(this.projectRoot, commit, !expectedSourceCommit);
-    // v7 captures shared/models.json alongside shared tools and file-write policy.
+    // v7 captures optional shared/models.json alongside shared tools and file-write policy.
     const id = commit ? `${commit}-definitions-v7` : `filesystem-${Date.now()}-${randomUUID()}-definitions-v7`;
     const releaseRoot = join(this.releasesRoot, id);
     if (existsSync(releaseRoot)) return validateRelease(releaseRoot);

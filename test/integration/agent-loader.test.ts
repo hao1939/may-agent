@@ -54,20 +54,9 @@ describe("validateAgentConfig", () => {
     expect(fields).toContain("model");
   });
 
-  it("accepts the configured models.json catalog and cli-delegation boundary while rejecting unknown values", () => {
-    const models = createModelRegistry(
-      {},
-      {
-        config: {
-          providers: {
-            "github-copilot": {
-              models: [{ id: "gpt-6.1-sol" }, { id: "claude-opus-5" }, { id: "gemini-4-neon" }],
-            },
-          },
-        },
-      },
-    );
-    for (const model of ["gpt-6.1-sol", "claude-opus-5", "gemini-4-neon"]) {
+  it("accepts the deployed catalog and cli-delegation boundary while rejecting unknown values", () => {
+    const models = createModelRegistry({});
+    for (const model of ["gpt-5.6-sol", "claude-opus-5", "gemini-3.1-pro-preview"]) {
       const config: AgentConfig = {
         name: `boundary-${model}`,
         description: "Catalog and preset boundary regression",

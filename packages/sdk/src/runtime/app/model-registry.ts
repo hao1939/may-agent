@@ -1,13 +1,16 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelWithApiKey } from "../lib/manager-utils.js";
-import legacyPreV7Models from "./legacy-pre-v7-models.json" with { type: "json" };
+import defaultModels from "./default-models.json" with { type: "json" };
 
 export type ModelWithFallback = ModelWithApiKey & {
-  /** Independent model route used when the primary provider credential is unavailable. */
+  /** Same-endpoint, same-credential fallback route used when the primary Copilot IDE token expires. */
   fallbackModel?: ModelWithApiKey;
+  thinkingLevelMap?: Record<string, string | null | undefined>;
+  inputLimits?: Record<string, unknown>;
+  promptCache?: Record<string, unknown>;
+  samplingParams?: Record<string, unknown>;
 };
 
 export type ModelRegistry = Record<string, ModelWithFallback>;
@@ -28,9 +31,10 @@ export type ModelCostJson = {
 
 export type ModelJsonEntry = {
   id: string;
+  /** Set `false` in an installation `shared/models.json` overlay to remove a built-in default route. */
+  enabled?: boolean;
   name?: string;
   api?: Api;
-  baseUrl?: string;
   reasoning?: boolean;
   input?: Array<"text" | "image">;
   contextWindow?: number;
@@ -42,8 +46,8 @@ export type ModelJsonEntry = {
   inputLimits?: Record<string, unknown>;
   promptCache?: Record<string, unknown>;
   samplingParams?: Record<string, unknown>;
-  /** Optional configured model ID used when the primary provider credential is unavailable. */
-  fallback?: string;
+  /** Optional fallback model ID sharing the same baseUrl and apiKey. */
+  fallback?: string | null;
 };
 
 export type ProviderJsonEntry = {
@@ -63,13 +67,11 @@ export type ModelsJsonConfig = {
 };
 
 export type CreateModelRegistryOptions = {
-  /** Explicit path to a pi-style models.json file. */
+  /** Explicit path to a pi-style models.json overlay file. */
   modelsFile?: string;
-  /** Shared definition root containing `models.json`. */
+  /** Shared definition root containing optional `models.json`. */
   sharedRoot?: string;
-  /** Optional installation root for resolving pinned pre-v7 Git sourceCommit catalogs. */
-  projectRoot?: string;
-  /** Inline pi-style config (useful for isolated tests without temporary files). */
+  /** Inline pi-style overlay config (useful for isolated tests without temporary files). */
   config?: ModelsJsonConfig;
 };
 
@@ -123,10 +125,10 @@ export function applyModelsJsonConfig(
   registry: ModelRegistry,
   config: ModelsJsonConfig,
   env: NodeJS.ProcessEnv,
-): Array<[string, string]> {
+  pendingFallbacks: Map<string, string>,
+): void {
   const defaultBaseUrl = env.MODEL_BASE_URL || "http://localhost:4000";
   const defaultApiKey = env.MODEL_API_KEY || "not-needed";
-  const pendingFallbacks: Array<[string, string]> = [];
 
   if (!config || typeof config !== "object" || !config.providers || typeof config.providers !== "object") {
     throw new Error("models.json requires a top-level 'providers' object");
@@ -141,6 +143,16 @@ export function applyModelsJsonConfig(
     for (const entry of provider.models ?? []) {
       const id = entry?.id?.trim();
       if (!id) throw new Error(`Provider '${providerId}' in models.json contains a model without a non-empty 'id'`);
+      if ("baseUrl" in (entry as Record<string, unknown>) && (entry as Record<string, unknown>).baseUrl !== undefined) {
+        throw new Error(
+          `Model '${providerId}/${id}' in models.json cannot override baseUrl; configure baseUrl on provider '${providerId}'`,
+        );
+      }
+      if (entry.enabled === false) {
+        delete registry[id];
+        pendingFallbacks.delete(id);
+        continue;
+      }
       if (
         entry.contextWindow !== undefined &&
         (typeof entry.contextWindow !== "number" || !Number.isSafeInteger(entry.contextWindow) || entry.contextWindow <= 0)
@@ -153,124 +165,102 @@ export function applyModelsJsonConfig(
       ) {
         throw new Error(`Model '${providerId}/${id}' in models.json requires a positive integer maxTokens`);
       }
-      const api = (entry.api ?? providerApi) as Api;
-      const cost = entry.cost && entry.cost !== null ? entry.cost : { ...UNPRICED_COST };
+
+      const prior = registry[id];
+      const api = (entry.api ?? prior?.api ?? providerApi) as Api;
+      const cost =
+        entry.cost !== undefined
+          ? entry.cost === null
+            ? { ...UNPRICED_COST }
+            : entry.cost
+          : (prior?.cost ?? { ...UNPRICED_COST });
       const mergedCompat = {
         ...(api === "openai-responses" ? { supportsStrictMode: true } : {}),
+        ...(prior?.compat as Record<string, unknown> | undefined),
         ...provider.compat,
         ...entry.compat,
       };
       const mergedHeaders =
-        provider.headers || entry.headers ? { ...(provider.headers ?? {}), ...(entry.headers ?? {}) } : undefined;
-      const mergedLimits = entry.inputLimits ?? provider.inputLimits;
-      const entryUrl = entry.baseUrl
-        ? resolveProviderEndpoint(providerId, { baseUrl: entry.baseUrl }, env, defaultBaseUrl, defaultApiKey)?.baseUrl ??
-          endpoint.baseUrl
-        : endpoint.baseUrl;
-      const entryApiKey =
-        entryUrl !== endpoint.baseUrl && !provider.apiKey ? "not-needed" : endpoint.apiKey;
+        prior?.headers || provider.headers || entry.headers
+          ? { ...(prior?.headers ?? {}), ...(provider.headers ?? {}), ...(entry.headers ?? {}) }
+          : undefined;
+      const mergedLimits = entry.inputLimits ?? provider.inputLimits ?? prior?.inputLimits;
+      const mergedThinkingMap = entry.thinkingLevelMap ?? prior?.thinkingLevelMap;
+      const mergedPromptCache = entry.promptCache ?? prior?.promptCache;
+      const mergedSampling = entry.samplingParams ?? prior?.samplingParams;
 
       registry[id] = {
         id,
-        name: entry.name ?? id,
+        name: entry.name ?? prior?.name ?? id,
         api,
         provider: providerId as Model<Api>["provider"],
-        reasoning: entry.reasoning ?? true,
-        input: entry.input ?? ["text", "image"],
-        contextWindow: entry.contextWindow ?? 200_000,
-        maxTokens: entry.maxTokens ?? 65_536,
+        reasoning: entry.reasoning ?? prior?.reasoning ?? true,
+        input: entry.input ?? (prior?.input as Array<"text" | "image"> | undefined) ?? ["text", "image"],
+        contextWindow: entry.contextWindow ?? prior?.contextWindow ?? 200_000,
+        maxTokens: entry.maxTokens ?? prior?.maxTokens ?? 65_536,
         cost,
         ...(mergedHeaders ? { headers: mergedHeaders } : {}),
         ...(Object.keys(mergedCompat).length > 0 ? { compat: mergedCompat as Model<Api>["compat"] } : {}),
-        ...(entry.thinkingLevelMap ? { thinkingLevelMap: entry.thinkingLevelMap as never } : {}),
-        ...(mergedLimits ? { inputLimits: mergedLimits as never } : {}),
-        ...(entry.promptCache ? { promptCache: entry.promptCache as never } : {}),
-        ...(entry.samplingParams ? { samplingParams: entry.samplingParams as never } : {}),
-        baseUrl: entryUrl,
-        apiKey: entryApiKey,
+        ...(mergedThinkingMap ? { thinkingLevelMap: mergedThinkingMap } : {}),
+        ...(mergedLimits ? { inputLimits: mergedLimits } : {}),
+        ...(mergedPromptCache ? { promptCache: mergedPromptCache } : {}),
+        ...(mergedSampling ? { samplingParams: mergedSampling } : {}),
+        baseUrl: endpoint.baseUrl,
+        apiKey: endpoint.apiKey,
       } as ModelWithFallback;
-      if (entry.fallback?.trim()) {
-        pendingFallbacks.push([id, entry.fallback.trim()]);
+
+      if (entry.fallback === null) {
+        pendingFallbacks.delete(id);
+      } else if (entry.fallback?.trim()) {
+        pendingFallbacks.set(id, entry.fallback.trim());
       }
     }
   }
-  return pendingFallbacks;
 }
 
 /**
- * Build the active model registry purely from declarative `pi-agent`-style `models.json`
- * (`options.config`, `options.modelsFile`, `env.MAY_MODELS_FILE`, `options.sharedRoot/models.json`,
- * or `./shared/models.json` when no explicit source option is given).
- * Host code intentionally hardcodes zero model IDs.
+ * Build the active model registry from the SDK's declarative `default-models.json`
+ * baseline plus an optional `pi-agent`-style `shared/models.json` overlay
+ * (`options.config`, `options.modelsFile`, `env.MAY_MODELS_FILE`, or `options.sharedRoot/models.json`).
  */
 export function createModelRegistry(
   env: NodeJS.ProcessEnv = process.env,
   options?: CreateModelRegistryOptions,
 ): ModelRegistry {
   const registry: ModelRegistry = {};
-  let parsed: ModelsJsonConfig | undefined = options?.config;
-  let sourceLabel = "inline models config";
+  const pendingFallbacks = new Map<string, string>();
 
-  if (!parsed) {
-    const explicitPath =
+  applyModelsJsonConfig(registry, defaultModels as unknown as ModelsJsonConfig, env, pendingFallbacks);
+
+  let overlayLabel = "default-models.json";
+  if (options?.config) {
+    overlayLabel = "inline models config";
+    applyModelsJsonConfig(registry, options.config, env, pendingFallbacks);
+  } else {
+    const modelsFilePath =
       options?.modelsFile?.trim() ||
       env.MAY_MODELS_FILE?.trim() ||
       (options?.sharedRoot ? join(options.sharedRoot, "models.json") : undefined);
-    const modelsFilePath =
-      explicitPath ??
-      (!options ? resolve(process.cwd(), "shared", "models.json") : undefined);
-
     if (modelsFilePath && existsSync(modelsFilePath)) {
-      parsed = JSON.parse(readFileSync(modelsFilePath, "utf8")) as ModelsJsonConfig;
-      sourceLabel = modelsFilePath;
-    } else if (modelsFilePath) {
-      // Compatibility path for active or worker-pinned pre-v7 releases created before models.json snapshot capture.
-      const releaseManifestPath = resolve(dirname(modelsFilePath), "..", "release.json");
-      if (existsSync(releaseManifestPath)) {
-        try {
-          const manifest = JSON.parse(readFileSync(releaseManifestPath, "utf8")) as {
-            id?: unknown;
-            sourceCommit?: unknown;
-          };
-          if (typeof manifest.id === "string" && !manifest.id.endsWith("-definitions-v7")) {
-            if (
-              options?.projectRoot &&
-              typeof manifest.sourceCommit === "string" &&
-              /^[0-9a-f]{40}$/.test(manifest.sourceCommit)
-            ) {
-              try {
-                const committed = execFileSync(
-                  "git",
-                  ["-C", options.projectRoot, "show", `${manifest.sourceCommit}:shared/models.json`],
-                  { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-                );
-                parsed = JSON.parse(committed) as ModelsJsonConfig;
-                sourceLabel = `${manifest.sourceCommit}:shared/models.json`;
-              } catch {
-                // Commit predates shared/models.json; use complete pre-v7 compatibility catalog below.
-              }
-            }
-            if (!parsed) {
-              parsed = legacyPreV7Models as unknown as ModelsJsonConfig;
-              sourceLabel = "legacy-pre-v7-models.json";
-            }
-          }
-        } catch {
-          // Malformed release metadata yields empty registry.
-        }
-      }
+      const parsed = JSON.parse(readFileSync(modelsFilePath, "utf8")) as ModelsJsonConfig;
+      overlayLabel = modelsFilePath;
+      applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
     }
   }
 
-  if (!parsed) return registry;
-
-  const fallbacks = applyModelsJsonConfig(registry, parsed, env);
-  for (const [modelId, fallbackId] of fallbacks) {
+  for (const [modelId, fallbackId] of pendingFallbacks.entries()) {
+    const source = registry[modelId];
+    if (!source) continue;
     const target = registry[fallbackId];
     if (!target) {
-      throw new Error(`Model '${modelId}' in ${sourceLabel} references unknown fallback '${fallbackId}'`);
+      throw new Error(`Model '${modelId}' in ${overlayLabel} references unknown fallback '${fallbackId}'`);
     }
-    registry[modelId]!.fallbackModel = target;
+    if (target.baseUrl !== source.baseUrl || target.apiKey !== source.apiKey) {
+      throw new Error(
+        `Model '${modelId}' in ${overlayLabel} cannot use fallback '${fallbackId}' across different baseUrl or apiKey credentials`,
+      );
+    }
+    source.fallbackModel = target;
   }
   return registry;
 }

@@ -142,9 +142,9 @@ export async function buildSandbox(spec: SandboxSpec = {}): Promise<Sandbox> {
   mkdirSync(agentsRoot, { recursive: true });
   mkdirSync(sharedRoot, { recursive: true });
 
-  // Minimal shared/common-sense.md and shared/models.json for the test sandbox.
+  // Minimal shared/common-sense.md so prompt assembly doesn't fail.
+  // Daemon reads this lazily during agent session start; not at boot.
   writeFileSync(join(sharedRoot, "common-sense.md"), "# Test environment\n");
-  copyFixtureFile("shared/models.json", join(sharedRoot, "models.json"));
 
   // Fixture workflows live under the tmp sandbox and import the public
   // SDK package name, just like real agent-owned code. Expose the workspace SDK

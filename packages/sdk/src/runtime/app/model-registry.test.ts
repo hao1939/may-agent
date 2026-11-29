@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
@@ -92,10 +92,27 @@ const fixtureConfig: ModelsJsonConfig = {
 };
 
 describe("model registry", () => {
-  it("hardcodes zero models in Host code when models.json is absent", () => {
+  it("loads the declarative default-models.json baseline when shared/models.json is absent, and allows enabled:false removal", () => {
     const emptyShared = mkdtempSync(join(tmpdir(), "may-empty-models-"));
     try {
-      expect(createModelRegistry({}, { sharedRoot: emptyShared })).toEqual({});
+      const baseline = createModelRegistry({}, { sharedRoot: emptyShared });
+      expect(baseline["gemini-4-neon"]?.id).toBe("gemini-4-neon");
+      expect(baseline["gpt-6.1-sol"]?.id).toBe("gpt-6.1-sol");
+      expect(baseline["claude-opus-5"]?.id).toBe("claude-opus-5");
+
+      const disabled = createModelRegistry(
+        {},
+        {
+          config: {
+            providers: {
+              "github-copilot": {
+                models: [{ id: "gpt-5.4", enabled: false }],
+              },
+            },
+          },
+        },
+      );
+      expect(disabled["gpt-5.4"]).toBeUndefined();
     } finally {
       rmSync(emptyShared, { recursive: true, force: true });
     }
@@ -319,37 +336,60 @@ describe("model registry", () => {
     ).toThrow(label);
   });
 
-  it("switches to the fallback route's apiKey without leaking the primary credential on Copilot IDE token expiry", async () => {
-    const registry = createModelRegistry(
-      {
-        COPILOT_KEY: "primary-copilot-secret",
-        ANTHROPIC_KEY: "fallback-anthropic-secret",
-      },
-      {
-        config: {
-          providers: {
-            anthropic: {
-              baseUrl: "https://anthropic.example.test",
-              apiKey: "$ANTHROPIC_KEY",
-              api: "anthropic-messages",
-              models: [{ id: "claude-opus-5", contextWindow: 200_000 }],
-            },
-            "github-copilot": {
-              baseUrl: "https://copilot.example.test",
-              apiKey: "$COPILOT_KEY",
-              api: "openai-responses",
-              models: [{ id: "gpt-6.1-terra", contextWindow: 400_000, fallback: "claude-opus-5" }],
+  it("rejects cross-credential or cross-endpoint fallbacks and model-level baseUrl overrides, and compacts or rejects oversized fallback inputs", async () => {
+    expect(() =>
+      createModelRegistry(
+        {
+          COPILOT_KEY: "primary-copilot-secret",
+          ANTHROPIC_KEY: "fallback-anthropic-secret",
+        },
+        {
+          config: {
+            providers: {
+              anthropic: {
+                baseUrl: "https://anthropic.example.test",
+                apiKey: "$ANTHROPIC_KEY",
+                api: "anthropic-messages",
+                models: [{ id: "claude-opus-5", contextWindow: 200_000 }],
+              },
+              "github-copilot": {
+                baseUrl: "https://copilot.example.test",
+                apiKey: "$COPILOT_KEY",
+                api: "openai-responses",
+                models: [{ id: "gpt-6.1-terra", contextWindow: 400_000, fallback: "claude-opus-5" }],
+              },
             },
           },
         },
-      },
-    );
+      ),
+    ).toThrow("cannot use fallback 'claude-opus-5' across different baseUrl or apiKey credentials");
 
-    const seenCalls: Array<{ modelId: string; apiKey?: string; headers?: unknown; msgCount: number }> = [];
-    const wrapped = withGithubCopilotIdeTokenRecovery((model, ctx, opts) => {
-      seenCalls.push({ modelId: model.id, apiKey: opts?.apiKey, headers: opts?.headers, msgCount: ctx.messages.length });
+    expect(() =>
+      createModelRegistry(
+        {},
+        {
+          config: {
+            providers: {
+              "github-copilot": {
+                models: [{ id: "bad-url", baseUrl: "$MISSING_MODEL_URL" } as any],
+              },
+            },
+          },
+        },
+      ),
+    ).toThrow("cannot override baseUrl");
+
+    // Same-gateway recovery compacts a 210k multi-turn transcript below the 200k fallback window,
+    // and rejects an oversized uncompactable last message (>200k) before streaming!
+    const registry = createModelRegistry({
+      MODEL_BASE_URL: "https://gateway.example.test",
+      MODEL_API_KEY: "shared-gateway-key",
+    });
+    const seenCalls: Array<{ modelId: string; msgCount: number }> = [];
+    const wrapped = withGithubCopilotIdeTokenRecovery((model, ctx) => {
+      seenCalls.push({ modelId: model.id, msgCount: ctx.messages.length });
       const stream = createAssistantMessageEventStream();
-      if (seenCalls.length === 1) {
+      if (model.id === "gpt-6.1-terra") {
         queueMicrotask(() => {
           stream.push({
             type: "error",
@@ -402,35 +442,34 @@ describe("model registry", () => {
     });
 
     const primary = registry["gpt-6.1-terra"]!;
-    const longChunk = "word ".repeat(52_500);
-    const originalMessages = [
+    const longChunk = "word ".repeat(31_500); // ~52.5k estimated tokens per message -> ~210k across 4 messages
+    const multiTurnMessages = [
       { role: "user" as const, content: longChunk, timestamp: 1 },
       { role: "assistant" as const, content: [{ type: "text" as const, text: longChunk }], timestamp: 2 },
       { role: "user" as const, content: longChunk, timestamp: 3 },
       { role: "assistant" as const, content: [{ type: "text" as const, text: longChunk }], timestamp: 4 },
     ];
-    const resStream = wrapped(
-      primary,
-      { messages: originalMessages as any },
-      { apiKey: primary.apiKey, headers: { Authorization: "Bearer primary-copilot-secret" } },
-    );
-    const finalMsg = await resStream.result();
-    expect(finalMsg.stopReason).toBe("stop");
+    const okMsg = await wrapped(primary, { messages: multiTurnMessages as any }, { apiKey: primary.apiKey }).result();
+    expect(okMsg.stopReason).toBe("stop");
     expect(seenCalls).toHaveLength(2);
-    expect(seenCalls[0]).toMatchObject({
-      modelId: "gpt-6.1-terra",
-      apiKey: "primary-copilot-secret",
-      headers: { Authorization: "Bearer primary-copilot-secret" },
-      msgCount: 4,
-    });
     expect(seenCalls[1]?.modelId).toBe("claude-opus-5");
-    expect(seenCalls[1]?.apiKey).toBe("fallback-anthropic-secret");
-    expect(seenCalls[1]?.headers).toBeUndefined();
-    expect(seenCalls[1]?.msgCount).toBeLessThan(originalMessages.length);
-    expect(originalMessages).toHaveLength(4);
+    expect(seenCalls[1]?.msgCount).toBeLessThan(multiTurnMessages.length);
+    expect(multiTurnMessages).toHaveLength(4);
+
+    // Oversized single newest user message (>200k tokens) cannot fit in fallback window -> rejected before streaming!
+    seenCalls.length = 0;
+    const hugeLastMsg = [{ role: "user" as const, content: "x".repeat(650_000), timestamp: 1 }];
+    const blockedMsg = await wrapped(
+      primary,
+      { systemPrompt: "System instructions", messages: hugeLastMsg as any },
+      { apiKey: primary.apiKey },
+    ).result();
+    expect(blockedMsg.stopReason).toBe("error");
+    expect(blockedMsg.errorMessage).toContain("exceeds claude-opus-5 context window");
+    expect(seenCalls).toEqual([{ modelId: "gpt-6.1-terra", msgCount: 1 }]);
   });
 
-  it("isolates default MODEL_API_KEY from custom external baseUrl providers and preserves full pre-v7 catalog compat & cost tiers", () => {
+  it("isolates default MODEL_API_KEY from custom external baseUrl providers and preserves full default-models.json compat & cost tiers", () => {
     const isolated = createModelRegistry(
       { MODEL_BASE_URL: "http://local-gw:4000", MODEL_API_KEY: "secret-gw-token" },
       {
@@ -446,31 +485,21 @@ describe("model registry", () => {
     );
     expect(isolated["ext-model"]?.apiKey).toBe("not-needed");
 
-    const releaseDir = mkdtempSync(join(tmpdir(), "may-prev7-"));
-    try {
-      mkdirSync(join(releaseDir, "shared"), { recursive: true });
-      writeFileSync(join(releaseDir, "release.json"), JSON.stringify({ version: 3, id: "abc-definitions-v6" }));
-      const preV7 = createModelRegistry(
-        { MODEL_BASE_URL: "http://local-gw:4000", MODEL_API_KEY: "gw-key" },
-        { sharedRoot: join(releaseDir, "shared") },
-      );
-      expect(preV7["claude-opus-4.7"]?.compat).toMatchObject({
-        forceAdaptiveThinking: true,
-        supportsTemperature: false,
-      });
-      expect(preV7["gemini-3.1-pro-preview"]?.compat).toMatchObject({
-        supportsStore: false,
-        supportsDeveloperRole: false,
-        supportsReasoningEffort: false,
-      });
-      expect(preV7["gpt-5.4"]?.cost.tiers).toMatchObject([
-        { inputTokensAbove: 272_000, input: 5, output: 22.5, cacheRead: 0.5, cacheWrite: 0 },
-      ]);
-      expect(preV7["gpt-5.5"]?.cost.tiers).toMatchObject([
-        { inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 0 },
-      ]);
-    } finally {
-      rmSync(releaseDir, { recursive: true, force: true });
-    }
+    const defaults = createModelRegistry({ MODEL_BASE_URL: "http://local-gw:4000", MODEL_API_KEY: "gw-key" });
+    expect(defaults["claude-opus-4.7"]?.compat).toMatchObject({
+      forceAdaptiveThinking: true,
+      supportsTemperature: false,
+    });
+    expect(defaults["gemini-3.1-pro-preview"]?.compat).toMatchObject({
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: false,
+    });
+    expect(defaults["gpt-5.4"]?.cost.tiers).toMatchObject([
+      { inputTokensAbove: 272_000, input: 5, output: 22.5, cacheRead: 0.5, cacheWrite: 0 },
+    ]);
+    expect(defaults["gpt-5.5"]?.cost.tiers).toMatchObject([
+      { inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 0 },
+    ]);
   });
 });

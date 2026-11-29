@@ -455,15 +455,16 @@ describe("agent registry loader", () => {
         makeRuntime(),
       );
       publishAgentGeneration(opts, makeRuntime(), gen1).finalize();
-      expect(Object.keys(opts.models).sort()).toEqual(["model-keep", "model-temp"]);
+      expect(opts.models["model-keep"]?.id).toBe("model-keep");
+      expect(opts.models["model-temp"]?.id).toBe("model-temp");
 
-      // 2. Delete model-temp from models.json -> model-temp must be evicted from opts.models
+      // 2. Delete model-temp and disable built-in gpt-5.4 via enabled:false -> both must be absent
       writeFileSync(
         join(root, "shared", "models.json"),
         JSON.stringify({
           providers: {
             "github-copilot": {
-              models: [{ id: "model-keep" }],
+              models: [{ id: "model-keep" }, { id: "gpt-5.4", enabled: false }],
             },
           },
         }),
@@ -474,9 +475,11 @@ describe("agent registry loader", () => {
         makeRuntime(),
       );
       publishAgentGeneration(opts, makeRuntime(), gen2).finalize();
-      expect(Object.keys(opts.models)).toEqual(["model-keep"]);
+      expect(opts.models["model-keep"]?.id).toBe("model-keep");
+      expect(opts.models["model-temp"]).toBeUndefined();
+      expect(opts.models["gpt-5.4"]).toBeUndefined();
 
-      // 3. Delete models.json completely (with 0 agents requiring models) -> opts.models becomes empty
+      // 3. Delete models.json completely -> custom model-keep is evicted while built-in defaults (including gpt-5.4) return
       rmSync(join(root, "shared", "models.json"));
       rmSync(agentDir, { recursive: true, force: true });
       const rel3 = store.stage();
@@ -485,7 +488,9 @@ describe("agent registry loader", () => {
         makeRuntime(),
       );
       publishAgentGeneration(opts, makeRuntime(), gen3).finalize();
-      expect(Object.keys(opts.models)).toEqual([]);
+      expect(opts.models["model-keep"]).toBeUndefined();
+      expect(opts.models["gpt-5.4"]?.id).toBe("gpt-5.4");
+      expect(opts.models["claude-opus-5"]?.id).toBe("claude-opus-5");
 
       // 4. Pre-v7 accepted release compatibility even when working-tree shared/models.json is malformed/dirty!
       const preV7Root = join(opts.persistDir, "releases", "app-definitions", "legacy-definitions-v6");

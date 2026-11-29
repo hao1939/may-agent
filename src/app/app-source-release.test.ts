@@ -503,21 +503,19 @@ describe("App source releases", () => {
     }
   });
 
-  it("preserves an accepted pre-models.json v5 release across startup, and upgrades pre-v7 releases whose sourceCommit already tracked shared/models.json", async () => {
+  it("preserves an accepted v5 release across startup even when source has advanced or is dirty", async () => {
     const { root, stateDir, appPath } = await fixture();
     const store = new DefinitionSourceReleaseStore(root, stateDir);
-
-    // 1. Pre-models.json commit0: accepted v5 release stays at v5Id even when HEAD advances and worktree is dirty
-    const initialV7 = store.stage();
-    const v5Id = initialV7.id.replace(/-definitions-v7$/, "-definitions-v5");
+    const v6 = store.stage();
+    const v5Id = v6.id.replace(/-definitions-v7$/, "-definitions-v5");
     const v5Root = join(stateDir, "releases", "app-definitions", v5Id);
-    renameSync(initialV7.root, v5Root);
+    renameSync(v6.root, v5Root);
     writeFileSync(
       join(v5Root, "release.json"),
-      `${JSON.stringify({ version: 3, id: v5Id, sourceCommit: initialV7.sourceCommit }, null, 2)}\n`,
+      `${JSON.stringify({ version: 3, id: v5Id, sourceCommit: v6.sourceCommit }, null, 2)}\n`,
     );
     store.activate({
-      ...initialV7,
+      ...v6,
       id: v5Id,
       root: v5Root,
       agentsRoot: join(v5Root, "agents"),
@@ -525,18 +523,6 @@ describe("App source releases", () => {
       sharedRoot: join(v5Root, "shared"),
     });
 
-    // 2. Commit shared/models.json at commitA, simulate a pre-change v6 release lacking models.json
-    writeFileSync(
-      join(root, "shared", "models.json"),
-      JSON.stringify({ providers: { "github-copilot": { models: [{ id: "gpt-6.1-sol" }] } } }),
-    );
-    await git(root, "add", "shared/models.json");
-    await git(root, "commit", "-qm", "commit shared/models.json");
-    const commitAV7 = store.stage();
-    expect(commitAV7.id).toEndWith("-definitions-v7");
-    expect(existsSync(join(commitAV7.sharedRoot, "models.json"))).toBeTrue();
-
-    // Advance HEAD to commitB AND dirty the worktree while v5 (commit0) is still active
     writeFileSync(
       appPath,
       `export default { id: "sample-unaccepted", version: 2, agent: "worker", inputSchema: { type: "object" } };\n`,
@@ -544,37 +530,10 @@ describe("App source releases", () => {
     await git(root, "add", appPath);
     await git(root, "commit", "-qm", "advance HEAD without reload");
     writeFileSync(appPath, `export default { id: "dirty-worktree", version: 3 };\n`);
-    writeFileSync(join(root, "shared", "models.json"), "{ broken-mutable-json");
 
-    const ensuredV5 = new DefinitionSourceReleaseStore(root, stateDir).ensureCurrent();
-    expect(ensuredV5.id).toBe(v5Id);
-    expect(readFileSync(join(ensuredV5.projectsRoot, "sample.app", "app.js"), "utf8")).toContain("sample-v1");
-
-    // 3. Now activate a pre-change v6 release at commitA (lacking models.json on disk) and verify ensureCurrent()
-    // migrates it in-place to commitA-definitions-v7 from pinned commitA despite dirty worktree & newer HEAD!
-    const v6Id = commitAV7.id.replace(/-definitions-v7$/, "-definitions-v6");
-    const v6Root = join(stateDir, "releases", "app-definitions", v6Id);
-    renameSync(commitAV7.root, v6Root);
-    rmSync(join(v6Root, "shared", "models.json"), { force: true });
-    writeFileSync(
-      join(v6Root, "release.json"),
-      `${JSON.stringify({ version: 3, id: v6Id, sourceCommit: commitAV7.sourceCommit }, null, 2)}\n`,
-    );
-    store.activate({
-      ...commitAV7,
-      id: v6Id,
-      root: v6Root,
-      agentsRoot: join(v6Root, "agents"),
-      projectsRoot: join(v6Root, "projects"),
-      sharedRoot: join(v6Root, "shared"),
-    });
-
-    const migrated = new DefinitionSourceReleaseStore(root, stateDir).ensureCurrent();
-    expect(migrated.id).toBe(commitAV7.id);
-    expect(existsSync(join(migrated.sharedRoot, "models.json"))).toBeTrue();
-    expect(JSON.parse(readFileSync(join(migrated.sharedRoot, "models.json"), "utf8")).providers["github-copilot"].models[0].id).toBe(
-      "gpt-6.1-sol",
-    );
+    const ensured = new DefinitionSourceReleaseStore(root, stateDir).ensureCurrent();
+    expect(ensured.id).toBe(v5Id);
+    expect(readFileSync(join(ensured.projectsRoot, "sample.app", "app.js"), "utf8")).toContain("sample-v1");
   });
 
   it("does not traverse external symlinked top-level roots when stripping non-source entries", async () => {

@@ -1000,6 +1000,7 @@ const GITHUB_COPILOT_IDE_TOKEN_EXPIRED_PATTERN =
   /Github_copilotException\s*-\s*IDE token expired:\s*unauthorized:\s*token expired/i;
 
 type ModelWithDeclaredFallback = Parameters<StreamFunction>[0] & {
+  apiKey?: string;
   fallbackModel?: Parameters<StreamFunction>[0] & { apiKey?: string };
 };
 
@@ -1035,10 +1036,20 @@ function streamFailureMessage(model: Parameters<StreamFunction>[0], error: unkno
 
 type SimpleStreamFunction = StreamFunction<Api, SimpleStreamOptions>;
 
+function estimateFullRequestInputTokens(context: Parameters<SimpleStreamFunction>[1]): number {
+  const messages = Array.isArray(context.messages) ? (context.messages as unknown as AgentMessage[]) : [];
+  const msgTokens = computeTokensWithScale(messages).tokens;
+  const rawCtx = context as { systemPrompt?: unknown; tools?: unknown };
+  const sysChars = typeof rawCtx.systemPrompt === "string" ? rawCtx.systemPrompt.length : 0;
+  const toolChars = Array.isArray(rawCtx.tools) && rawCtx.tools.length > 0 ? JSON.stringify(rawCtx.tools).length : 0;
+  return msgTokens + Math.ceil((sysChars + toolChars) / 3);
+}
+
 /**
- * Switch once to a model's independent fallback when GitHub Copilot immediately
- * reports its IDE credential expired. The caller's context and options objects are
- * reused unchanged, preserving transcript/session ownership across the provider hop.
+ * Switch once to a model's same-gateway fallback when GitHub Copilot immediately
+ * reports its IDE credential expired. Compacts context to fit the fallback window
+ * and aborts cleanly if uncompactable input (including instructions/tools/last message)
+ * still exceeds the fallback model's contextWindow.
  */
 export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction): SimpleStreamFunction {
   return (model, context, options) => {
@@ -1055,39 +1066,50 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
           primary.fallbackModel &&
           isGithubCopilotIdeTokenExpired(event.error)
         ) {
-          // Never forward primary provider credentials, headers, or env to an independent fallback provider.
-          const sameUnkeyedRoute =
-            primary.fallbackModel.apiKey === undefined && primary.fallbackModel.baseUrl === primary.baseUrl;
-          const fallbackOptions: SimpleStreamOptions | undefined = sameUnkeyedRoute
-            ? options
-            : (() => {
-                const { apiKey: _primaryKey, headers: _primaryHeaders, env: _primaryEnv, ...safeOptions } =
-                  options ?? {};
-                return primary.fallbackModel.apiKey !== undefined
-                  ? { ...safeOptions, apiKey: primary.fallbackModel.apiKey }
-                  : safeOptions;
-              })();
-
-          // Bound the transcript to the fallback model's context window without mutating the caller's messages array.
-          let fallbackContext = context;
           if (
-            Array.isArray(context.messages) &&
-            typeof primary.fallbackModel.contextWindow === "number" &&
-            Number.isFinite(primary.fallbackModel.contextWindow) &&
-            primary.fallbackModel.contextWindow > 0
+            (primary.fallbackModel.baseUrl && primary.baseUrl && primary.fallbackModel.baseUrl !== primary.baseUrl) ||
+            (primary.fallbackModel.apiKey !== undefined &&
+              primary.apiKey !== undefined &&
+              primary.fallbackModel.apiKey !== primary.apiKey)
           ) {
-            const compacted = await createCompactionTransform(primary.fallbackModel)(
-              context.messages as unknown as AgentMessage[],
+            const credErr = streamFailureMessage(
+              primary,
+              new Error("Copilot IDE token recovery aborted: fallback route must share the primary endpoint and credential"),
             );
-            if (compacted !== (context.messages as unknown as AgentMessage[])) {
-              fallbackContext = {
-                ...context,
-                messages: compacted as unknown as typeof context.messages,
-              };
+            recovered.push({ type: "error", reason: "error", error: credErr });
+            recovered.end(credErr);
+            return;
+          }
+
+          let fallbackContext = context;
+          const fbWindow = primary.fallbackModel.contextWindow;
+          if (typeof fbWindow === "number" && Number.isFinite(fbWindow) && fbWindow > 0) {
+            if (Array.isArray(context.messages)) {
+              const compacted = await createCompactionTransform(primary.fallbackModel)(
+                context.messages as unknown as AgentMessage[],
+              );
+              if (compacted !== (context.messages as unknown as AgentMessage[])) {
+                fallbackContext = {
+                  ...context,
+                  messages: compacted as unknown as typeof context.messages,
+                };
+              }
+            }
+            const totalInputTokens = estimateFullRequestInputTokens(fallbackContext);
+            if (totalInputTokens > fbWindow) {
+              const budgetErr = streamFailureMessage(
+                primary.fallbackModel,
+                new Error(
+                  `Copilot IDE token recovery aborted: fallback input (${totalInputTokens} estimated tokens) exceeds ${primary.fallbackModel.id} context window (${fbWindow})`,
+                ),
+              );
+              recovered.push({ type: "error", reason: "error", error: budgetErr });
+              recovered.end(budgetErr);
+              return;
             }
           }
 
-          const fallbackResponse = stream(primary.fallbackModel, fallbackContext, fallbackOptions);
+          const fallbackResponse = stream(primary.fallbackModel, fallbackContext, options);
           for await (const fallbackEvent of fallbackResponse) {
             recovered.push(fallbackEvent as AssistantMessageEvent);
           }
@@ -1099,6 +1121,7 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
     })().catch((error) => {
       const failure = streamFailureMessage(model, error);
       recovered.push({ type: "error", reason: "error", error: failure });
+      recovered.end(failure);
     });
     return recovered;
   };

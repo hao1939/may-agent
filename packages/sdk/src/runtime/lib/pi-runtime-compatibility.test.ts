@@ -14,33 +14,11 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-it("retains declarative endpoint model identities and their protocol metadata from models.json", () => {
-  const models = createModelRegistry(
-    {
-      MODEL_BASE_URL: "https://gateway.example.test",
-      MODEL_API_KEY: "synthetic-key",
-    },
-    {
-      config: {
-        providers: {
-          "github-copilot": {
-            baseUrl: "$MODEL_BASE_URL",
-            apiKey: "$MODEL_API_KEY",
-            models: [
-              { id: "gpt-5.4", api: "openai-responses", maxTokens: 128_000 },
-              { id: "gpt-5.5", api: "openai-responses", maxTokens: 128_000 },
-              {
-                id: "claude-opus-4.7",
-                api: "anthropic-messages",
-                maxTokens: 32_000,
-                compat: { forceAdaptiveThinking: true, supportsTemperature: false },
-              },
-            ],
-          },
-        },
-      },
-    },
-  );
+it("retains retired endpoint model identities and their protocol metadata", () => {
+  const models = createModelRegistry({
+    MODEL_BASE_URL: "https://gateway.example.test",
+    MODEL_API_KEY: "synthetic-key",
+  });
   for (const id of ["gpt-5.4", "gpt-5.5", "claude-opus-4.7"]) {
     expect(models[id]).toMatchObject({
       id,
