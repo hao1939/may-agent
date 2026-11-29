@@ -116,6 +116,22 @@ describe("model registry", () => {
         },
       );
       expect(disabled["gpt-5.4"]).toBeUndefined();
+
+      // Replacing a fallback-enabled baseline model via baseModels without a fallback clears the baseline fallback
+      // (both across endpoints and on the same gateway).
+      const baseSol = {
+        ...baseline["gpt-6.1-sol"]!,
+        baseUrl: "https://independent-sol.example.test/v1",
+        apiKey: "sol-only-key",
+        fallbackModel: undefined,
+      };
+      const replacedCrossEndpoint = createModelRegistry({}, { baseModels: { "gpt-6.1-sol": baseSol } });
+      expect(replacedCrossEndpoint["gpt-6.1-sol"]?.baseUrl).toBe("https://independent-sol.example.test/v1");
+      expect(replacedCrossEndpoint["gpt-6.1-sol"]?.fallbackModel).toBeUndefined();
+
+      const sameGwNoFallback = { ...baseline["gpt-6.1-sol"]!, fallbackModel: undefined };
+      const replacedSameGw = createModelRegistry({}, { baseModels: { "gpt-6.1-sol": sameGwNoFallback } });
+      expect(replacedSameGw["gpt-6.1-sol"]?.fallbackModel).toBeUndefined();
     } finally {
       rmSync(emptyShared, { recursive: true, force: true });
     }

@@ -215,6 +215,8 @@ export function applyModelsJsonConfig(
         pendingFallbacks.delete(id);
       } else if (entry.fallback?.trim()) {
         pendingFallbacks.set(id, entry.fallback.trim());
+      } else if (prior && (prior.baseUrl !== endpoint.baseUrl || prior.apiKey !== endpoint.apiKey)) {
+        pendingFallbacks.delete(id);
       }
     }
   }
@@ -236,6 +238,7 @@ export function createModelRegistry(
 
   if (options?.baseModels) {
     for (const [id, model] of Object.entries(options.baseModels)) {
+      pendingFallbacks.delete(id);
       const copy = { ...model } as ModelWithFallback;
       if (copy.fallbackModel?.id) {
         pendingFallbacks.set(id, copy.fallbackModel.id);
