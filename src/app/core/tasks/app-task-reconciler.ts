@@ -1302,10 +1302,16 @@ export function observeAppTaskIntent(
   if (input.admissionKey !== undefined && !admissionKey) {
     throw new Error("Task admission key must be non-empty when provided");
   }
-  const tree = config.resourceStore.readTaskContext({
-    taskIds: [input.intent.id, input.intent.parentId, ...(input.intent.dependsOn ?? [])],
-    ...(admissionKey ? { admissionIds: [admissionKey] } : {}),
-  });
+  const tree = config.resourceStore.readTaskContext(
+    {
+      taskIds: [input.intent.id, input.intent.parentId, ...(input.intent.dependsOn ?? [])],
+      ...(admissionKey ? { admissionIds: [admissionKey] } : {}),
+    },
+    { includeHistory: false, childLimit: 0 },
+  );
+  const currentAttemptId = tree.resources?.[input.intent.id]?.status.currentAttemptId;
+  const currentAttempt = currentAttemptId ? config.resourceStore.readAttempt(currentAttemptId) : null;
+  if (currentAttempt) tree.attempts = { [currentAttempt.metadata.id]: currentAttempt };
   // Preserve the established admission hash encoding while exposing only agent to Apps.
   const { agent: authoredAgent, ...requirements } = input.intent;
   const requestHash = createHash("sha256")
