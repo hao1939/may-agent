@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -704,6 +704,33 @@ describe("App task reconciler state", () => {
     expect(attempt?.sessionId).toBeUndefined();
     expect(attempt?.lease?.sessionId).toBeUndefined();
     expect(Date.parse(attempt?.lease?.expiresAt ?? "")).toBeGreaterThan(Date.now());
+  });
+
+  it("admits child input without sibling or attempt-history scans and preserves readiness", () => {
+    const { config, store } = fixture();
+    const children = ["running", "idle", "sibling"].map((id) => ({ ...intent(), id }));
+    for (const child of children) {
+      observeAppTaskIntent(config, { intent: child, appAgent: "app-owner" });
+      const claim = claimObservedAppTask(config, { taskId: child.id, appAgent: "app-owner", handler: "workflow:known-workflow" });
+      if (claim.kind !== "claimed") throw new Error("expected historical claim");
+      expect(releaseStaleAppTaskResult(config, claim).status).toBe("released");
+    }
+    const running = claimObservedAppTask(config, { taskId: "running", appAgent: "app-owner", handler: "workflow:known-workflow" });
+    if (running.kind !== "claimed") throw new Error("expected running claim");
+    expect(store.readAttempt(running.attemptId)?.state).toBe("running");
+    expect(store.readTask("idle")?.status.phase).toBe("pending");
+    const prepare = spyOn(store.db, "prepare");
+    try {
+      for (const child of children.slice(0, 2))
+        observeAppTaskIntent(config, { intent: child, appAgent: "app-owner", trigger: { type: "sample.feedback", data: {} } });
+      const queries = prepare.mock.calls.map(([sql]) => sql);
+      expect(queries.some((sql) => /SELECT\b[\s\S]*?\bFROM\s+app_task_relations/i.test(sql))).toBe(false);
+      expect(queries.join("\n")).not.toMatch(/ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY task_id/i);
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(store.db.prepare("SELECT task_id, ready FROM app_tasks WHERE app_id = ? AND task_id IN (?, ?) ORDER BY task_id")
+      .all(store.appId, "running", "idle")).toEqual([{ task_id: "idle", ready: 1 }, { task_id: "running", ready: 0 }]);
   });
 
   it("writes only attempts changed by a reconciliation", () => {
