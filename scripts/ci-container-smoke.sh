@@ -222,8 +222,9 @@ container_id=$(docker create --init --publish 127.0.0.1::8080 \
   --env MODEL_API_KEY=ci-unused \
   "$image_ref" --socket --web)
 # The image intentionally ships no operator-owned agents. Supply the same
-# committed test agents as the daemon tests, without mounting an installation.
+# committed test agents and shared model fixture as the daemon tests.
 docker cp test/e2e/fixtures/agents "$container_id:/app/agents"
+docker cp test/e2e/fixtures/shared "$container_id:/app/shared"
 docker start "$container_id" >/dev/null
 address=$(docker port "$container_id" 8080/tcp)
 ready=false

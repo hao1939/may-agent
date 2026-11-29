@@ -144,35 +144,7 @@ export async function buildSandbox(spec: SandboxSpec = {}): Promise<Sandbox> {
 
   // Minimal shared/common-sense.md and shared/models.json for the test sandbox.
   writeFileSync(join(sharedRoot, "common-sense.md"), "# Test environment\n");
-  writeFileSync(
-    join(sharedRoot, "models.json"),
-    `${JSON.stringify(
-      {
-        providers: {
-          anthropic: {
-            baseUrl: "$MODEL_BASE_URL",
-            apiKey: "$MODEL_API_KEY",
-            api: "anthropic-messages",
-            models: [
-              { id: "claude-opus-4-6", contextWindow: 72_000, maxTokens: 32_000 },
-              { id: "claude-opus-5", contextWindow: 200_000, maxTokens: 128_000 },
-            ],
-          },
-          "github-copilot": {
-            baseUrl: "$MODEL_BASE_URL",
-            apiKey: "$MODEL_API_KEY",
-            api: "openai-responses",
-            models: [
-              { id: "gpt-5.6-sol", contextWindow: 400_000, maxTokens: 128_000 },
-              { id: "gpt-6.1-sol", contextWindow: 400_000, maxTokens: 128_000 },
-            ],
-          },
-        },
-      },
-      null,
-      2,
-    )}\n`,
-  );
+  copyFixtureFile("shared/models.json", join(sharedRoot, "models.json"));
 
   // Fixture workflows live under the tmp sandbox and import the public
   // SDK package name, just like real agent-owned code. Expose the workspace SDK
