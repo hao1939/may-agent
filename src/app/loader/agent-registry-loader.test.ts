@@ -423,4 +423,102 @@ describe("agent registry loader", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("evicts removed models on entry deletion and file deletion, and preserves pre-v7 releases despite dirty working-tree models.json", async () => {
+    const root = tempRoot();
+    try {
+      const agentsRoot = join(root, "agents");
+      const agentDir = join(agentsRoot, "solo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(root, "shared"), { recursive: true });
+      mkdirSync(join(root, "projects"), { recursive: true });
+      writeFileSync(join(agentDir, "agent.json"), makeAgentJson("solo", "model-keep"));
+      writeFileSync(
+        join(root, "shared", "models.json"),
+        JSON.stringify({
+          providers: {
+            "github-copilot": {
+              models: [{ id: "model-keep" }, { id: "model-temp" }],
+            },
+          },
+        }),
+      );
+
+      // Start with empty daemon models (just like may.ts)
+      const opts = { ...makeOpts(root, agentsRoot, join(root, "projects")), models: {} };
+      const store = new DefinitionSourceReleaseStore(root, opts.persistDir);
+
+      // 1. Publish generation with model-keep + model-temp
+      const rel1 = store.stage();
+      const gen1 = await prepareAgents(
+        { ...opts, agentsRoot: rel1.agentsRoot, projectsRoot: rel1.projectsRoot, sharedRoot: rel1.sharedRoot, definitionSharedRoot: rel1.sharedRoot },
+        makeRuntime(),
+      );
+      publishAgentGeneration(opts, makeRuntime(), gen1).finalize();
+      expect(Object.keys(opts.models).sort()).toEqual(["model-keep", "model-temp"]);
+
+      // 2. Delete model-temp from models.json -> model-temp must be evicted from opts.models
+      writeFileSync(
+        join(root, "shared", "models.json"),
+        JSON.stringify({
+          providers: {
+            "github-copilot": {
+              models: [{ id: "model-keep" }],
+            },
+          },
+        }),
+      );
+      const rel2 = store.stage();
+      const gen2 = await prepareAgents(
+        { ...opts, agentsRoot: rel2.agentsRoot, projectsRoot: rel2.projectsRoot, sharedRoot: rel2.sharedRoot, definitionSharedRoot: rel2.sharedRoot },
+        makeRuntime(),
+      );
+      publishAgentGeneration(opts, makeRuntime(), gen2).finalize();
+      expect(Object.keys(opts.models)).toEqual(["model-keep"]);
+
+      // 3. Delete models.json completely (with 0 agents requiring models) -> opts.models becomes empty
+      rmSync(join(root, "shared", "models.json"));
+      rmSync(agentDir, { recursive: true, force: true });
+      const rel3 = store.stage();
+      const gen3 = await prepareAgents(
+        { ...opts, agentsRoot: rel3.agentsRoot, projectsRoot: rel3.projectsRoot, sharedRoot: rel3.sharedRoot, definitionSharedRoot: rel3.sharedRoot },
+        makeRuntime(),
+      );
+      publishAgentGeneration(opts, makeRuntime(), gen3).finalize();
+      expect(Object.keys(opts.models)).toEqual([]);
+
+      // 4. Pre-v7 accepted release compatibility even when working-tree shared/models.json is malformed/dirty!
+      const preV7Root = join(opts.persistDir, "releases", "app-definitions", "legacy-definitions-v6");
+      mkdirSync(join(preV7Root, "agents", "legacy-worker"), { recursive: true });
+      mkdirSync(join(preV7Root, "shared", "skills"), { recursive: true });
+      mkdirSync(join(preV7Root, "projects"), { recursive: true });
+      writeFileSync(join(preV7Root, "shared", "common-sense.md"), "");
+      writeFileSync(
+        join(preV7Root, "release.json"),
+        JSON.stringify({ version: 3, id: "legacy-definitions-v6" }),
+      );
+      writeFileSync(
+        join(preV7Root, "agents", "legacy-worker", "agent.json"),
+        makeAgentJson("legacy-worker", "claude-opus-4-6"),
+      );
+      // Corrupt mutable working-tree shared/models.json!
+      writeFileSync(join(root, "shared", "models.json"), "{ broken-unaccepted-json");
+
+      const preV7Gen = await prepareAgents(
+        {
+          ...opts,
+          agentsRoot: join(preV7Root, "agents"),
+          projectsRoot: join(preV7Root, "projects"),
+          sharedRoot: join(root, "shared"),
+          definitionSharedRoot: join(preV7Root, "shared"),
+        },
+        makeRuntime(),
+      );
+      publishAgentGeneration(opts, makeRuntime(), preV7Gen).finalize();
+      expect(opts.manager.agentNames()).toEqual(["global/legacy-worker"]);
+      expect(opts.models["claude-opus-4-6"]?.id).toBe("claude-opus-4-6");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

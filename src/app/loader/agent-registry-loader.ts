@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { SubagentManager } from "../../lib/manager.js";
@@ -9,12 +10,57 @@ import {
   createModelRegistry,
   listRuntimeAgentDirectories,
   readFileWritePolicy,
+  type ModelsJsonConfig,
 } from "@may-agent/sdk/runtime";
 import type { ModelWithApiKey, SubagentDefinition } from "@may-agent/sdk/runtime";
 import type { AppRegistry } from "../core/apps/registry.js";
 import type { EventBus } from "../core/events/bus.js";
 import { readAgentConfigFile, validateAgentConfig, type AgentConfig, type ValidationError } from "@may-agent/sdk/runtime";
+import legacyPreV7Models from "../legacy-pre-v7-models.json" with { type: "json" };
 import { buildTools } from "./toolset-loader.js";
+
+const baseModelsByTarget = new WeakMap<object, Record<string, ModelWithApiKey>>();
+
+function getStableBaseModels(target: Record<string, ModelWithApiKey>): Record<string, ModelWithApiKey> {
+  let base = baseModelsByTarget.get(target);
+  if (!base) {
+    base = { ...target };
+    baseModelsByTarget.set(target, base);
+  }
+  return base;
+}
+
+function loadReleaseModels(effectiveSharedRoot: string, projectRoot: string): Record<string, ModelWithApiKey> {
+  const sharedModelsPath = resolve(effectiveSharedRoot, "models.json");
+  if (existsSync(sharedModelsPath)) {
+    return createModelRegistry(process.env, { modelsFile: sharedModelsPath });
+  }
+  const releaseManifestPath = resolve(effectiveSharedRoot, "..", "release.json");
+  if (existsSync(releaseManifestPath)) {
+    let manifest: { id?: unknown; sourceCommit?: unknown } = {};
+    try {
+      manifest = JSON.parse(readFileSync(releaseManifestPath, "utf8")) as { id?: unknown; sourceCommit?: unknown };
+    } catch {
+      return {};
+    }
+    if (typeof manifest.id === "string" && !manifest.id.endsWith("-definitions-v7")) {
+      if (typeof manifest.sourceCommit === "string" && /^[0-9a-f]{40}$/.test(manifest.sourceCommit)) {
+        try {
+          const committedJson = execFileSync(
+            "git",
+            ["-C", projectRoot, "show", `${manifest.sourceCommit}:shared/models.json`],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+          );
+          return createModelRegistry(process.env, { config: JSON.parse(committedJson) as ModelsJsonConfig });
+        } catch {
+          // Commit predates shared/models.json; fall through to frozen pre-v7 compatibility catalog.
+        }
+      }
+      return createModelRegistry(process.env, { config: legacyPreV7Models as unknown as ModelsJsonConfig });
+    }
+  }
+  return {};
+}
 
 export interface AgentLoaderOptions {
   /** Published App addresses; discovery does not depend on Task scheduling. */
@@ -103,10 +149,11 @@ export async function prepareAgents(
   const { agentsRoot, projectRoot, projectsRoot, manager } = opts;
   const effectiveSharedRoot = opts.definitionSharedRoot ?? opts.sharedRoot ?? resolve(opts.projectRoot, "shared");
   const fileWritePolicy = readFileWritePolicy(effectiveSharedRoot, opts.projectRoot);
-  const sharedModelsPath = resolve(effectiveSharedRoot, "models.json");
-  const models: Record<string, ModelWithApiKey> = existsSync(sharedModelsPath)
-    ? { ...opts.models, ...createModelRegistry(process.env, { modelsFile: sharedModelsPath }) }
-    : opts.models;
+  const baseModels = getStableBaseModels(opts.models);
+  const models: Record<string, ModelWithApiKey> = {
+    ...baseModels,
+    ...loadReleaseModels(effectiveSharedRoot, opts.projectRoot),
+  };
   const allErrors: ValidationError[] = [];
   const requestedNames = opts.agentNames ? new Set(opts.agentNames.map((name) => name.trim()).filter(Boolean)) : null;
   const selected = new Map<
@@ -191,7 +238,7 @@ export async function prepareAgents(
   const names = definitions.map((definition) => canonicalCallableName(definition.projectId, definition.name));
   return {
     definitions: Object.freeze(definitions),
-    ...(existsSync(sharedModelsPath) ? { models } : {}),
+    models,
     added: names.filter((name) => !manager.hasAgent(name)),
     updated: names.filter((name) => manager.hasAgent(name)),
   };

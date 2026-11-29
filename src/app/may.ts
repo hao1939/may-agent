@@ -164,9 +164,8 @@ if (taskWorkerMode) {
     const parsedSource = appArgs.taskWorkerSource
       ? parseTaskWorkerDefinitionSource(appArgs.taskWorkerSource)
       : undefined;
-    const models = createModelRegistry(process.env, {
-      sharedRoot: parsedSource?.sharedRoot ?? ROOTS.sharedRoot,
-    });
+    // Defer shared/models.json loading to prepareAgents against the worker's pinned release.
+    const models = createModelRegistry(process.env, { config: { providers: {} } });
     const workerInput = {
       roots: {
         projectRoot: PROJECT_ROOT,
@@ -201,7 +200,8 @@ if (taskWorkerMode) {
 
 // ── Models ──────────────────────────────────────────────────────────────
 
-const models = createModelRegistry(process.env, { sharedRoot: ROOTS.sharedRoot });
+// Defer shared/models.json loading until runAppRuntime selects the accepted release.
+const models = createModelRegistry(process.env, { config: { providers: {} } });
 const PROCESS_START_TIME = Date.now();
 const writeIdentity = createIdentityWriter({ persistDir: PERSIST_DIR, instanceLabel: INSTANCE_LABEL });
 

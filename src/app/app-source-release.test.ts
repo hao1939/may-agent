@@ -218,7 +218,7 @@ describe("App source releases", () => {
         })
       ).map((tool) => tool.name);
     expect(await load(first)).toEqual(["sample-v1"]);
-    expect(first.id).toEndWith("-definitions-v6");
+    expect(first.id).toEndWith("-definitions-v7");
     // Content cache identity changes; the manifest schema does not. Previous
     // Hosts must still be able to read the active source after binary rollback.
     expect(JSON.parse(readFileSync(join(first.root, "release.json"), "utf8")).version).toBe(3);
@@ -503,19 +503,44 @@ describe("App source releases", () => {
     }
   });
 
-  it("preserves an accepted v5 release across startup even when source has advanced or is dirty", async () => {
+  it("preserves an accepted v5 release across startup even when source has advanced or is dirty, and versions v7 captures past pre-change v6 caches", async () => {
     const { root, stateDir, appPath } = await fixture();
+    writeFileSync(
+      join(root, "shared", "models.json"),
+      JSON.stringify({ providers: { "github-copilot": { models: [{ id: "gpt-6.1-sol" }] } } }),
+    );
+    await git(root, "add", "shared/models.json");
+    await git(root, "commit", "-qm", "commit shared/models.json");
+
     const store = new DefinitionSourceReleaseStore(root, stateDir);
-    const v6 = store.stage();
-    const v5Id = v6.id.replace(/-definitions-v6$/, "-definitions-v5");
+    const v7 = store.stage();
+    expect(v7.id).toEndWith("-definitions-v7");
+    expect(existsSync(join(v7.sharedRoot, "models.json"))).toBeTrue();
+
+    // Simulate a pre-change v6 cache of the same commit lacking models.json, plus an active v5 release
+    const v6Id = v7.id.replace(/-definitions-v7$/, "-definitions-v6");
+    const v6Root = join(stateDir, "releases", "app-definitions", v6Id);
+    renameSync(v7.root, v6Root);
+    rmSync(join(v6Root, "shared", "models.json"), { force: true });
+    writeFileSync(
+      join(v6Root, "release.json"),
+      `${JSON.stringify({ version: 3, id: v6Id, sourceCommit: v7.sourceCommit }, null, 2)}\n`,
+    );
+
+    // Re-staging the same commit creates a fresh v7 directory capturing models.json instead of reusing v6!
+    const restagedV7 = store.stage();
+    expect(restagedV7.id).toBe(v7.id);
+    expect(existsSync(join(restagedV7.sharedRoot, "models.json"))).toBeTrue();
+
+    const v5Id = v7.id.replace(/-definitions-v7$/, "-definitions-v5");
     const v5Root = join(stateDir, "releases", "app-definitions", v5Id);
-    renameSync(v6.root, v5Root);
+    renameSync(v6Root, v5Root);
     writeFileSync(
       join(v5Root, "release.json"),
-      `${JSON.stringify({ version: 3, id: v5Id, sourceCommit: v6.sourceCommit }, null, 2)}\n`,
+      `${JSON.stringify({ version: 3, id: v5Id, sourceCommit: v7.sourceCommit }, null, 2)}\n`,
     );
     store.activate({
-      ...v6,
+      ...v7,
       id: v5Id,
       root: v5Root,
       agentsRoot: join(v5Root, "agents"),

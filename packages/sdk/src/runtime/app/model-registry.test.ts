@@ -2,9 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { createModelRegistry, type ModelsJsonConfig } from "@may-agent/sdk/runtime";
+import {
+  createModelRegistry,
+  withGithubCopilotIdeTokenRecovery,
+  type ModelsJsonConfig,
+} from "@may-agent/sdk/runtime";
 
 const fixtureConfig: ModelsJsonConfig = {
   providers: {
@@ -290,5 +295,123 @@ describe("model registry", () => {
     } finally {
       rmSync(sharedRoot, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    [{ id: "bad-zero-win", contextWindow: 0 }, "gpt-provider/bad-zero-win"],
+    [{ id: "bad-neg-win", contextWindow: -100 }, "gpt-provider/bad-neg-win"],
+    [{ id: "bad-nan-win", contextWindow: Number.NaN }, "gpt-provider/bad-nan-win"],
+    [{ id: "bad-str-win", contextWindow: "200k" as unknown as number }, "gpt-provider/bad-str-win"],
+    [{ id: "bad-zero-max", maxTokens: 0 }, "gpt-provider/bad-zero-max"],
+    [{ id: "bad-float-max", maxTokens: 12.5 }, "gpt-provider/bad-float-max"],
+  ])("rejects invalid contextWindow or maxTokens before publication: %o", (badModel, label) => {
+    expect(() =>
+      createModelRegistry(
+        {},
+        {
+          config: {
+            providers: {
+              "gpt-provider": { models: [badModel] },
+            },
+          },
+        },
+      ),
+    ).toThrow(label);
+  });
+
+  it("switches to the fallback route's apiKey without leaking the primary credential on Copilot IDE token expiry", async () => {
+    const registry = createModelRegistry(
+      {
+        COPILOT_KEY: "primary-copilot-secret",
+        ANTHROPIC_KEY: "fallback-anthropic-secret",
+      },
+      {
+        config: {
+          providers: {
+            anthropic: {
+              baseUrl: "https://anthropic.example.test",
+              apiKey: "$ANTHROPIC_KEY",
+              api: "anthropic-messages",
+              models: [{ id: "claude-opus-5", contextWindow: 200_000 }],
+            },
+            "github-copilot": {
+              baseUrl: "https://copilot.example.test",
+              apiKey: "$COPILOT_KEY",
+              api: "openai-responses",
+              models: [{ id: "gpt-6.1-terra", contextWindow: 400_000, fallback: "claude-opus-5" }],
+            },
+          },
+        },
+      },
+    );
+
+    const seenCalls: Array<{ modelId: string; apiKey?: string }> = [];
+    const wrapped = withGithubCopilotIdeTokenRecovery((model, _ctx, opts) => {
+      seenCalls.push({ modelId: model.id, apiKey: opts?.apiKey });
+      const stream = createAssistantMessageEventStream();
+      if (seenCalls.length === 1) {
+        queueMicrotask(() => {
+          stream.push({
+            type: "error",
+            reason: "error",
+            error: {
+              role: "assistant",
+              content: [],
+              api: model.api,
+              provider: model.provider,
+              model: model.id,
+              usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              stopReason: "error",
+              errorMessage: "Github_copilotException - IDE token expired: unauthorized: token expired",
+              timestamp: Date.now(),
+            },
+          });
+          stream.end();
+        });
+      } else {
+        queueMicrotask(() => {
+          const doneMsg = {
+            role: "assistant" as const,
+            content: [{ type: "text" as const, text: "recovered" }],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: {
+              input: 10,
+              output: 5,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 15,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop" as const,
+            timestamp: Date.now(),
+          };
+          stream.push({ type: "done", reason: "stop", message: doneMsg });
+          stream.end(doneMsg);
+        });
+      }
+      return stream;
+    });
+
+    const primary = registry["gpt-6.1-terra"]!;
+    const resStream = wrapped(
+      primary,
+      { messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+      { apiKey: primary.apiKey },
+    );
+    const finalMsg = await resStream.result();
+    expect(finalMsg.stopReason).toBe("stop");
+    expect(seenCalls).toEqual([
+      { modelId: "gpt-6.1-terra", apiKey: "primary-copilot-secret" },
+      { modelId: "claude-opus-5", apiKey: "fallback-anthropic-secret" },
+    ]);
   });
 });

@@ -389,9 +389,17 @@ function trimKeptToolResults(messages: readonly AgentMessage[]): AgentMessage[] 
   });
 }
 
-export function createCompactionTransform(model: Model<any>, options: CompactionOptions = {}) {
+export function createCompactionTransform(
+  model: Model<any> & { fallbackModel?: Model<any> },
+  options: CompactionOptions = {},
+) {
   const threshold = options.threshold ?? DEFAULT_THRESHOLD;
   const keepRatio = options.keepRatio ?? DEFAULT_KEEP_RATIO;
+  const fallbackWindow = model.fallbackModel?.contextWindow;
+  const effectiveContextWindow =
+    typeof fallbackWindow === "number" && Number.isFinite(fallbackWindow) && fallbackWindow > 0
+      ? Math.min(model.contextWindow, fallbackWindow)
+      : model.contextWindow;
   let compactionCount = 0;
   let stickyUsageScale = 1;
 
@@ -401,7 +409,7 @@ export function createCompactionTransform(model: Model<any>, options: Compaction
     const measured = computeTokensWithScale(messages, stickyUsageScale);
     stickyUsageScale = measured.scale;
     const tokensBefore = measured.tokens;
-    if (tokensBefore < model.contextWindow * threshold) return messages;
+    if (tokensBefore < effectiveContextWindow * threshold) return messages;
 
     // Pi stores instructions and tool declarations in system messages. Replay
     // those exactly; only conversation history may become a lossy summary.
@@ -417,7 +425,7 @@ export function createCompactionTransform(model: Model<any>, options: Compaction
     const summary = buildSummary(compacted, previousSummary);
     let result = [...(baseline ? [baseline] : []), textMessage(summary), ...kept];
     let tokensAfter = estimateTokens(result, stickyUsageScale);
-    if (tokensAfter > model.contextWindow * 0.5) {
+    if (tokensAfter > effectiveContextWindow * 0.5) {
       result = [...(baseline ? [baseline] : []), textMessage(summary), ...trimKeptToolResults(kept)];
       tokensAfter = estimateTokens(result, stickyUsageScale);
     }
@@ -992,7 +1000,7 @@ const GITHUB_COPILOT_IDE_TOKEN_EXPIRED_PATTERN =
   /Github_copilotException\s*-\s*IDE token expired:\s*unauthorized:\s*token expired/i;
 
 type ModelWithDeclaredFallback = Parameters<StreamFunction>[0] & {
-  fallbackModel?: Parameters<StreamFunction>[0];
+  fallbackModel?: Parameters<StreamFunction>[0] & { apiKey?: string };
 };
 
 export function isGithubCopilotIdeTokenExpired(message: AssistantMessage): boolean {
@@ -1047,7 +1055,13 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
           primary.fallbackModel &&
           isGithubCopilotIdeTokenExpired(event.error)
         ) {
-          const fallbackResponse = stream(primary.fallbackModel, context, options);
+          // Never forward the primary provider's apiKey to an independent fallback provider.
+          const { apiKey: _primaryKey, ...restOptions } = options ?? {};
+          const fallbackOptions: SimpleStreamOptions =
+            primary.fallbackModel.apiKey !== undefined
+              ? { ...restOptions, apiKey: primary.fallbackModel.apiKey }
+              : restOptions;
+          const fallbackResponse = stream(primary.fallbackModel, context, fallbackOptions);
           for await (const fallbackEvent of fallbackResponse) {
             recovered.push(fallbackEvent as AssistantMessageEvent);
           }

@@ -134,6 +134,18 @@ export function applyModelsJsonConfig(
     for (const entry of provider.models ?? []) {
       const id = entry?.id?.trim();
       if (!id) throw new Error(`Provider '${providerId}' in models.json contains a model without a non-empty 'id'`);
+      if (
+        entry.contextWindow !== undefined &&
+        (typeof entry.contextWindow !== "number" || !Number.isSafeInteger(entry.contextWindow) || entry.contextWindow <= 0)
+      ) {
+        throw new Error(`Model '${providerId}/${id}' in models.json requires a positive integer contextWindow`);
+      }
+      if (
+        entry.maxTokens !== undefined &&
+        (typeof entry.maxTokens !== "number" || !Number.isSafeInteger(entry.maxTokens) || entry.maxTokens <= 0)
+      ) {
+        throw new Error(`Model '${providerId}/${id}' in models.json requires a positive integer maxTokens`);
+      }
       const api = (entry.api ?? providerApi) as Api;
       const cost = entry.cost && entry.cost !== null ? entry.cost : { ...UNPRICED_COST };
       const mergedCompat = {

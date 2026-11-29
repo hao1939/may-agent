@@ -423,8 +423,8 @@ export class DefinitionSourceReleaseStore {
     }
     mkdirSync(this.releasesRoot, { recursive: true });
     if (commit) assertCommittedDefinitionSource(this.projectRoot, commit, !expectedSourceCommit);
-    // v6 applies the filesystem non-source policy to Git captures too.
-    const id = commit ? `${commit}-definitions-v6` : `filesystem-${Date.now()}-${randomUUID()}-definitions-v6`;
+    // v7 captures shared/models.json alongside shared tools and file-write policy.
+    const id = commit ? `${commit}-definitions-v7` : `filesystem-${Date.now()}-${randomUUID()}-definitions-v7`;
     const releaseRoot = join(this.releasesRoot, id);
     if (existsSync(releaseRoot)) return validateRelease(releaseRoot);
 
