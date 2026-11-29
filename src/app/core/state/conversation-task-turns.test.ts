@@ -805,7 +805,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
       id: `historical-result-${i}`, appId: app.id, conversationId: "chat",
       source: { kind: "system", id: `historical-result-${i}` },
       input: { kind: "task-outcome", data: {
-        appId: app.id, taskId: "7", attemptId: `old-attempt-${i}`, topicIds: [topic.id],
+        appId: app.id, taskId: "7", attemptId: `old-attempt-${i}`, topicIds: [topic.id, "covered-topic"],
       } },
     });
   }
@@ -857,7 +857,11 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
     expect(linkPlan.some((detail) => detail.startsWith("SCAN admission") || detail.startsWith("SCAN origin"))).toBe(false);
     expect(linkPlan.some((detail) => detail.includes("idx_app_task_admissions_target_text (app_id=? AND <expr>=?)"))).toBe(true);
     const receiptLookups = plan.map((step) => String(step.detail)).filter((detail) => detail.startsWith("SEARCH grouped "));
-    expect(receiptLookups.length).toBeGreaterThan(0);
+    expect(receiptLookups).toHaveLength(1);
+    expect(plan.some((step) => String(step.detail).includes("MATERIALIZE delivered_targets"))).toBe(true);
+    expect(plan.some((step) => String(step.detail).includes("idx_app_inbox_execution_task"))).toBe(true);
+    expect(plan.some((step) => String(step.detail).startsWith("SEARCH attempt ") && String(step.detail).includes("(app_id=? AND attempt_id=?)"))).toBe(true);
+    expect(plan.filter((step) => String(step.detail) === "SCAN receipt")).toHaveLength(2);
     for (const lookup of receiptLookups) {
       expect(lookup).toContain("idx_app_inbox_conversation_change (app_id=? AND conversation_id=? AND source_kind=? AND input_kind=? AND <expr>=? AND <expr>=? AND <expr>=?)");
     }
@@ -876,6 +880,29 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
       .run(admission.admission_json, app.id, admission.task_id);
     expect(admitConversationTaskChange(f.context(), f.context(), ref).created).toBe(true);
     expect(listPendingConversationTaskChanges(f.db, app.id)).toEqual([]);
+    for (const id of ["covered-topic", "late-topic"]) {
+      createConversationTopic(f.db, { id, appId: app.id, conversationId: "chat", title: id, openedBy: "system", originMessageId: id });
+      linkConversationTopicTask(f.db, id, app.id, "7");
+    }
+    const task = f.store.readTask("7")!;
+    cancelAppTask(f.context(), { appId: app.id, taskId: "7", expectedGeneration: task.metadata.generation,
+      expectedResourceVersion: task.metadata.resourceVersion, decision: "app-policy", reason: "Finished" });
+    f.db.exec(`INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+      SELECT app_id, json_extract(input_data, '$.attemptId'), '7', 1, 'done', 1, '{"acceptedResult":{"state":"converged"}}'
+      FROM app_inbox_items WHERE id LIKE 'historical-result-%';
+      INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+      VALUES ('${app.id}', 'waiting', '7', 1, 'done', 1, '{"acceptedResult":{"state":"waiting"}}'),
+        ('${app.id}', 'unaccepted', '7', 1, 'failed', 1, '{}')`);
+    createAppInboxItem(f.db, { id: "historical-closure", appId: app.id, conversationId: "chat", source: { kind: "system", id: "closure" },
+      input: { kind: "task-closed", data: { appId: app.id, taskId: "7", generation: task.metadata.generation, topicIds: [topic.id, "covered-topic"] } } });
+    expect(prepare(recoverySql.replace("LIMIT ?", "")).all(...recoveryArgs.slice(0, -1)).map((change) => change.topicId)).toEqual(Array(501).fill("late-topic"));
+    const inspect = (select: string) => prepare(`${ctes} ${select}`).all(...recoveryArgs.slice(0, -1));
+    expect(inspect("SELECT COUNT(*) AS n FROM unhandled_changes")).toEqual([{ n: 1503 }]);
+    expect(inspect("SELECT COUNT(*) AS n FROM change_keys")).toEqual([{ n: 501 }]);
+    expect(inspect("SELECT COUNT(*) AS n FROM grouped_receipts")).toEqual([{ n: 501 }]);
+    expect(inspect("SELECT COUNT(*) AS n FROM delivered_targets")).toEqual([{ n: 1002 }]);
+    expect(inspect("SELECT attempt_id FROM linked_attempts WHERE attempt_id IN ('waiting', 'unaccepted')")).toEqual([]);
+    expect(recoverySql.slice(recoverySql.lastIndexOf("    SELECT appId, conversationId, topicId"))).not.toContain("json_each");
   } finally {
     capture.mockRestore();
   }
