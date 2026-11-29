@@ -332,35 +332,44 @@ export function checkCrossEditGuard(
   });
   const lexicalAbs = resolve(absolutePath);
   const canonicalAbs = resolveCanonicalCandidatePath(lexicalAbs);
-  const absolutePaths = [...new Set([lexicalAbs, canonicalAbs])];
-  const execution = policy?.execution;
-  if (execution) {
-    const execRoot = resolve(execution.root);
-    const canonicalExecRoot = resolveCanonicalCandidatePath(execRoot);
-    if (isInsidePath(lexicalAbs, execRoot)) {
-      const mapped = resolve(execution.sourceRoot, relative(execRoot, lexicalAbs));
-      absolutePaths.push(mapped, resolveCanonicalCandidatePath(mapped));
-    } else if (isInsidePath(canonicalAbs, canonicalExecRoot)) {
-      const mapped = resolve(execution.sourceRoot, relative(canonicalExecRoot, canonicalAbs));
-      absolutePaths.push(mapped, resolveCanonicalCandidatePath(mapped));
-    }
-  }
   const baseRoot = resolve(policy?.root ?? projectRoot);
   const canonicalBaseRoot = resolveCanonicalCandidatePath(baseRoot);
-  const paths = [
-    ...new Set(
-      absolutePaths.flatMap((path) => [
-        relative(baseRoot, path).split(sep).join("/"),
-        relative(canonicalBaseRoot, path).split(sep).join("/"),
-      ]),
-    ),
-  ].filter((path) => path !== ".." && !path.startsWith("../"));
+  const execution = policy?.execution;
+  const execRoot = execution ? resolve(execution.root) : undefined;
+  const canonicalExecRoot = execRoot ? resolveCanonicalCandidatePath(execRoot) : undefined;
+  const canonicalSourceRoot = execution ? resolveCanonicalCandidatePath(resolve(execution.sourceRoot)) : undefined;
+
+  const effectiveLexical =
+    execution && execRoot && isInsidePath(lexicalAbs, execRoot)
+      ? resolve(execution.sourceRoot, relative(execRoot, lexicalAbs))
+      : lexicalAbs;
+  const effectiveCanonical =
+    execution && canonicalExecRoot && canonicalSourceRoot && isInsidePath(canonicalAbs, canonicalExecRoot)
+      ? resolve(canonicalSourceRoot, relative(canonicalExecRoot, canonicalAbs))
+      : canonicalAbs;
+
+  const lexicalRel = relative(baseRoot, effectiveLexical).split(sep).join("/");
+  const canonicalRel = relative(canonicalBaseRoot, effectiveCanonical).split(sep).join("/");
+  const paths = [...new Set([lexicalRel, canonicalRel])].filter(
+    (path) => path !== ".." && !path.startsWith("../"),
+  );
+  const absolutePaths = [...new Set([effectiveLexical, effectiveCanonical])];
+
   // The policy and shared model catalog are operator-owned; file-tool grants cannot rewrite them.
   if (paths.includes("shared/file-write-policy.json") || paths.includes("shared/models.json")) return deny();
+  const canonicalInScope = isInsidePath(effectiveCanonical, canonicalBaseRoot);
+  const agentGrantPatterns =
+    policy?.grants.filter((grant) => grant.writers.includes(agentName)).flatMap((grant) => grant.paths) ?? [];
+  if (
+    canonicalInScope &&
+    agentGrantPatterns.length > 0 &&
+    paths.length > 0 &&
+    paths.every((path) => agentGrantPatterns.some((pattern) => matchesGlob(path, pattern)))
+  ) {
+    return { blocked: false };
+  }
   const matches = (patterns: readonly string[]) =>
     patterns.some((pattern) => paths.some((path) => matchesGlob(path, pattern)));
-  if (policy?.grants.some((grant) => grant.writers.includes(agentName) && matches(grant.paths)))
-    return { blocked: false };
   if (policy && matches(policy.protectedPaths)) return deny();
   if (
     [
@@ -371,19 +380,17 @@ export function checkCrossEditGuard(
     ].some((path) => paths.includes(path) || rel === path)
   )
     return deny();
-  const target =
-    (policy?.root
-      ? absolutePaths
-          .flatMap((path) => [findAgentTreePath(path, baseRoot), findAgentTreePath(path, canonicalBaseRoot)])
-          .find(Boolean)
-      : undefined) ??
-    absolutePaths
-      .flatMap((path) => [
-        findAgentTreePath(path, resolve(projectRoot)),
-        findAgentTreePath(path, resolveCanonicalCandidatePath(projectRoot)),
-      ])
-      .find(Boolean);
-  if (!target || !PROTECTED_FILENAMES.has(target.fileName)) return { blocked: false };
-  if (target.fileName === "agent.json" || target.targetDir !== agentName) return deny();
+  const targets = (
+    policy?.root
+      ? absolutePaths.flatMap((path) => [findAgentTreePath(path, baseRoot), findAgentTreePath(path, canonicalBaseRoot)])
+      : absolutePaths.flatMap((path) => [
+          findAgentTreePath(path, resolve(projectRoot)),
+          findAgentTreePath(path, resolveCanonicalCandidatePath(projectRoot)),
+        ])
+  ).filter((item): item is NonNullable<typeof item> => Boolean(item));
+  for (const target of targets) {
+    if (!PROTECTED_FILENAMES.has(target.fileName)) continue;
+    if (target.fileName === "agent.json" || target.targetDir !== agentName) return deny();
+  }
   return { blocked: false };
 }
