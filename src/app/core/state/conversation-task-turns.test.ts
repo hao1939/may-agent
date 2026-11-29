@@ -852,10 +852,27 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
     ]));
     expect(plan.some((step) => String(step.detail).startsWith("SCAN admission"))).toBe(false);
     expect(admissionLookups.some((detail) => detail.includes("idx_app_task_admissions_input"))).toBe(true);
+    f.db.prepare("INSERT INTO app_task_admissions VALUES (?, ?, ?)").run(app.id, "not-a-follow-up", admission.admission_json);
     listConversationTaskLinks(f.db, app.id, "7");
     const linkPlan = prepare(`EXPLAIN QUERY PLAN ${linkSql}`).all(...linkArgs).map((step) => String(step.detail));
     expect(linkPlan.some((detail) => detail.startsWith("SCAN admission") || detail.startsWith("SCAN origin"))).toBe(false);
     expect(linkPlan.some((detail) => detail.includes("idx_app_task_admissions_target_text (app_id=? AND <expr>=?)"))).toBe(true);
+    // The failed GLOB must jump over both request JSON extraction and the inbox seek.
+    const linkCode = prepare(`EXPLAIN ${linkSql}`).all(...linkArgs);
+    const glob = linkCode.findIndex((op) => op.p4 === "glob(2)");
+    expect(glob).toBeGreaterThan(0);
+    const skip = linkCode[glob + 1]!;
+    expect(skip).toMatchObject({ opcode: "IfNot", p1: linkCode[glob]!.p3 });
+    expect(linkCode[Number(skip.p2)]?.opcode).toBe("Next");
+    const guarded = linkCode.slice(glob + 2, Number(skip.p2));
+    const request = guarded.find((op) => op.p4 === "json_extract(-1)")!;
+    expect(request).toBeDefined();
+    expect(linkCode.some((op) => op.p4 === "$.inputEvent.data.request.id" && op.p2 === Number(request.p2) + 1)).toBe(true);
+    expect(guarded.some((op) => op.opcode === "SeekGE" && op.p3 === request.p3)).toBe(true);
+    expect(listConversationTaskLinks(f.db, app.id, "7")).toEqual([
+      { appId: app.id, conversationId: "chat", topicId: topic.id },
+    ]);
+    f.db.prepare("DELETE FROM app_task_admissions WHERE app_id = ? AND task_id = ?").run(app.id, "not-a-follow-up");
     const receiptLookups = plan.map((step) => String(step.detail)).filter((detail) => detail.startsWith("SEARCH grouped "));
     expect(receiptLookups).toHaveLength(1);
     expect(plan.some((step) => String(step.detail).includes("MATERIALIZE delivered_targets"))).toBe(true);
