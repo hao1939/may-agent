@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
@@ -345,9 +345,9 @@ describe("model registry", () => {
       },
     );
 
-    const seenCalls: Array<{ modelId: string; apiKey?: string }> = [];
-    const wrapped = withGithubCopilotIdeTokenRecovery((model, _ctx, opts) => {
-      seenCalls.push({ modelId: model.id, apiKey: opts?.apiKey });
+    const seenCalls: Array<{ modelId: string; apiKey?: string; headers?: unknown; msgCount: number }> = [];
+    const wrapped = withGithubCopilotIdeTokenRecovery((model, ctx, opts) => {
+      seenCalls.push({ modelId: model.id, apiKey: opts?.apiKey, headers: opts?.headers, msgCount: ctx.messages.length });
       const stream = createAssistantMessageEventStream();
       if (seenCalls.length === 1) {
         queueMicrotask(() => {
@@ -402,16 +402,75 @@ describe("model registry", () => {
     });
 
     const primary = registry["gpt-6.1-terra"]!;
+    const longChunk = "word ".repeat(52_500);
+    const originalMessages = [
+      { role: "user" as const, content: longChunk, timestamp: 1 },
+      { role: "assistant" as const, content: [{ type: "text" as const, text: longChunk }], timestamp: 2 },
+      { role: "user" as const, content: longChunk, timestamp: 3 },
+      { role: "assistant" as const, content: [{ type: "text" as const, text: longChunk }], timestamp: 4 },
+    ];
     const resStream = wrapped(
       primary,
-      { messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-      { apiKey: primary.apiKey },
+      { messages: originalMessages as any },
+      { apiKey: primary.apiKey, headers: { Authorization: "Bearer primary-copilot-secret" } },
     );
     const finalMsg = await resStream.result();
     expect(finalMsg.stopReason).toBe("stop");
-    expect(seenCalls).toEqual([
-      { modelId: "gpt-6.1-terra", apiKey: "primary-copilot-secret" },
-      { modelId: "claude-opus-5", apiKey: "fallback-anthropic-secret" },
-    ]);
+    expect(seenCalls).toHaveLength(2);
+    expect(seenCalls[0]).toMatchObject({
+      modelId: "gpt-6.1-terra",
+      apiKey: "primary-copilot-secret",
+      headers: { Authorization: "Bearer primary-copilot-secret" },
+      msgCount: 4,
+    });
+    expect(seenCalls[1]?.modelId).toBe("claude-opus-5");
+    expect(seenCalls[1]?.apiKey).toBe("fallback-anthropic-secret");
+    expect(seenCalls[1]?.headers).toBeUndefined();
+    expect(seenCalls[1]?.msgCount).toBeLessThan(originalMessages.length);
+    expect(originalMessages).toHaveLength(4);
+  });
+
+  it("isolates default MODEL_API_KEY from custom external baseUrl providers and preserves full pre-v7 catalog compat & cost tiers", () => {
+    const isolated = createModelRegistry(
+      { MODEL_BASE_URL: "http://local-gw:4000", MODEL_API_KEY: "secret-gw-token" },
+      {
+        config: {
+          providers: {
+            "external-unkeyed": {
+              baseUrl: "https://external.example.test/v1",
+              models: [{ id: "ext-model" }],
+            },
+          },
+        },
+      },
+    );
+    expect(isolated["ext-model"]?.apiKey).toBe("not-needed");
+
+    const releaseDir = mkdtempSync(join(tmpdir(), "may-prev7-"));
+    try {
+      mkdirSync(join(releaseDir, "shared"), { recursive: true });
+      writeFileSync(join(releaseDir, "release.json"), JSON.stringify({ version: 3, id: "abc-definitions-v6" }));
+      const preV7 = createModelRegistry(
+        { MODEL_BASE_URL: "http://local-gw:4000", MODEL_API_KEY: "gw-key" },
+        { sharedRoot: join(releaseDir, "shared") },
+      );
+      expect(preV7["claude-opus-4.7"]?.compat).toMatchObject({
+        forceAdaptiveThinking: true,
+        supportsTemperature: false,
+      });
+      expect(preV7["gemini-3.1-pro-preview"]?.compat).toMatchObject({
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        supportsReasoningEffort: false,
+      });
+      expect(preV7["gpt-5.4"]?.cost.tiers).toMatchObject([
+        { inputTokensAbove: 272_000, input: 5, output: 22.5, cacheRead: 0.5, cacheWrite: 0 },
+      ]);
+      expect(preV7["gpt-5.5"]?.cost.tiers).toMatchObject([
+        { inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 0 },
+      ]);
+    } finally {
+      rmSync(releaseDir, { recursive: true, force: true });
+    }
   });
 });

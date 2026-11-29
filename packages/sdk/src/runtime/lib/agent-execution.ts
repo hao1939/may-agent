@@ -117,7 +117,7 @@ function computeTokensWithScale(
   const isModelMessage = (message: AgentMessage): message is Message =>
     message.role === "system" ||
     message.role === "user" ||
-    message.role === "assistant" ||
+    (message.role === "assistant" && Boolean((message as Partial<AssistantMessage>).usage)) ||
     message.role === "toolResult";
   const modelMessages = messages.filter(isModelMessage);
   const estimate = estimateContextTokens(modelMessages);
@@ -1055,13 +1055,39 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
           primary.fallbackModel &&
           isGithubCopilotIdeTokenExpired(event.error)
         ) {
-          // Never forward the primary provider's apiKey to an independent fallback provider.
-          const { apiKey: _primaryKey, ...restOptions } = options ?? {};
-          const fallbackOptions: SimpleStreamOptions =
-            primary.fallbackModel.apiKey !== undefined
-              ? { ...restOptions, apiKey: primary.fallbackModel.apiKey }
-              : restOptions;
-          const fallbackResponse = stream(primary.fallbackModel, context, fallbackOptions);
+          // Never forward primary provider credentials, headers, or env to an independent fallback provider.
+          const sameUnkeyedRoute =
+            primary.fallbackModel.apiKey === undefined && primary.fallbackModel.baseUrl === primary.baseUrl;
+          const fallbackOptions: SimpleStreamOptions | undefined = sameUnkeyedRoute
+            ? options
+            : (() => {
+                const { apiKey: _primaryKey, headers: _primaryHeaders, env: _primaryEnv, ...safeOptions } =
+                  options ?? {};
+                return primary.fallbackModel.apiKey !== undefined
+                  ? { ...safeOptions, apiKey: primary.fallbackModel.apiKey }
+                  : safeOptions;
+              })();
+
+          // Bound the transcript to the fallback model's context window without mutating the caller's messages array.
+          let fallbackContext = context;
+          if (
+            Array.isArray(context.messages) &&
+            typeof primary.fallbackModel.contextWindow === "number" &&
+            Number.isFinite(primary.fallbackModel.contextWindow) &&
+            primary.fallbackModel.contextWindow > 0
+          ) {
+            const compacted = await createCompactionTransform(primary.fallbackModel)(
+              context.messages as unknown as AgentMessage[],
+            );
+            if (compacted !== (context.messages as unknown as AgentMessage[])) {
+              fallbackContext = {
+                ...context,
+                messages: compacted as unknown as typeof context.messages,
+              };
+            }
+          }
+
+          const fallbackResponse = stream(primary.fallbackModel, fallbackContext, fallbackOptions);
           for await (const fallbackEvent of fallbackResponse) {
             recovered.push(fallbackEvent as AssistantMessageEvent);
           }

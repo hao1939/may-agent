@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ModelWithApiKey } from "../lib/manager-utils.js";
+import legacyPreV7Models from "./legacy-pre-v7-models.json" with { type: "json" };
 
 export type ModelWithFallback = ModelWithApiKey & {
   /** Independent model route used when the primary provider credential is unavailable. */
@@ -65,6 +67,8 @@ export type CreateModelRegistryOptions = {
   modelsFile?: string;
   /** Shared definition root containing `models.json`. */
   sharedRoot?: string;
+  /** Optional installation root for resolving pinned pre-v7 Git sourceCommit catalogs. */
+  projectRoot?: string;
   /** Inline pi-style config (useful for isolated tests without temporary files). */
   config?: ModelsJsonConfig;
 };
@@ -98,7 +102,10 @@ function resolveProviderEndpoint(
   };
 
   const resolvedUrl = resolveToken(provider.baseUrl, defaultBaseUrl);
-  const resolvedKey = resolveToken(provider.apiKey, defaultApiKey);
+  // Never inherit the default MODEL_API_KEY onto an independent external baseUrl that omitted apiKey.
+  const usesDefaultEndpoint =
+    !provider.baseUrl || provider.baseUrl.trim() === "$MODEL_BASE_URL" || resolvedUrl.value === defaultBaseUrl;
+  const resolvedKey = resolveToken(provider.apiKey, usesDefaultEndpoint ? defaultApiKey : "not-needed");
   if (resolvedUrl.missingCustomEnv || resolvedKey.missingCustomEnv) {
     if (resolvedUrl.fromCustomEnv || resolvedKey.fromCustomEnv) {
       const label = provider.name ?? providerId;
@@ -156,6 +163,12 @@ export function applyModelsJsonConfig(
       const mergedHeaders =
         provider.headers || entry.headers ? { ...(provider.headers ?? {}), ...(entry.headers ?? {}) } : undefined;
       const mergedLimits = entry.inputLimits ?? provider.inputLimits;
+      const entryUrl = entry.baseUrl
+        ? resolveProviderEndpoint(providerId, { baseUrl: entry.baseUrl }, env, defaultBaseUrl, defaultApiKey)?.baseUrl ??
+          endpoint.baseUrl
+        : endpoint.baseUrl;
+      const entryApiKey =
+        entryUrl !== endpoint.baseUrl && !provider.apiKey ? "not-needed" : endpoint.apiKey;
 
       registry[id] = {
         id,
@@ -173,11 +186,8 @@ export function applyModelsJsonConfig(
         ...(mergedLimits ? { inputLimits: mergedLimits as never } : {}),
         ...(entry.promptCache ? { promptCache: entry.promptCache as never } : {}),
         ...(entry.samplingParams ? { samplingParams: entry.samplingParams as never } : {}),
-        baseUrl: entry.baseUrl
-          ? resolveProviderEndpoint(providerId, { baseUrl: entry.baseUrl }, env, defaultBaseUrl, defaultApiKey)?.baseUrl ??
-            endpoint.baseUrl
-          : endpoint.baseUrl,
-        apiKey: endpoint.apiKey,
+        baseUrl: entryUrl,
+        apiKey: entryApiKey,
       } as ModelWithFallback;
       if (entry.fallback?.trim()) {
         pendingFallbacks.push([id, entry.fallback.trim()]);
@@ -213,6 +223,42 @@ export function createModelRegistry(
     if (modelsFilePath && existsSync(modelsFilePath)) {
       parsed = JSON.parse(readFileSync(modelsFilePath, "utf8")) as ModelsJsonConfig;
       sourceLabel = modelsFilePath;
+    } else if (modelsFilePath) {
+      // Compatibility path for active or worker-pinned pre-v7 releases created before models.json snapshot capture.
+      const releaseManifestPath = resolve(dirname(modelsFilePath), "..", "release.json");
+      if (existsSync(releaseManifestPath)) {
+        try {
+          const manifest = JSON.parse(readFileSync(releaseManifestPath, "utf8")) as {
+            id?: unknown;
+            sourceCommit?: unknown;
+          };
+          if (typeof manifest.id === "string" && !manifest.id.endsWith("-definitions-v7")) {
+            if (
+              options?.projectRoot &&
+              typeof manifest.sourceCommit === "string" &&
+              /^[0-9a-f]{40}$/.test(manifest.sourceCommit)
+            ) {
+              try {
+                const committed = execFileSync(
+                  "git",
+                  ["-C", options.projectRoot, "show", `${manifest.sourceCommit}:shared/models.json`],
+                  { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+                );
+                parsed = JSON.parse(committed) as ModelsJsonConfig;
+                sourceLabel = `${manifest.sourceCommit}:shared/models.json`;
+              } catch {
+                // Commit predates shared/models.json; use complete pre-v7 compatibility catalog below.
+              }
+            }
+            if (!parsed) {
+              parsed = legacyPreV7Models as unknown as ModelsJsonConfig;
+              sourceLabel = "legacy-pre-v7-models.json";
+            }
+          }
+        } catch {
+          // Malformed release metadata yields empty registry.
+        }
+      }
     }
   }
 
