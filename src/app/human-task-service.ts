@@ -838,7 +838,7 @@ function taskRequester(db: SqliteDb, appId: string, taskId: string): HumanTaskLi
          ON route.condition_id = 'app-request:' || request.id
        JOIN app_task_conditions condition
          ON condition.app_id = route.app_id AND condition.condition_id = route.condition_id
-       WHERE request.app_id = ?
+       WHERE +request.app_id = ?
          AND request.waiting_on_kind = 'task' AND request.waiting_on_id = ?
          AND request.source_kind = 'app'
          AND json_extract(condition.condition_json, '$.spec.subject') = 'id:' || request.id
