@@ -1583,7 +1583,15 @@ describe("top-down Host vs. Apps observability summary", () => {
         const alexFailSql = buildAppEvolutionMetrics("alex", "alex").find((m) => m.id === "alex.failure_ratio_24h")!.sourceQuery!;
         expect(recOnlyDb.prepare(alexFailSql).get()).toMatchObject({ value: 0, sampleSize: 1 });
         expect(recOnlyDb.prepare(settlementSql).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
-        expect(recOnlyDb.prepare(burdenSql).get()).toMatchObject({ value: 1 / 3, sampleSize: 3 });
+        expect(recOnlyDb.prepare(burdenSql).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
+        const rateLimitedSummary = readObservabilitySummary(recOnlyDb, {
+          query: { start: liveNow - 86_400_000, end: liveNow, appId: null },
+          projectsRoot: join(root, "projects"),
+          stateDir: root,
+          loadedApps: [{ id: "alex", owner: "alex" }],
+          now: liveNow,
+        });
+        expect(rateLimitedSummary.host.trends.harnessBurdenRatio).toMatchObject({ current: 0.5, sampleSize: 2 });
       } finally {
         recOnlyDb.close();
       }

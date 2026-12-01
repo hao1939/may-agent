@@ -200,12 +200,12 @@ export const HOST_HARNESS_METRICS: MetricDefinition[] = [
     config: { scope: "host", alert: { disabled: true, mode: "sustained", consecutive: 3, minSampleSize: 5 } },
     source: "Host settlement/plumbing failures + involuntary restart/capacity/CAS preemptions + unresolved recoveries over terminal attempts (24h)",
     description:
-      "Fraction [0..1] of terminal Task attempts plus unresolved input recovery boundaries experiencing Host-induced friction (Host settlement/workspace/lease failures, daemon restart requeues, capacity deferrals, CAS retries, or unresolved input recovery boundaries) in the rolling 24h window, excluding App handler failures and explicit human stops.",
+      "Fraction [0..1] of terminal Task attempts plus unresolved input recovery boundaries experiencing Host-induced friction (Host settlement/workspace/lease failures, daemon restart requeues, capacity deferrals, CAS retries, or unresolved input recovery boundaries) in the rolling 24h window, excluding App handler failures and explicit human stops from friction and upstream model rate-limit deferrals from exposure.",
     sourceQuery: `WITH att AS (
         SELECT
           COUNT(CASE WHEN ${HOST_ATTEMPT_FAILURE_SQL} THEN 1 END) AS host_failed,
           COUNT(CASE WHEN ${HOST_ATTEMPT_PREEMPTION_SQL} THEN 1 END) AS preempted,
-          COUNT(*) AS total
+          COUNT(CASE WHEN NOT (${MODEL_RATE_LIMIT_SQL}) THEN 1 END) AS total
         FROM app_task_attempts
         WHERE ${HOST_TERMINAL_WINDOW_24H}
       ),
