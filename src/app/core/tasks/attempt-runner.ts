@@ -21,6 +21,7 @@ import {
   completeAppTask,
   deferAppTask,
   deferAppTaskExecution,
+  deferRateLimitedAppTaskAttempt,
   expiredAgentSessionAppTaskAttempt,
   failAppTaskAttempt,
   isAppTaskActionStaleError,
@@ -810,6 +811,17 @@ async function runClaimedTask(
         ? { reason: "HandlerResultSettlementFailed", unacceptedResult }
         : {};
     try {
+      if (run.modelRateLimited && !diagnostic && !unacceptedResult) {
+        const deferred = persistResult(() => deferRateLimitedAppTaskAttempt(config, claim, result.summary, result.facts));
+        if (deferred.status === "superseded") return [];
+        emit("project.task.reconciled", {
+          disposition: "deferred",
+          retryAt: deferred.retryAt,
+          input: intent.input ?? {},
+          summary: deferred.summary,
+        });
+        return [];
+      }
       const failure = persistResult(() => failAppTaskAttempt(config, claim, result.summary, details));
       if (failure.status === "superseded") return [];
       emit("project.task.reconciled", {

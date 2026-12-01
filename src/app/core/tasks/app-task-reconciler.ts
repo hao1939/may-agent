@@ -29,7 +29,15 @@ import {
   type TaskTree,
 } from "./app-task-store.js";
 import { resolveAppTaskOutputPaths } from "./app-task-output-paths.js";
-import { taskReviewAt, pendingTaskExecutionRetryAt, taskAdmissionRetryDelay, taskExecutionRetryDelay, taskExecutionRetryExhausted } from "./app-task-state.js";
+import {
+  MODEL_RATE_LIMITED_REASON,
+  pendingTaskExecutionRetryAt,
+  taskAdmissionRetryDelay,
+  taskExecutionRetryDelay,
+  taskExecutionRetryExhausted,
+  taskRateLimitRetryDelay,
+  taskReviewAt,
+} from "./app-task-state.js";
 import type {
   AppTaskCondition as AppTaskCondition,
   AppTaskAttempt as AppTaskAttempt,
@@ -591,6 +599,7 @@ function finishAttempt(
       if (attempt.acceptedResult) delete attempt.unacceptedResult;
       resource.status.executionFailures = undefined;
       resource.status.executionFailureAttemptId = null;
+      resource.status.rateLimitDeferrals = undefined;
       resource.status.executionRetryAt = undefined;
       resource.status.retryExhausted = undefined;
     }
@@ -2109,7 +2118,8 @@ export function retryFailedAppTask(
     ? config.resourceStore.readAttempt(resource.status.retryExhausted.attemptId)
     : latestTaskAttempt(tree, input.taskId, input.expectedGeneration);
   const unsuccessful = attempt?.state === "failed" ||
-    (attempt?.state === "completed" && attempt.acceptedResult?.state === "incomplete");
+    (attempt?.state === "completed" && attempt.acceptedResult?.state === "incomplete") ||
+    (attempt?.state === "interrupted" && attempt.failureReason === MODEL_RATE_LIMITED_REASON);
   if (!attempt || !unsuccessful || resource.status.currentAttemptId) {
     throw new Error(
       `Task ${input.appId}/${input.taskId} is not eligible for retry: its current generation has no completed failed attempt`,
@@ -2124,6 +2134,7 @@ export function retryFailedAppTask(
     phase: "pending",
     executionFailures: undefined,
     executionFailureAttemptId: null,
+    rateLimitDeferrals: undefined,
     executionRetryAt: undefined,
     retryExhausted: undefined,
     observedGeneration: Math.max(0, resource.metadata.generation - 1),
@@ -2467,6 +2478,7 @@ function failedExecutionState(
     phase: exhausted ? "attention" : "pending",
     executionFailures: failures,
     executionFailureAttemptId: attempt.metadata.id,
+    rateLimitDeferrals: undefined,
     retryExhausted: attempt.retryExhausted,
     executionRetryAt: exhausted || resource.status.freshHumanInput
       ? undefined : Date.parse(now) + taskExecutionRetryDelay(failures),
@@ -3176,6 +3188,40 @@ export function deferAppTaskExecution(
   });
 }
 
+/** Defer an attempt interrupted by upstream LLM provider 429 saturation without spending executionFailures. */
+export function deferRateLimitedAppTaskAttempt(
+  config: AppTaskContext,
+  claim: AppTaskClaim,
+  failure: string,
+  facts?: string[],
+): { status: "deferred" | "superseded"; summary: string; retryAt: number | null } {
+  return stateTransaction(config.resourceStore.db, () => {
+    const tree = config.resourceStore.readTaskContext({ taskIds: [claim.taskId] });
+    const match = matchingClaimAttempt(tree.resources?.[claim.taskId], tree.attempts?.[claim.attemptId], claim);
+    if (!match) return { status: "superseded", summary: failure, retryAt: null };
+    const { resource, attempt } = match;
+    const scope = beginResourceMutationScope(tree, claim, []);
+    const now = new Date().toISOString();
+    const exhausted = taskExecutionRetryExhausted(resource);
+    const rateLimitDeferrals = (resource.status.rateLimitDeferrals ?? 0) + 1;
+    const retryAt = exhausted || resource.status.freshHumanInput
+      ? undefined : Date.parse(now) + taskRateLimitRetryDelay(rateLimitDeferrals);
+    restoreAttemptEvents(tree, claim.taskId, resource, attempt, now);
+    finishAttempt(tree, resource, "interrupted", [failure, ...(facts ?? [])].join("\n"), now);
+    attempt.failureReason = MODEL_RATE_LIMITED_REASON;
+    delete attempt.lease;
+    touchResource(resource, {
+      phase: exhausted ? "attention" : "pending",
+      rateLimitDeferrals,
+      executionRetryAt: retryAt,
+      currentAttemptId: undefined,
+      summary: failure,
+    });
+    commitTaskMutation(config, tree, { resourceMutation: finishResourceMutationScope(scope, tree) });
+    return { status: "deferred", summary: failure, retryAt: resource.status.executionRetryAt ?? null };
+  });
+}
+
 /** Record an execution failure, not a stale-result rejection. Preserve all unaccepted input. */
 export function failAppTaskAttempt(
   config: AppTaskContext,
@@ -3675,6 +3721,7 @@ function applyTaskActions(
       phase: "pending",
       executionFailures: undefined,
       executionFailureAttemptId: null,
+      rateLimitDeferrals: undefined,
       executionRetryAt: undefined,
       retryExhausted: undefined,
       observedGeneration: Math.max(0, resource.metadata.generation - 1),

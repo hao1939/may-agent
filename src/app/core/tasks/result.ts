@@ -19,6 +19,7 @@ export type TaskCapabilityRun = {
   verifier?: { name: string; sourcePath: string; verify: AppTaskVerifier };
   unavailable?: boolean;
   executionFailed?: boolean;
+  modelRateLimited?: true;
   /** The workflow reported a blocker; retain its diagnosis for the next reconciliation. */
   handlerBlocked?: true;
   /** Host provenance: a Task-blind public run explicitly returned done. */

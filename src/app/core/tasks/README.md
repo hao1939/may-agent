@@ -235,8 +235,9 @@ Workspace preparation must succeed before any selected handler runs. Preparation
 failure returns directly to unsuccessful-attempt settlement. Each result branch
 then either commits that report or returns a separate rejection; it does not
 rewrite the report's state and fall through to another branch. Failure diagnostics
-and ordinary execution errors use `failAppTaskAttempt()`; its stored disposition
-determines immediate handoff versus paced retry.
+and ordinary execution errors use `failAppTaskAttempt()`; upstream LLM provider
+`429` saturation defers via `deferRateLimitedAppTaskAttempt()` without spending
+`executionFailures`; stored dispositions determine immediate handoff versus paced retry.
 
 Task context reads also finish before attempt subscriptions are acquired. A
 failed role or context read leaves no observer outside the cleanup boundary;

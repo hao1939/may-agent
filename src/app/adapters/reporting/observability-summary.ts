@@ -6,6 +6,7 @@ import type { SqliteDb } from "../../../lib/db.js";
 import { taskViewPhaseSql } from "../../core/state/task-view-phase.js";
 import {
   ATTEMPT_FINISH_LOOKBACK_SLACK_MS,
+  MODEL_RATE_LIMITED_REASON,
   attemptFinishMsSql,
   hostAttemptFailurePredicateSql,
   hostAttemptPreemptionPredicateSql,
@@ -1127,6 +1128,7 @@ function buildWindowTrends(
          a.app_id AS appId,
          MIN(${TREND_BUCKETS - 1}, MAX(0, CAST((${finishMsExpr} - ?) / ? AS INTEGER))) AS b,
          COUNT(*) AS terminal,
+         COUNT(CASE WHEN COALESCE(json_extract(a.attempt_json, '$.failureReason'), '') != '${MODEL_RATE_LIMITED_REASON}' THEN 1 END) AS hostExposure,
          COUNT(CASE WHEN a.state = 'completed' AND a.accepted_result_state IS NOT NULL AND NOT (${hostFailureExpr}) THEN 1 END) AS settled,
          COUNT(CASE WHEN ${hostFailureExpr} THEN 1 END) AS hostFailed,
          COUNT(CASE WHEN (${hostFailureExpr} OR ${hostPreemptionExpr}) THEN 1 END) AS hostFriction,
@@ -1142,6 +1144,7 @@ function buildWindowTrends(
     appId: string;
     b: number;
     terminal: number;
+    hostExposure: number;
     settled: number;
     hostFailed: number;
     hostFriction: number;
@@ -1328,7 +1331,7 @@ function buildWindowTrends(
     hostSettled[r.b] += r.settled;
     hostSettlementExposure[r.b] += r.settled + r.hostFailed;
     hostFriction[r.b] += r.hostFriction;
-    hostExecUnits[r.b] += r.terminal;
+    hostExecUnits[r.b] += r.hostExposure;
     if (r.appId) {
       const a = ensureApp(r.appId);
       a.outcomes[r.b] += r.converged;

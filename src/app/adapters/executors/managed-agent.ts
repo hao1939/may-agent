@@ -15,6 +15,7 @@ import { childEventTrace } from "../../core/events/bus.js";
 import { projectAppTaskChildPromptContext } from "../../core/tasks/app-task-context.js";
 import type { TaskAgentInput, TaskAgentRunner } from "../../core/tasks/execution.js";
 import { normalizeTaskHandlerResult, type TaskCapabilityRun } from "../../core/tasks/result.js";
+import { isModelRateLimitError } from "../../core/tasks/app-task-state.js";
 import { APP_TASK_RECOVERY_OWNER } from "../../core/tasks/session-binding.js";
 import { localAgentDir } from "../discovery/local-agents.js";
 import { captureAgentDefinitions } from "./agent-definitions.js";
@@ -294,5 +295,6 @@ async function executeTaskAgent(
     handlerResult,
     runId: result.sessionId || null,
     ...(!done ? { executionFailed: true } : {}),
+    ...(result.status === "error" && isModelRateLimitError(result.errorMessage) ? { modelRateLimited: true as const } : {}),
   };
 }

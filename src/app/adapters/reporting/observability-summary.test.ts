@@ -28,7 +28,7 @@ import {
   measureSourceMetrics,
   STALE_ACTIVE_SOURCE_QUERY,
 } from "../../metric-source-measurement.js";
-import { HOST_AUTH_REMAINING_METRIC_ID, HOST_HARNESS_METRICS, buildAppEvolutionMetrics } from "./evolution-metrics.js";
+import { HOST_AUTH_REMAINING_METRIC_ID, HOST_HARNESS_METRICS, HOST_MODEL_RATE_LIMIT_METRIC_ID, buildAppEvolutionMetrics } from "./evolution-metrics.js";
 
 describe("top-down Host vs. Apps observability summary", () => {
   let db: SqliteDb;
@@ -1569,6 +1569,29 @@ describe("top-down Host vs. Apps observability summary", () => {
         });
         expect(mixedRecSummary.host.trends.settlementIntegrity).toMatchObject({ current: 0.5, sampleSize: 2 });
         expect(mixedRecSummary.host.trends.harnessBurdenRatio).toMatchObject({ current: 0.5, sampleSize: 2 });
+
+        // Interrupted ModelRateLimited deferral increments non-alerting host.model_rate_limit_ratio_24h without polluting App failure_ratio_24h or Host settlement/burden.
+        recOnlyDb
+          .prepare(
+            `INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+             VALUES ('alex', 'att-rl-1', 't-1', 1, 'interrupted', ?, ?)`,
+          )
+          .run(liveNow - 6_000, JSON.stringify({ finishedAt: new Date(liveNow - 3_000).toISOString(), failureReason: "ModelRateLimited" }));
+        const rlDef = HOST_HARNESS_METRICS.find((m) => m.id === HOST_MODEL_RATE_LIMIT_METRIC_ID)!;
+        expect((rlDef.config as { alert?: { disabled?: boolean } }).alert?.disabled).toBe(true);
+        expect(recOnlyDb.prepare(rlDef.sourceQuery!).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
+        const alexFailSql = buildAppEvolutionMetrics("alex", "alex").find((m) => m.id === "alex.failure_ratio_24h")!.sourceQuery!;
+        expect(recOnlyDb.prepare(alexFailSql).get()).toMatchObject({ value: 0, sampleSize: 1 });
+        expect(recOnlyDb.prepare(settlementSql).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
+        expect(recOnlyDb.prepare(burdenSql).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
+        const rateLimitedSummary = readObservabilitySummary(recOnlyDb, {
+          query: { start: liveNow - 86_400_000, end: liveNow, appId: null },
+          projectsRoot: join(root, "projects"),
+          stateDir: root,
+          loadedApps: [{ id: "alex", owner: "alex" }],
+          now: liveNow,
+        });
+        expect(rateLimitedSummary.host.trends.harnessBurdenRatio).toMatchObject({ current: 0.5, sampleSize: 2 });
       } finally {
         recOnlyDb.close();
       }

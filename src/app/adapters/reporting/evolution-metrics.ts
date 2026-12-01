@@ -8,6 +8,8 @@ const NOW_SQL = `CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)`;
 
 export const HOST_DISK_USED_METRIC_ID = "host.disk_used_ratio";
 export const HOST_AUTH_REMAINING_METRIC_ID = "host.auth_remaining_seconds";
+export const HOST_MODEL_RATE_LIMIT_METRIC_ID = "host.model_rate_limit_ratio_24h";
+export const MODEL_RATE_LIMITED_REASON = "ModelRateLimited";
 
 export function attemptFinishMsSql(alias = ""): string {
   const prefix = alias ? `${alias}.` : "";
@@ -75,6 +77,7 @@ export function hostAttemptPreemptionPredicateSql(alias = ""): string {
 const HOST_TERMINAL_WINDOW_24H = terminalAttemptWindowPredicateSql(`${NOW_SQL} - ${DAY_MS}`, NOW_SQL);
 const HOST_ATTEMPT_FAILURE_SQL = hostAttemptFailurePredicateSql();
 const HOST_ATTEMPT_PREEMPTION_SQL = hostAttemptPreemptionPredicateSql();
+const MODEL_RATE_LIMIT_SQL = `COALESCE(json_extract(attempt_json, '$.failureReason'), '') = '${MODEL_RATE_LIMITED_REASON}'`;
 
 const UNRESOLVED_RECOVERY_SQL = `SELECT COUNT(DISTINCT i.id) AS unresolved
   FROM app_inbox_items i, json_each(i.recovery_json) r
@@ -197,12 +200,12 @@ export const HOST_HARNESS_METRICS: MetricDefinition[] = [
     config: { scope: "host", alert: { disabled: true, mode: "sustained", consecutive: 3, minSampleSize: 5 } },
     source: "Host settlement/plumbing failures + involuntary restart/capacity/CAS preemptions + unresolved recoveries over terminal attempts (24h)",
     description:
-      "Fraction [0..1] of terminal Task attempts plus unresolved input recovery boundaries experiencing Host-induced friction (Host settlement/workspace/lease failures, daemon restart requeues, capacity deferrals, CAS retries, or unresolved input recovery boundaries) in the rolling 24h window, excluding App handler failures and explicit human stops.",
+      "Fraction [0..1] of terminal Task attempts plus unresolved input recovery boundaries experiencing Host-induced friction (Host settlement/workspace/lease failures, daemon restart requeues, capacity deferrals, CAS retries, or unresolved input recovery boundaries) in the rolling 24h window, excluding App handler failures and explicit human stops from friction and upstream model rate-limit deferrals from exposure.",
     sourceQuery: `WITH att AS (
         SELECT
           COUNT(CASE WHEN ${HOST_ATTEMPT_FAILURE_SQL} THEN 1 END) AS host_failed,
           COUNT(CASE WHEN ${HOST_ATTEMPT_PREEMPTION_SQL} THEN 1 END) AS preempted,
-          COUNT(*) AS total
+          COUNT(CASE WHEN NOT (${MODEL_RATE_LIMIT_SQL}) THEN 1 END) AS total
         FROM app_task_attempts
         WHERE ${HOST_TERMINAL_WINDOW_24H}
       ),
@@ -236,6 +239,31 @@ export const HOST_HARNESS_METRICS: MetricDefinition[] = [
     source: "statfs state volume used bytes / total bytes (schedules bounded async cache hygiene at >= 92%)",
     description:
       "Host state filesystem usage ratio [0..1] sampled via statfs. Schedules bounded asynchronous build-cache hygiene off the event loop at >= 92% and alerts when sustained pressure persists.",
+  },
+  {
+    id: HOST_MODEL_RATE_LIMIT_METRIC_ID,
+    name: "Upstream model rate-limit saturation (24h)",
+    owner: "system:host",
+    type: "gauge",
+    unit: "ratio",
+    measureInterval: EVOLUTION_MEASURE_INTERVAL_MS,
+    config: { scope: "host", alert: { disabled: true, mode: "sustained", consecutive: 3, minSampleSize: 5 } },
+    source: "ModelRateLimited deferred Task attempts / terminal Task attempts (24h)",
+    description:
+      "Fraction [0..1] of terminal Task attempts deferred (`state = 'interrupted'`, `failureReason = 'ModelRateLimited'`) due to upstream LLM HTTP 429 rate-limiting in the rolling 24h window (`alert.disabled: true`).",
+    sourceQuery: `WITH att AS (
+        SELECT
+          COUNT(CASE WHEN ${MODEL_RATE_LIMIT_SQL} THEN 1 END) AS rate_limited,
+          COUNT(*) AS terminal
+        FROM app_task_attempts
+        WHERE ${HOST_TERMINAL_WINDOW_24H}
+      )
+      SELECT
+        CAST(att.rate_limited AS REAL) / NULLIF(att.terminal, 0) AS value,
+        att.terminal AS sampleSize,
+        ${NOW_SQL} AS measuredAt,
+        json_object('rateLimitedAttempts', att.rate_limited, 'terminalAttempts', att.terminal) AS note
+      FROM att`,
   },
   {
     id: HOST_AUTH_REMAINING_METRIC_ID,
