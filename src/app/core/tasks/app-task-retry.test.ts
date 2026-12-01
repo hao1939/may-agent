@@ -1198,3 +1198,68 @@ it("recovers an expired terminal session from a running human-authorized claim w
     expectedResourceVersion: task.metadata.resourceVersion });
   expect(f.claim().taskId).toBe("work");
 });
+
+it("paces modelRateLimited via runTaskAttempt along 2m..60m without exhausting, while unflagged HTTP 429 and prior exhaustion hold", async () => {
+  let cursor = Date.parse("2026-11-30T02:00:00Z");
+  setSystemTime(new Date(cursor));
+  const f = fixture(2);
+  // Seed accepted prior facts so we verify a 429 deferral never overwrites accepted Task facts or observedGeneration.
+  const seeded = f.claim();
+  completeAppTask(f.config, seeded, { summary: "Baseline measurement", facts: ["accepted-fact:v1"], result: { value: 42 } });
+  admitTaskInput(f.config, { appId: "sample", attachment: { kind: "existing", taskId: "work" },
+    idempotencyKey: "ask:second", inputContext: { id: "second", source: { kind: "app", id: "caller" },
+      input: { kind: "measure", data: { sample: "two" } } } });
+  const root = f.config.appDir;
+  const bus = new EventBus();
+  const reconciled: Array<Record<string, unknown>> = [];
+  bus.subscribe((ev) => { if (ev.type === "project.task.reconciled") reconciled.push(ev.data as Record<string, unknown>); });
+
+  let modelRateLimited = true;
+  const runOnce = () => runTaskAttempt({
+    taskId: "work",
+    descriptor: { id: "sample", appDir: root, projectDir: root, agent: "owner", reconciliationPaused: false,
+      resourceStore: f.config.resourceStore,
+      app: defineApp({ id: "sample", version: 1, agent: "owner", inputSchema: Type.Object({}), tasks: { maxConsecutiveFailures: 2 } }) },
+    opts: { projectsRoot: root, projectRoot: root, persistDir: root, bus, hostCapacity: new HostCapacity(1),
+      agents: { available: () => true, prepare: async () => true, role: (agent) => ({ agent, instructions: "Owner" }), snapshot() { return this; },
+        execute: async () => ({
+          handlerResult: { state: "error" as const, summary: "HTTP 429 rate_limit_error", facts: ["session-breadcrumb:s-429"], actions: [] },
+          runId: "s-429", executionFailed: true, ...(modelRateLimited ? { modelRateLimited: true as const } : {}),
+        }) } },
+    dispatch: { enqueuedAt: cursor, startedAt: cursor, readyWaitMs: 0, lane: "normal" },
+    reportTiming: () => {},
+  });
+
+  for (const [idx, delayMs] of [2 * 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000].entries()) {
+    setSystemTime(new Date(cursor));
+    await runOnce();
+    const t = f.config.resourceStore.readTask("work")!;
+    expect(t.status).toMatchObject({ phase: "pending", rateLimitDeferrals: idx + 1, executionRetryAt: cursor + delayMs, facts: ["accepted-fact:v1"] });
+    expect(t.status.executionFailures).toBeUndefined();
+    expect(reconciled.at(-1)).toMatchObject({ disposition: "deferred", retryAt: cursor + delayMs });
+    cursor += delayMs;
+  }
+  expect(f.config.resourceStore.db.prepare("SELECT status FROM app_inbox_items WHERE idempotency_key = 'ask:second'").get())
+    .not.toEqual({ status: "done" });
+
+  const cooling = f.config.resourceStore.readTask("work")!;
+  retryFailedAppTask(f.config, { appId: "sample", taskId: "work", expectedGeneration: cooling.metadata.generation, expectedResourceVersion: cooling.metadata.resourceVersion });
+  expect(f.config.resourceStore.readTask("work")!.status.rateLimitDeferrals).toBeUndefined();
+
+  // Unflagged business HTTP 429 control uses ordinary 30s retry -> attention at maxConsecutiveFailures=2.
+  modelRateLimited = false;
+  setSystemTime(new Date(cursor));
+  await runOnce();
+  const afterBiz1 = f.config.resourceStore.readTask("work")!;
+  expect(afterBiz1.status).toMatchObject({ phase: "pending", executionFailures: 1, executionRetryAt: cursor + 30_000 });
+  setSystemTime(new Date((cursor = afterBiz1.status.executionRetryAt!)));
+  await runOnce();
+  expect(f.config.resourceStore.readTask("work")!.status).toMatchObject({ phase: "attention", executionFailures: 2 });
+
+  // Human-authorized claim hitting LLM 429 on an already-exhausted Task returns cleanly to attention.
+  modelRateLimited = true;
+  admitHuman(f);
+  await runOnce();
+  expect(f.config.resourceStore.readTask("work")!.status).toMatchObject({ phase: "attention", executionFailures: 2 });
+  expect(f.config.resourceStore.readTask("work")!.status.retryExhausted).toBeDefined();
+});

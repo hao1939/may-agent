@@ -538,3 +538,40 @@ test.each(["event", "continued-input"])("generic agent execution carries %s fact
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("flags modelRateLimited only for LLM AssistantMessage.errorMessage rate-limit errors, never non-model HTTP 429s", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-task-429-"));
+  try {
+    let errorMessage: string | undefined;
+    let error = "GitHub REST API returned HTTP 429 Too Many Requests";
+    const runner = createTaskAgentRunner({
+      manager: {
+        callAgent: async () => ({ sessionId: "s-429", status: "error" as const, lastAssistantText: null, messages: [], duration: "0s", outputDir: root, error, errorMessage }),
+      } as unknown as SubagentManager,
+    });
+    const input = {
+      descriptor: { id: "sample", app: {} },
+      attempt: { read: { tasks: {} }, task: { id: "work", generation: 1, outcome: "Check", acceptance: [] }, role: { agent: "worker", instructions: "Check" }, events: { items: [] }, waits: {} },
+      executionPaths: { projectDir: root, workspaceDir: root },
+      childContext: { live: [], completed: [] },
+      dependencies: [],
+    } as unknown as TaskAgentInput;
+    expect((await runner.execute(input)).modelRateLimited).toBeUndefined();
+    for (const msg of [
+      "429 insufficient_quota: check billing",
+      '429: {"message":"Quota exceeded; out of budget"}',
+      "429 GoUsageLimitError",
+      '403: {"message":"Rate limit exceeded","code":"rateLimitExceeded"}',
+      "API error (401): unauthorized; rate limit header 0",
+    ]) {
+      errorMessage = error = msg;
+      expect((await runner.execute(input)).modelRateLimited).toBeUndefined();
+    }
+    for (const msg of ["github-copilot API error (429)", "rate_limit_error", "rate_limit_exceeded", "Rate limit reached"]) {
+      errorMessage = error = msg;
+      expect((await runner.execute(input)).modelRateLimited).toBe(true);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,3 +1,4 @@
+import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import type { ProcessInstance } from "../../../lib/process-identity.js";
 import type { PendingTaskSettlement } from "./result.js";
 import type { TaskChangeReceipt, TaskView } from "@may-agent/sdk/app";
@@ -92,6 +93,8 @@ export type AppTaskResource = {
     executionFailures?: number;
     /** Exact last failure in this sequence; null records an empty/reset sequence, absent means legacy. */
     executionFailureAttemptId?: string | null;
+    /** Consecutive upstream LLM 429 cooldown deferrals; paced independently of executionFailures. */
+    rateLimitDeferrals?: number;
     /** Cheap pre-claim checks have their own backoff and do not spend an attempt. */
     admissionFailures?: number;
     /** Resource admission facts; this is neither failure nor a new lifecycle phase. */
@@ -138,6 +141,26 @@ export function taskAdmissionRetryDelay(failures: number): number {
 /** Expensive attempts wait 30s, 60s, then double up to one hour within the allowance. */
 export function taskExecutionRetryDelay(failures: number): number {
   return Math.min(60 * 60_000, 30_000 * 2 ** Math.min(7, Math.max(0, failures - 1)));
+}
+
+export const MODEL_RATE_LIMITED_REASON = "ModelRateLimited";
+const RATE_LIMIT_DELAYS_MS = [2 * 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
+const MODEL_RATE_LIMIT_RE =
+  /(?<![a-z0-9])429(?![a-z0-9])|\bRateLimitError\b|\bthrottling_error\b|\btoo\s+many\s+requests\b|\brate[-_\s]?limit(?:ed|[-_\s]+(?:exceeded|error|reached))\b|\bexceeded\s+(?:its|your|the)\s+rate\s+limit\b/i;
+const AUTH_OR_FORBIDDEN_STATUS_RE =
+  /(?:^|(?:\b(?:http|status(?:\s+code)?|api\s+error|error)\s*\(?))(?:401|403)(?:\)?(?=\D|$))|\bunauthorized\b|\bforbidden\b/i;
+
+export function isModelRateLimitError(errorMessage: string | undefined | null): boolean {
+  return Boolean(
+    errorMessage &&
+      !AUTH_OR_FORBIDDEN_STATUS_RE.test(errorMessage) &&
+      isRetryableAssistantError({ stopReason: "error", errorMessage } as AssistantMessage) &&
+      MODEL_RATE_LIMIT_RE.test(errorMessage),
+  );
+}
+
+export function taskRateLimitRetryDelay(deferrals: number): number {
+  return RATE_LIMIT_DELAYS_MS[Math.min(RATE_LIMIT_DELAYS_MS.length - 1, Math.max(0, deferrals - 1))]!;
 }
 
 export function pendingTaskExecutionRetryAt(resource: AppTaskResource, now = Date.now()): number | undefined {
