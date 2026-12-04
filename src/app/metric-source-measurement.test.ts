@@ -340,6 +340,52 @@ describe("source-query metric measurement", () => {
     });
   });
 
+  it.each(["absent", "accepting", "failing"])("records evaluated recovery with an %s required consumer", async (consumer) => {
+    const db = getDb(persistDir);
+    const writer = new DbWriter(persistDir);
+    bus.setPersistenceSubscriber(writer.handler);
+    bus.setDeliveryRecorder(writer.recordDelivery);
+    const metrics = createMetricService({ getDb: () => db });
+    const id = "sample.recovery";
+    metrics.define({ id, type: "gauge", owner: "app:sample", threshold: 1, alertOp: ">" });
+    const observed: string[] = [];
+    const stopObservation = bus.subscribe(event => { observed.push(event.type); });
+    const stopRoute = bus.subscribeDurableRoute(event => {
+      if (event.type !== "metric.recovered" || consumer === "absent") return;
+      if (consumer === "failing") throw new Error("consumer unavailable");
+      return { accepted: true, by: "fixture-consumer", route: "direct" };
+    });
+    try {
+      metrics.record(id, 2);
+      await evaluateMetrics({ bus, persistDir });
+      expect(db.prepare("SELECT record_only, delivery_status FROM events WHERE event_type = 'metric.breach'").get())
+        .toEqual({ record_only: 0, delivery_status: "pending" });
+      metrics.record(id, 0);
+      const results = await evaluateMetrics({ bus, persistDir });
+      const recovery = results.find(result => result.metricId === id)!;
+      expect(recovery.status).toBe("recovered");
+      expect(db.prepare("SELECT resolved_at FROM metric_alerts WHERE id = ?").get(recovery.alertId))
+        .toEqual({ resolved_at: expect.any(Number) });
+      expect(observed.filter(type => type.startsWith("metric."))).toEqual(["metric.breach", "metric.recovered"]);
+      expect(db.prepare("SELECT owner, record_only, delivery_status, delivery_route FROM events WHERE event_type = 'metric.recovered'").get())
+        .toEqual({ owner: "app:sample", record_only: 1,
+          delivery_status: consumer === "failing" ? "pending" : "accepted",
+          delivery_route: consumer === "absent" ? "noop" : "direct" });
+      // A genuinely unmatched required signal still expires and counts.
+      bus.emit({ type: "message.created", source: "fixture", owner: "app:sample",
+        data: { from: "sample", to: "missing", content: "Required signal" } });
+      writer.runHousekeeping(Date.now() + 3_600_000);
+      expect(db.prepare("SELECT delivery_status FROM events WHERE event_type = 'metric.breach'").get())
+        .toEqual({ delivery_status: "unhandled" });
+      expect(db.prepare("SELECT delivery_status FROM events WHERE event_type = 'metric.recovered'").get())
+        .toEqual({ delivery_status: consumer === "failing" ? "unhandled" : "accepted" });
+      expect(db.prepare(UNEXPECTED_UNHANDLED_SIGNAL_SOURCE_QUERY).get()).toEqual({ value: consumer === "failing" ? 2 : 1 });
+      expect(db.prepare(SUBSCRIBER_FAILED_COUNT_SOURCE_QUERY).get()).toEqual({ value: consumer === "failing" ? 1 : 0 });
+      await evaluateMetrics({ bus, persistDir });
+      expect(db.prepare("SELECT COUNT(*) AS n FROM events WHERE event_type = 'metric.recovered'").get()).toEqual({ n: 1 });
+    } finally { stopRoute(); stopObservation(); }
+  });
+
   it.each(["sample.report.published", "guard.triggered", "metric.measurement.failed", "metric.evaluation.failed"])("counts failed required delivery of %s while retaining its diagnostic", async (eventType) => {
     const db = getDb(persistDir);
     const writer = new DbWriter(persistDir);
