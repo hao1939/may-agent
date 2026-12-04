@@ -238,7 +238,7 @@ async function executeTaskAgent(
   };
   const agentOptions = {
     taskContext,
-    contextPrompt: "Pursue the assignment in the current Task decision brief and return the result required by finish().",
+    contextPrompt: `Pursue the current Task decision brief within executionTimeoutMs=${input.executionTimeoutMs} (the total execution allowance in milliseconds, not remaining time). Bound operations and leave time to return a real milestone via reconcile({ state: 'waiting', continue: true, summary, facts, result }) when eligible work remains; the same Task can resume with previousAttempt.acceptedResult.`,
     taskBinding: taskContext.taskBinding,
     signal: attempt.signal,
     sessionStarted: input.sessionStarted,

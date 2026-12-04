@@ -2,6 +2,15 @@ import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createAgentRun } from "@may-agent/sdk/runtime";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { usageReply } from "../../../../test/fixtures/execution-usage.js";
+import { fakeModel } from "../../../../test/fixtures/model.js";
+import { SubagentManager } from "../../../lib/manager.js";
+import { closeDb, getDb } from "../../../lib/db/connection.js";
+import { createTaskAgentRunner } from "../../adapters/executors/managed-agent.js";
+import { EventBus } from "../events/bus.js";
+import { runTaskAgent, runTaskExecutorAttempt, type TaskAttemptInput } from "./attempt-execution.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import { admitTaskInput } from "../state/inbox.js";
 import { appTaskTestContext } from "./app-task-test-support.js";
@@ -140,6 +149,89 @@ test.each(["finish", "close"])("continuation survives reopen and retains the ori
     expect(readAppTaskAdmissionOutcome(config, "parent", "original")?.response).toBe("Review and notes complete");
   } finally {
     config.resourceStore.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("managed agent uses its allowance to checkpoint and resumes the same generation without fresh input", async () => {
+  const root = mkdtempSync(join(tmpdir(), "task-budget-checkpoint-"));
+  const config = appTaskTestContext({ appDir: root, agent: "owner", maxConcurrent: 1,
+    resourceStore: AppTaskResourceStore.fromDb(getDb(root), "sample"),
+    tree: { root_task_id: "root", groups: { root: { id: "root", parent_id: null } } } });
+  const maxAttemptMs = 5_000;
+  const milestone = { state: "waiting", continue: true, summary: "Patch saved; verification remains",
+    facts: ["patch:saved"], result: { checkpoint: "patch-v1", remaining: ["verify"] } };
+  let calls = 0;
+  let firstAttemptId: string;
+  const manager = new SubagentManager({
+    persistDir: root,
+    agentRunFactory: (options) => createAgentRun({ ...options, streamFn: (_model, context) => {
+      calls++;
+      // Read the actual model-facing Task brief, not test-local policy.
+      const content = context.messages.filter((message) => message.role === "user").map((message) =>
+        typeof message.content === "string" ? message.content :
+          message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n"),
+      ).join("\n");
+      const allowance = Number(content.match(/executionTimeoutMs=(\d+)/)![1]);
+      const brief = JSON.parse(content.split("\n").find((line) => line.startsWith('{"binding":'))!);
+      expect(allowance).toBe(maxAttemptMs);
+      expect(brief.binding.taskId).toBe("work");
+      expect(brief.binding.generation).toBe(1);
+      // Budget the next operation against the exposed allowance, reserving time to report.
+      const nextOperationMs = allowance * 2;
+      expect(nextOperationMs).toBeGreaterThan(allowance);
+      if (calls === 2) {
+        expect(brief.previousAttempt.attemptId).toBe(firstAttemptId);
+        expect(brief.previousAttempt.acceptedResult).toMatchObject(milestone);
+      }
+      const output = calls === 1 && nextOperationMs > allowance
+        ? milestone : { state: "converged", summary: "Verification complete", facts: ["verified"] };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "done", reason: "toolUse", message: usageReply({ stopReason: "toolUse",
+        content: [{ type: "toolCall", id: `checkpoint-${calls}`, name: "reconcile", arguments: output }] }) });
+      return stream;
+    } }),
+  });
+  manager.register({ name: "owner", description: "Fixture owner", domain: "test", model: fakeModel(),
+    tools: [], appLocal: true, projectId: "sample", projectRoot: root });
+  const agents = createTaskAgentRunner({ manager });
+  try {
+    observeAppTaskIntent(config, { appAgent: "owner", intent: {
+      id: "work", parentId: "root", outcome: "Patch and verify", acceptance: ["Verified"], agent: "owner",
+    } });
+    for (let pass = 0; pass < 2; pass++) {
+      const claim = claimObservedAppTask(config, { taskId: "work", appAgent: "owner", handler: "agent" });
+      if (claim.kind !== "claimed") throw new Error(claim.kind);
+      if (pass === 0) firstAttemptId = claim.attemptId;
+      else expect(claim.attemptId).not.toBe(firstAttemptId!);
+      const input = {
+        opts: { projectRoot: root, projectsRoot: root, agentsRoot: root, sharedRoot: root,
+          persistDir: root, bus: new EventBus(), agents },
+        descriptor: { id: "sample", agent: "owner", appDir: root, projectDir: root, resourceStore: config.resourceStore,
+          app: { agent: "owner", tasks: { maxConcurrent: 1, maxAttemptMs } } },
+        claim, executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
+        childContext: { live: [], completed: [] }, taskSnapshot: { live: [], truncated: false },
+      } as TaskAttemptInput;
+      const started = Date.now();
+      const run = await runTaskExecutorAttempt({ ...input, execute: (attempt, taskEvents, acceptedLiveEventIds) =>
+        runTaskAgent({ ...input, attempt, taskEvents, acceptedLiveEventIds }) });
+      expect(Date.now() - started).toBeLessThan(maxAttemptMs);
+      if (run.executionFailed) throw new Error(JSON.stringify(run));
+      if (pass === 0) {
+        expect(run.handlerResult).toMatchObject(milestone);
+        deferAppTask(config, claim, { ...run.handlerResult, disposition: "waiting" });
+        expect(config.resourceStore.readAttempt(claim.attemptId)?.acceptedResult).toMatchObject(milestone);
+      } else {
+        expect(run.handlerResult.state).toBe("converged");
+        completeAppTask(config, claim, run.handlerResult);
+      }
+    }
+    expect(calls).toBe(2);
+  } finally {
+    for (const session of manager.status()) manager.cancel(session.sessionId);
+    await Promise.allSettled(manager.status().map((session) => manager.waitFor(session.sessionId)));
+    config.resourceStore.close();
+    closeDb(root);
     rmSync(root, { recursive: true, force: true });
   }
 });
