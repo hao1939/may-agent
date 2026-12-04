@@ -671,7 +671,7 @@ export async function evaluateMetrics(options: { bus: EventBus; persistDir: stri
   const db = getDb(options.persistDir);
   const metrics = createMetricService({
     getDb: () => db,
-    emit: (type, data, envelope) => options.bus.emit({ [EVENT_RECORD_ONLY]: type === "metric.recovered", type, data: data ?? {}, ...envelope } as AgentEvent),
+    emit: (type, data, envelope) => options.bus.emit({ type, data: data ?? {}, ...envelope } as AgentEvent),
   });
   const ids = db.prepare("SELECT id FROM metrics WHERE status = 'active' AND threshold IS NOT NULL ORDER BY id").all();
   const results = [];

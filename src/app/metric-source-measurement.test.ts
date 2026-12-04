@@ -6,6 +6,7 @@ import { DbWriter } from "../lib/db-writer.js";
 import { applyDbSchema } from "../lib/db/schema.js";
 import { closeDb, getDb } from "../lib/db/connection.js";
 import { createMetricService } from "../lib/metrics.js";
+import { buildRuntimeCtx } from "../lib/runtime-ctx.js";
 import { attachEventPersistence } from "./daemon-events.js";
 import { EventBus, EVENT_ROW_ID, EVENT_RECORD_ONLY, EVENT_DELIVERY_RESULT } from "./core/events/bus.js";
 import { WORKFLOW_OUTCOME_METRICS } from "./adapters/reporting/workflow-metrics.js";
@@ -340,7 +341,9 @@ describe("source-query metric measurement", () => {
     });
   });
 
-  it.each(["absent", "accepting", "failing"])("records evaluated recovery with an %s required consumer", async (consumer) => {
+  it.each(["scheduled", "workflow"].flatMap(evaluator =>
+    ["absent", "accepting", "failing"].map(consumer => [evaluator, consumer]),
+  ))("records %s recovery with an %s required consumer", async (evaluator, consumer) => {
     const db = getDb(persistDir);
     const writer = new DbWriter(persistDir);
     bus.setPersistenceSubscriber(writer.handler);
@@ -349,7 +352,11 @@ describe("source-query metric measurement", () => {
     const id = "sample.recovery";
     metrics.define({ id, type: "gauge", owner: "app:sample", threshold: 1, alertOp: ">" });
     const observed: string[] = [];
-    const stopObservation = bus.subscribe(event => { observed.push(event.type); });
+    const reported = Promise.withResolvers<void>();
+    const stopObservation = bus.subscribe(event => {
+      observed.push(event.type);
+      if (event.type === "subscriber.failed") reported.resolve();
+    });
     const stopRoute = bus.subscribeDurableRoute(event => {
       if (event.type !== "metric.recovered" || consumer === "absent") return;
       if (consumer === "failing") throw new Error("consumer unavailable");
@@ -361,7 +368,12 @@ describe("source-query metric measurement", () => {
       expect(db.prepare("SELECT record_only, delivery_status FROM events WHERE event_type = 'metric.breach'").get())
         .toEqual({ record_only: 0, delivery_status: "pending" });
       metrics.record(id, 0);
-      const results = await evaluateMetrics({ bus, persistDir });
+      const results = evaluator === "scheduled"
+        ? await evaluateMetrics({ bus, persistDir })
+        : buildRuntimeCtx({
+          bus, persistDir, agentName: "sample",
+          projectRoot: persistDir, agentsRoot: persistDir, sharedRoot: persistDir, projectsRoot: persistDir,
+        }).metrics.evaluate(id);
       const recovery = results.find(result => result.metricId === id)!;
       expect(recovery.status).toBe("recovered");
       expect(db.prepare("SELECT resolved_at FROM metric_alerts WHERE id = ?").get(recovery.alertId))
@@ -371,6 +383,7 @@ describe("source-query metric measurement", () => {
         .toEqual({ owner: "app:sample", record_only: 1,
           delivery_status: consumer === "failing" ? "pending" : "accepted",
           delivery_route: consumer === "absent" ? "noop" : "direct" });
+      if (consumer === "failing") await reported.promise;
       // A genuinely unmatched required signal still expires and counts.
       bus.emit({ type: "message.created", source: "fixture", owner: "app:sample",
         data: { from: "sample", to: "missing", content: "Required signal" } });
