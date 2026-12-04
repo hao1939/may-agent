@@ -832,13 +832,16 @@ export async function startAppInboxRuntime(options: StartAppInboxRuntimeOptions)
     )
         return { accepted: true, by: "task-runtime-notification", route: "direct" };
       if (String(event.type) === "project.task.reconcile.started" || String(event.type) === "project.task.reconciled") {
+      // Drive row fetches from Task matches, not the Conversation index's DISTINCT order.
       const rows = options.db
         .prepare(
-          `SELECT DISTINCT conversation_id FROM app_inbox_items
-          WHERE app_id = ? AND conversation_id IS NOT NULL AND
-            (execution_task_id = ? OR (waiting_on_kind = 'task' AND waiting_on_id = ?))`,
+          `SELECT DISTINCT inbox.conversation_id FROM (
+            SELECT rowid FROM app_inbox_items WHERE app_id = ? AND execution_task_id = ?
+            UNION ALL SELECT rowid FROM app_inbox_items WHERE waiting_on_kind = 'task' AND waiting_on_id = ?
+          ) AS matches CROSS JOIN app_inbox_items AS inbox ON inbox.rowid = matches.rowid
+          WHERE inbox.app_id = ? AND inbox.conversation_id IS NOT NULL`,
         )
-          .all(String(data.project ?? ""), String(data.taskId ?? ""), String(data.taskId ?? ""));
+          .all(String(data.project ?? ""), String(data.taskId ?? ""), String(data.taskId ?? ""), String(data.project ?? ""));
         for (const row of rows) notifyConversationUpdated(String(data.project), String(row.conversation_id));
       }
       if (event.type === "conversation.turn.stop.requested") {
