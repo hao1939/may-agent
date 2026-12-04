@@ -1257,7 +1257,7 @@ test("recovery pages past a large delivered-history prefix without hiding pendin
   } });
   linkConversationTopicTask(f.db, topic.id, app.id, "history");
   // Retained Topic subscription: every old result is eligible, but already delivered.
-  f.db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 150002)
+  f.db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 150130)
     INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
     SELECT '${app.id}', 'history-' || i, 'history', 1, 'done', i,
       '{"acceptedResult":{"state":"converged"}}' FROM n`);
@@ -1268,36 +1268,50 @@ test("recovery pages past a large delivered-history prefix without hiding pendin
       'done', 1, 1 FROM app_task_attempts WHERE task_id = 'history' AND started_at <= 150000`).run(topic.id);
   f.db.exec("ANALYZE");
   const prepare = f.db.prepare.bind(f.db);
-  let recoverySql = "";
+  const queries: string[] = [];
   const capture = spyOn(f.db, "prepare").mockImplementation((sql) => {
-    if (sql.includes("live_conversations AS MATERIALIZED")) recoverySql = sql;
+    if (sql.includes("live_conversations AS MATERIALIZED")) queries.push(sql);
     return prepare(sql);
   });
   let first: ReturnType<typeof readPendingConversationTaskChangePage>;
+  let second: ReturnType<typeof readPendingConversationTaskChangePage>;
   try {
-    first = readPendingConversationTaskChangePage(f.db, app.id, 1);
+    first = readPendingConversationTaskChangePage(f.db, app.id, 64);
+    // Equal timestamps across the page boundary still use identity tie-breakers.
+    f.db.exec("UPDATE app_task_attempts SET started_at = 150064 WHERE attempt_id = 'history-150065'");
+    second = readPendingConversationTaskChangePage(f.db, app.id, 64, first.nextCursor);
   } finally {
     capture.mockRestore();
   }
-  // Without LIMIT or the outer receipt filter, only the two unreceipted attempts
-  // reach eligibility/receipt probes. Delivered history is subtracted first.
+  // Without LIMIT or the outer receipt filter, only unreceipted attempts reach
+  // eligibility/receipt probes. Delivered history is subtracted first.
+  const recoverySql = queries[0]!;
   const ctes = recoverySql.slice(0, recoverySql.lastIndexOf("    SELECT appId, conversationId, topicId"));
-  expect(prepare(`${ctes} SELECT COUNT(*) AS n FROM changes`).all(app.id, app.id)).toEqual([{ n: 2 }]);
-  const plan = prepare(`EXPLAIN QUERY PLAN ${recoverySql}`).all(app.id, app.id, 1).map((step) => String(step.detail));
+  expect(prepare(`${ctes} SELECT COUNT(*) AS n FROM changes`).all(app.id, app.id)).toEqual([{ n: 130 }]);
+  const plan = prepare(`EXPLAIN QUERY PLAN ${recoverySql}`).all(app.id, app.id, 64).map((step) => String(step.detail));
   expect(plan).toContain("MERGE (EXCEPT)");
   expect(plan).toContain("SEARCH attempt USING COVERING INDEX idx_app_task_attempts_return_covering (app_id=? AND task_id=? AND attempt_id=?)");
-  expect(first.changes).toEqual([{ appId: app.id, conversationId: "chat", topicId: topic.id,
-    taskAppId: app.id, taskId: "history", attemptId: "history-150001" }]);
+  const refs = (start: number, length: number) => Array.from({ length }, (_, i) => ({
+    appId: app.id, conversationId: "chat", topicId: topic.id,
+    taskAppId: app.id, taskId: "history", attemptId: `history-${start + i}`,
+  }));
+  expect(first.changes).toEqual(refs(150001, 64));
   expect(first.nextCursor).toBeDefined();
-  // Equal timestamps still paginate by the existing identity tie-breakers.
-  f.db.exec("UPDATE app_task_attempts SET started_at = 150001 WHERE attempt_id = 'history-150002'");
-  const second = readPendingConversationTaskChangePage(f.db, app.id, 1, first.nextCursor);
-  expect(second.changes).toEqual([{ ...first.changes[0]!, attemptId: "history-150002" }]);
-  expect(readPendingConversationTaskChangePage(f.db, app.id, 1, second.nextCursor).changes).toEqual([]);
+  expect(second.changes).toEqual(refs(150065, 64));
+  // Continuations must seek past history, not rebuild the fresh-page difference.
+  const cursor = first.nextCursor!;
+  expect(queries[1]).not.toContain("EXCEPT");
+  const continuationPlan = prepare(`EXPLAIN QUERY PLAN ${queries[1]}`)
+    .all(app.id, app.id, cursor.changedAt, cursor.taskAppId, cursor.taskId, cursor.inputId, 64)
+    .map((step) => String(step.detail));
+  expect(continuationPlan).toContain("SEARCH attempt USING INDEX idx_app_task_attempts_task (app_id=? AND task_id=? AND started_at>?)");
+  const last = readPendingConversationTaskChangePage(f.db, app.id, 64, second.nextCursor);
+  expect(last.changes).toEqual(refs(150129, 2));
+  expect(last.nextCursor).toBeUndefined();
   // Advancing the cursor without a receipt must not suppress the next recovery cycle.
-  expect(readPendingConversationTaskChangePage(f.db, app.id, 1).changes).toEqual(first.changes);
+  expect(readPendingConversationTaskChangePage(f.db, app.id, 64).changes).toEqual(first.changes);
   // A hole inside the delivered prefix must be retried, not skipped by a high-water mark.
   f.db.exec("DELETE FROM app_inbox_items WHERE id = 'receipt-history-17'");
-  expect(listPendingConversationTaskChanges(f.db, app.id).map((change) => change.attemptId))
-    .toEqual(["history-17", "history-150001", "history-150002"]);
+  expect(readPendingConversationTaskChangePage(f.db, app.id, 64).changes)
+    .toEqual([...refs(17, 1), ...refs(150001, 63)]);
 }, 30000);

@@ -145,6 +145,8 @@ export function readPendingConversationTaskChangePage(
 ): { changes: ConversationTaskChangeRef[]; nextCursor?: ConversationTaskChangeCursor } {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw new Error("Conversation change limit must be an integer from 1 to 100");
+  // Fresh pages subtract delivered history; continuation pages use the cursor
+  // seek instead of scanning the receipt range again.
   const rows = db
     .prepare(
       `
@@ -173,7 +175,7 @@ export function readPendingConversationTaskChangePage(
       SELECT attempt.app_id, attempt.task_id, attempt.attempt_id, attempt.task_generation,
         attempt.started_at, attempt.accepted_result_state FROM target_attempt_ids target
       CROSS JOIN app_task_attempts attempt ON attempt.app_id = target.app_id AND attempt.attempt_id = target.attempt_id
-    ), changes AS (${conversationChangesSql("return_attempts", true)})
+    ), changes AS (${conversationChangesSql("return_attempts", !after)})
     SELECT appId, conversationId, topicId, originInputId, taskAppId, taskId, attemptId, closedGeneration,
       changedAt, inputId
     FROM changes
