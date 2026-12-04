@@ -674,8 +674,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
   const input = f.admit();
   completeCommunicationTask(f.context(), f.claim(input.taskId), decision);
   const topic = readAppConversationResource(f.db, app.id, "chat").topics[0]!;
-  // Historical self-subscriptions must be excluded before their attempt bodies
-  // are materialized, not just discarded after interpreting all their history.
+  // Historical self-subscriptions must be excluded before their history is read.
   linkConversationTopicTask(f.db, topic.id, app.id, input.taskId);
   // This worker has history and a real link, but its only Conversation is closed.
   const closedInput = admitConversationTaskInput(f.context(), {
@@ -874,25 +873,27 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
     ]);
     f.db.prepare("DELETE FROM app_task_admissions WHERE app_id = ? AND task_id = ?").run(app.id, "not-a-follow-up");
     const receiptLookups = plan.map((step) => String(step.detail)).filter((detail) => detail.startsWith("SEARCH grouped "));
-    expect(receiptLookups).toHaveLength(3);
-    // Delivered history is rejected by indexed probes, not expanded into receipt targets.
+    expect(receiptLookups).toHaveLength(4);
+    // Topic history uses one indexed receipt range and EXCEPT per link. Exact
+    // receipt probes remain only for the surviving changes and caller/closure arms.
+    expect(receiptLookups.filter((lookup) => !lookup.includes("AND <expr>=? AND <expr>=? AND <expr>=?)"))).toHaveLength(1);
+    expect(plan.some((step) => String(step.detail) === "MERGE (EXCEPT)")).toBe(true);
     for (const name of ["changes", "linked_attempts", "unhandled_changes", "change_keys", "grouped_receipts", "delivered_targets"]) {
       expect(plan.some((step) => String(step.detail) === `MATERIALIZE ${name}`)).toBe(false);
     }
     expect(plan.some((step) => String(step.detail).includes("idx_app_inbox_execution_task"))).toBe(true);
     expect(plan.some((step) => String(step.detail).startsWith("SEARCH attempt ") && String(step.detail).includes("attempt_id=?)"))).toBe(true);
     for (const lookup of receiptLookups) {
-      expect(lookup).toContain("idx_app_inbox_conversation_change (app_id=? AND conversation_id=? AND source_kind=? AND input_kind=? AND <expr>=? AND <expr>=? AND <expr>=?)");
+      expect(lookup).toContain("idx_app_inbox_conversation_change (app_id=? AND conversation_id=? AND source_kind=? AND input_kind=? AND <expr>=? AND <expr>=?");
     }
-    expect(plan.filter((step) => String(step.detail).includes("MATERIALIZE linked_tasks"))).toHaveLength(1);
     expect(plan.some((step) =>
       String(step.detail).includes("COVERING INDEX idx_app_task_attempts_return_covering"),
     )).toBe(true);
-    expect(plan.filter((step) => String(step.detail).includes("MATERIALIZE selected_reports"))).toHaveLength(1);
+    expect(plan.some((step) => String(step.detail).includes("MATERIALIZE selected_reports"))).toBe(false);
     expect(plan.filter((step) => String(step.detail).includes("MATERIALIZE live_conversations"))).toHaveLength(1);
     const ctes = recoverySql.slice(0, recoverySql.lastIndexOf("    SELECT appId, conversationId, topicId"));
-    expect(prepare(`${ctes} SELECT app_id, task_id FROM linked_tasks`).all(...recoveryArgs.slice(0, -1))).toEqual([
-      { app_id: app.id, task_id: "7" },
+    expect(prepare(`${ctes} SELECT DISTINCT task_app_id, task_id FROM links`).all(...recoveryArgs.slice(0, -1))).toEqual([
+      { task_app_id: app.id, task_id: "7" },
     ]);
     f.db.prepare("UPDATE app_task_admissions SET admission_json = ? WHERE app_id = ? AND task_id = ?")
       .run(admission.admission_json, app.id, admission.task_id);
@@ -915,7 +916,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
       input: { kind: "task-closed", data: { appId: app.id, taskId: "7", generation: task.metadata.generation, topicIds: [topic.id, "covered-topic"] } } });
     expect(prepare(recoverySql.replace("LIMIT ?", "")).all(...recoveryArgs.slice(0, -1)).map((change) => change.topicId)).toEqual(Array(501).fill("late-topic"));
     const inspect = (select: string) => prepare(`${ctes} ${select}`).all(...recoveryArgs.slice(0, -1));
-    expect(inspect("SELECT COUNT(*) AS n FROM changes")).toEqual([{ n: 1503 }]);
+    expect(inspect("SELECT COUNT(*) AS n FROM changes")).toEqual([{ n: 503 }]);
     // Topic history never enters the materialized exact-caller selection.
     expect(inspect("SELECT COUNT(*) AS n FROM return_attempts")).toEqual([{ n: 0 }]);
     expect(inspect("SELECT attemptId FROM changes WHERE attemptId IN ('waiting', 'unaccepted')")).toEqual([]);
@@ -1266,13 +1267,37 @@ test("recovery pages past a large delivered-history prefix without hiding pendin
       json_object('appId', app_id, 'taskId', task_id, 'attemptId', attempt_id, 'topicIds', json_array(?)),
       'done', 1, 1 FROM app_task_attempts WHERE task_id = 'history' AND started_at <= 150000`).run(topic.id);
   f.db.exec("ANALYZE");
-  const first = readPendingConversationTaskChangePage(f.db, app.id, 1);
+  const prepare = f.db.prepare.bind(f.db);
+  let recoverySql = "";
+  const capture = spyOn(f.db, "prepare").mockImplementation((sql) => {
+    if (sql.includes("live_conversations AS MATERIALIZED")) recoverySql = sql;
+    return prepare(sql);
+  });
+  let first: ReturnType<typeof readPendingConversationTaskChangePage>;
+  try {
+    first = readPendingConversationTaskChangePage(f.db, app.id, 1);
+  } finally {
+    capture.mockRestore();
+  }
+  // Without LIMIT or the outer receipt filter, only the two unreceipted attempts
+  // reach eligibility/receipt probes. Delivered history is subtracted first.
+  const ctes = recoverySql.slice(0, recoverySql.lastIndexOf("    SELECT appId, conversationId, topicId"));
+  expect(prepare(`${ctes} SELECT COUNT(*) AS n FROM changes`).all(app.id, app.id)).toEqual([{ n: 2 }]);
+  const plan = prepare(`EXPLAIN QUERY PLAN ${recoverySql}`).all(app.id, app.id, 1).map((step) => String(step.detail));
+  expect(plan).toContain("MERGE (EXCEPT)");
+  expect(plan).toContain("SEARCH attempt USING COVERING INDEX idx_app_task_attempts_return_covering (app_id=? AND task_id=? AND attempt_id=?)");
   expect(first.changes).toEqual([{ appId: app.id, conversationId: "chat", topicId: topic.id,
     taskAppId: app.id, taskId: "history", attemptId: "history-150001" }]);
   expect(first.nextCursor).toBeDefined();
+  // Equal timestamps still paginate by the existing identity tie-breakers.
+  f.db.exec("UPDATE app_task_attempts SET started_at = 150001 WHERE attempt_id = 'history-150002'");
   const second = readPendingConversationTaskChangePage(f.db, app.id, 1, first.nextCursor);
   expect(second.changes).toEqual([{ ...first.changes[0]!, attemptId: "history-150002" }]);
   expect(readPendingConversationTaskChangePage(f.db, app.id, 1, second.nextCursor).changes).toEqual([]);
   // Advancing the cursor without a receipt must not suppress the next recovery cycle.
   expect(readPendingConversationTaskChangePage(f.db, app.id, 1).changes).toEqual(first.changes);
+  // A hole inside the delivered prefix must be retried, not skipped by a high-water mark.
+  f.db.exec("DELETE FROM app_inbox_items WHERE id = 'receipt-history-17'");
+  expect(listPendingConversationTaskChanges(f.db, app.id).map((change) => change.attemptId))
+    .toEqual(["history-17", "history-150001", "history-150002"]);
 }, 30000);
