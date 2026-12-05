@@ -55,6 +55,69 @@ describe("top-down Host vs. Apps observability summary", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  test("autonomy keeps half-open counts and no exposure while covering convergence at the finish-time range", () => {
+    const week = 7 * 86_400_000;
+    // Start with the deployed index, then upgrade the same populated database.
+    const indexSql = (db.prepare("SELECT sql FROM sqlite_master WHERE name = 'idx_app_task_attempts_finished_ms'").get() as { sql: string }).sql;
+    db.exec(`DROP INDEX idx_app_task_attempts_finished_ms; ${indexSql.replace(",\n    accepted_result_state", "")}`);
+    for (const { id: app } of defaultLoadedApps.slice(0, 3)) {
+      for (const [i, finishedAt] of [now - week - 1, now - week, now - 1, now].entries()) {
+        for (const [j, state, result] of [[0, "completed", "converged"], [1, "completed", "waiting"], [2, "failed", "converged"], [3, "running", "converged"]] as const) {
+          db.prepare(`INSERT INTO app_task_attempts
+            (app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+            VALUES (?, ?, 'task', 1, ?, ?, ?)`).run(app, `${i}-${j}`, state, now - 45 * 86_400_000,
+              JSON.stringify({ finishedAt: new Date(finishedAt).toISOString(), acceptedResult: { state: result } }));
+        }
+        db.prepare(`INSERT INTO conversation_requests
+          (app_id, conversation_id, id, revision, scope, status, update_key, updated_at)
+          VALUES (?, 'conversation', ?, 1, 'app', 'closed', 'key', ?)`)
+          .run(app, String(i), finishedAt);
+        for (const source of ["human", "app", "system"]) {
+          db.prepare(`INSERT INTO app_inbox_items
+            (id, app_id, source_kind, source_id, input_kind, input_data, created_at, updated_at)
+            VALUES (?, ?, ?, 'source', 'message', '{}', ?, ?)`)
+            .run(`${app}-${i}-${source}`, app, source, finishedAt, finishedAt);
+        }
+      }
+    }
+    const queries = [...defaultLoadedApps.slice(0, 3).map(({ id }) => id), "unexposed"].map((app) => {
+      const sql = buildAppEvolutionMetrics(app).find(({ id }) => id === `${app}.autonomy_ratio_7d`)!.sourceQuery!
+        .replaceAll("CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)", String(now));
+      // Execute the actual source's three component counts as well as its result.
+      const attempts = sql.slice(sql.indexOf("SELECT COUNT(*) FROM app_task_attempts"), sql.indexOf(") +"));
+      const requests = sql.slice(sql.indexOf("SELECT COUNT(*) FROM conversation_requests"), sql.indexOf(") AS n"));
+      const humans = sql.slice(sql.indexOf("SELECT COUNT(*) AS touches"), sql.indexOf("\n        )\n        SELECT"));
+      return { app, sql, attempts, counts: [attempts, requests, humans] };
+    });
+    const measure = () => queries.map(({ sql, counts }) => ({
+      metric: db.prepare(sql).get(), counts: counts.map((count) => Object.values(db.prepare(count).get() as object)[0]),
+    }));
+    const before = measure();
+    const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'app_task_attempts'").get() as { rootpage: number };
+    const baselineStatement = db.prepare(`EXPLAIN ${queries[0].attempts}`, { cache: false });
+    const baselineOps = baselineStatement.all() as Array<{ opcode: string; p1: number; p2: number }>;
+    baselineStatement.finalize?.(); // EXPLAIN retains a schema lock until finalized.
+    const baselineTable = baselineOps.find(({ opcode, p2 }) => opcode === "OpenRead" && p2 === rootpage)!;
+    expect(baselineOps.some(({ opcode, p1 }) => opcode === "Column" && p1 === baselineTable.p1)).toBe(true);
+    applyDbSchema(db);
+    applyDbSchema(db);
+    expect(measure()).toEqual(before);
+    expect(before).toEqual([
+      ...Array.from({ length: 3 }, () => ({ metric: { value: 2 / 3, sampleSize: 6, measuredAt: now }, counts: [2, 2, 2] })),
+      { metric: { value: null, sampleSize: 0, measuredAt: now }, counts: [0, 0, 0] },
+    ]);
+    for (const { attempts } of queries) {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${attempts}`).all() as Array<{ detail: string }>;
+      expect(plan.map(({ detail }) => detail).join(" | ")).toContain(
+        "idx_app_task_attempts_finished_ms (<expr>>? AND <expr><?)");
+      // EQP may omit 'COVERING' for expression indexes. Inspect the actual VM:
+      // opening the table / DeferredSeek is harmless; reading any column isn't.
+      const ops = db.prepare(`EXPLAIN ${attempts}`).all() as Array<{ opcode: string; p1: number; p2: number }>;
+      const tableCursors = ops.filter(({ opcode, p2 }) => opcode === "OpenRead" && p2 === rootpage).map(({ p1 }) => p1);
+      expect(ops.filter(({ opcode, p1 }) => opcode === "Column" && tableCursors.includes(p1))).toEqual([]);
+    }
+  });
+
   test("classifies metrics from declarations and catalog without Host hardcoding", () => {
     const catalog = resolveAppCatalog({ projectsRoot, loadedApps: defaultLoadedApps });
     expect(classifyMetricScope({ id: "may.daemon-sql-time-percent", owner: "may" }, catalog)).toEqual({

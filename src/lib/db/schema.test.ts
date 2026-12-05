@@ -78,6 +78,33 @@ describe("canonical database schema", () => {
     } finally { db.close(); }
   });
 
+  it("extends the deployed finish-time index once, preserving its existing reader prefix", () => {
+    const db = openDatabase(":memory:");
+    try {
+      applyDbSchema(db);
+      db.exec(`DROP INDEX idx_app_task_attempts_finished_ms;
+        CREATE INDEX idx_app_task_attempts_finished_ms ON app_task_attempts(
+          CAST(unixepoch(json_extract(attempt_json, '$.finishedAt'), 'subsec') * 1000 AS INTEGER),
+          app_id, task_id, state, started_at
+        ) WHERE state IN ('completed', 'failed', 'interrupted')`);
+      db.exec(`INSERT INTO app_task_attempts
+        (app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+        VALUES ('sample', 'a', 't', 1, 'completed', 0,
+          '{"finishedAt":"2026-01-01T00:00:00Z","acceptedResult":{"state":"converged"}}')`);
+      applyDbSchema(db);
+      const columns = db.prepare("PRAGMA index_info(idx_app_task_attempts_finished_ms)").all() as Array<{ name: string | null }>;
+      expect(columns.map(({ name }) => name)).toEqual([
+        null, "app_id", "task_id", "state", "started_at", "accepted_result_state",
+      ]);
+      const index = db.prepare("SELECT rootpage, sql FROM sqlite_master WHERE name = 'idx_app_task_attempts_finished_ms'").get();
+      const executedSql: string[] = [];
+      applyDbSchema({ ...db, exec(sql) { executedSql.push(sql); db.exec(sql); } });
+      expect(executedSql.some((sql) => sql.includes("DROP INDEX idx_app_task_attempts_finished_ms"))).toBe(false);
+      expect(db.prepare("SELECT rootpage, sql FROM sqlite_master WHERE name = 'idx_app_task_attempts_finished_ms'").get()).toEqual(index);
+      expect(db.prepare("SELECT accepted_result_state FROM app_task_attempts").get()).toEqual({ accepted_result_state: "converged" });
+    } finally { db.close(); }
+  });
+
   it("creates the complete schema idempotently without migration state", () => {
     const db = openDatabase(":memory:");
     try {
