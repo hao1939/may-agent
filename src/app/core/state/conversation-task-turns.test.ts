@@ -724,6 +724,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
   f.db.exec(`DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_insert;
     DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_update;
     DROP INDEX IF EXISTS idx_app_task_attempts_return_covering;
+    DROP INDEX IF EXISTS idx_app_task_attempts_finished_ms;
     ALTER TABLE app_task_attempts DROP COLUMN accepted_result_state`);
   const standaloneA = AppTaskResourceStore.openStandalone(join(f.root, "may.db"), app.id);
   const standaloneB = AppTaskResourceStore.openStandalone(join(f.root, "may.db"), app.id);
@@ -738,6 +739,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
   f.db.exec(`DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_insert;
     DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_update;
     DROP INDEX IF EXISTS idx_app_task_attempts_return_covering;
+    DROP INDEX IF EXISTS idx_app_task_attempts_finished_ms;
     ALTER TABLE app_task_attempts DROP COLUMN accepted_result_state`);
   const firstOpener = openDatabase(join(f.root, "may.db"));
   const secondOpener = openDatabase(join(f.root, "may.db"));
