@@ -94,7 +94,7 @@ test.each([
   }
 });
 
-test("Task roots resolve and dispatch same-name agents only inside the owning App namespace", async () => {
+test.each([undefined, 1_000])("Task roots dispatch in the owning namespace and expose the effective allowance (maxAttemptMs=%s)", async (maxAttemptMs) => {
   const root = mkdtempSync(join(tmpdir(), "may-managed-task-namespace-"));
   try {
     const selected: string[] = [];
@@ -110,6 +110,10 @@ test("Task roots resolve and dispatch same-name agents only inside the owning Ap
     ]);
     const runner = createTaskAgentRunner({ manager: {
       callAgentDefinition: async (definition: SubagentDefinition, _task: string, options: CallAgentOptions) => {
+        const allowance = Number(options.contextPrompt!.match(/executionTimeoutMs=(\d+)/)![1]);
+        expect(allowance).toBe(maxAttemptMs ?? 15 * 60_000);
+        expect(allowance).toBe(options.timeout);
+        expect(options.contextPrompt).toContain("previousAttempt.acceptedResult");
         selected.push(`${definition.projectId}/${definition.name}`);
         expect(options.taskContext?.agentDefinitions).toBe(definitions);
         return {
@@ -126,7 +130,7 @@ test("Task roots resolve and dispatch same-name agents only inside the owning Ap
         descriptor: { id: appId, appDir: root, projectDir: root, app: {} },
         claim: { agent: "worker" },
         attempt: {
-          maxAttemptMs: 1_000,
+          maxAttemptMs,
           read: { tasks: {} }, task: { id: "root", generation: 1, outcome: "Run", acceptance: [] },
           role: { agent: "worker", instructions: "unscoped" }, events: { items: [] }, waits: {},
         },
