@@ -48,7 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_app_task_attempts_finished_ms
     app_id,
     task_id,
     state,
-    started_at
+    started_at,
+    accepted_result_state
   )
   WHERE state IN ('completed', 'failed', 'interrupted');
 
@@ -506,6 +507,12 @@ export function applyDbSchema(db: SqliteDb): void {
     // originating Event; keep that retry lookup bounded as inbox history grows.
     db.exec(`CREATE INDEX IF NOT EXISTS idx_app_inbox_origin_event
       ON app_inbox_items(origin_event_id) WHERE origin_event_id IS NOT NULL`);
+    // IF NOT EXISTS cannot extend the deployed finish-time index. Rebuild once,
+    // retaining its prefix for the other terminal-attempt readers.
+    const finishedIndexColumns = db.prepare("PRAGMA index_info(idx_app_task_attempts_finished_ms)").all() as Array<{ name: string | null }>;
+    if (finishedIndexColumns.length && !finishedIndexColumns.some(({ name }) => name === "accepted_result_state")) {
+      db.exec("DROP INDEX idx_app_task_attempts_finished_ms");
+    }
     db.exec(METRIC_DISPOSITION_SCHEMA);
     const metricView = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'metric_dispositions'")
