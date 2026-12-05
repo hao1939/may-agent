@@ -31,12 +31,7 @@ const returnedWithoutSelectionSql = `(
             AND reopened.expected_generation >= json_extract(admission.admission_json, '$.taskGeneration')
             AND reopened.expected_generation < attempt.task_generation))))`;
 
-function returnedAttemptSql(selectedReportSql: string): string {
-  return `(${returnedWithoutSelectionSql} OR (NOT EXISTS (SELECT 1 FROM app_task_cancellations closed
-    WHERE closed.app_id = attempt.app_id AND closed.task_id = attempt.task_id) AND EXISTS (${selectedReportSql})))`;
-}
-
-const directSelectedReportSql = `SELECT 1 FROM app_task_admissions admission
+const selectedReportSql = `SELECT 1 FROM app_task_admissions admission
   JOIN app_inbox_items origin_input ON origin_input.id = json_extract(admission.admission_json, '$.inputEvent.data.request.id')
   WHERE admission.app_id = attempt.app_id AND CAST(json_extract(admission.admission_json, '$.taskId') AS TEXT) = attempt.task_id
     AND json_extract(admission.admission_json, '$.taskGeneration') <= attempt.task_generation
@@ -47,12 +42,8 @@ const directSelectedReportSql = `SELECT 1 FROM app_task_admissions admission
     AND attempt.attempt_id IN (SELECT value FROM json_each(${admissionReportIdsSql})) AND origin_input.app_id = link.app_id
     AND origin_input.conversation_id = link.conversation_id AND origin_input.topic_id = link.topic_id`;
 
-const materializedSelectedReportSql = `SELECT 1 FROM selected_reports report WHERE report.app_id = attempt.app_id
-    AND report.task_id = attempt.task_id AND report.task_generation <= attempt.task_generation
-    AND NOT EXISTS (SELECT 1 FROM app_task_control_receipts reopened
-      WHERE reopened.app_id = attempt.app_id AND reopened.task_id = attempt.task_id
-        AND reopened.action = 'reopen' AND reopened.expected_generation >= report.task_generation) AND report.attempt_id = attempt.attempt_id
-    AND report.origin_app_id = link.app_id AND report.origin_conversation_id = link.conversation_id AND report.origin_topic_id = link.topic_id`;
+const returnedAttemptSql = `(${returnedWithoutSelectionSql} OR (NOT EXISTS (SELECT 1 FROM app_task_cancellations closed
+    WHERE closed.app_id = attempt.app_id AND closed.task_id = attempt.task_id) AND EXISTS (${selectedReportSql})))`;
 
 // Creator corrections can continue outstanding input, but reopening fences cancelled generations.
 const continuedCallerSql = `NOT EXISTS (SELECT 1 FROM app_task_control_receipts reopened
@@ -60,37 +51,48 @@ const continuedCallerSql = `NOT EXISTS (SELECT 1 FROM app_task_control_receipts 
     AND reopened.action = 'reopen' AND reopened.expected_generation >= link.task_generation)`;
 
 /** Return only the selected answer/report. An outstanding input can survive a creator revision. */
-function returnedLinkAttemptSql(selectedReportSql: string): string {
-  return `((link.origin_input_id IS NULL AND ${returnedAttemptSql(selectedReportSql)})
+const returnedLinkAttemptSql = `((link.origin_input_id IS NULL AND ${returnedAttemptSql})
     OR (link.origin_input_id IS NOT NULL AND ${continuedCallerSql} AND link.task_generation <= attempt.task_generation
       AND (link.result_attempt_id = attempt.attempt_id
         OR (link.result_attempt_id IS NULL AND attempt.attempt_id IN (SELECT value FROM json_each(link.report_attempt_ids))
           AND NOT EXISTS (SELECT 1 FROM app_task_cancellations closed
             WHERE closed.app_id = attempt.app_id AND closed.task_id = attempt.task_id)))))`;
-}
 
 // Exact caller receipts take precedence; old Topic receipts remain valid, not new asks.
+function groupedLinkReceiptSql(link: "link" | "changes"): string {
+  const [app, conversation, taskApp, task, origin, topic] = link === "link"
+    ? ["app_id", "conversation_id", "task_app_id", "task_id", "origin_input_id", "topic_id"]
+    : ["appId", "conversationId", "taskAppId", "taskId", "originInputId", "topicId"];
+  return `grouped.app_id = ${link}.${app} AND grouped.conversation_id = ${link}.${conversation} AND grouped.source_kind = 'system'
+    AND CAST(json_extract(grouped.input_data, '$.appId') AS TEXT) = ${link}.${taskApp}
+    AND CAST(json_extract(grouped.input_data, '$.taskId') AS TEXT) = ${link}.${task} AND (
+      (${link}.${origin} IS NOT NULL AND EXISTS (
+        SELECT 1 FROM json_each(grouped.input_data, '$.originInputIds') linked WHERE linked.value = ${link}.${origin}))
+      OR ((${link}.${origin} IS NULL OR json_type(grouped.input_data, '$.originInputIds') IS NULL)
+        AND (EXISTS (SELECT 1 FROM json_each(grouped.input_data, '$.topicIds') linked WHERE linked.value = ${link}.${topic})
+          OR (json_type(grouped.input_data, '$.topicIds') IS NULL AND grouped.topic_id = ${link}.${topic})))
+    )`;
+}
 const groupedChangeReceiptSql = `SELECT grouped.id FROM app_inbox_items grouped
-  WHERE grouped.app_id = changes.appId AND grouped.conversation_id = changes.conversationId AND grouped.source_kind = 'system'
+  WHERE ${groupedLinkReceiptSql("changes")}
     AND grouped.input_kind = CASE WHEN changes.attemptId IS NOT NULL THEN 'task-outcome' ELSE 'task-closed' END
-    AND CAST(json_extract(grouped.input_data, '$.appId') AS TEXT) = changes.taskAppId
-    AND CAST(json_extract(grouped.input_data, '$.taskId') AS TEXT) = changes.taskId
     AND CAST(COALESCE(json_extract(grouped.input_data, '$.attemptId'),
       json_extract(grouped.input_data, '$.generation')) AS TEXT) =
-      CAST(COALESCE(changes.attemptId, changes.closedGeneration) AS TEXT) AND (
-      (changes.originInputId IS NOT NULL AND EXISTS (
-        SELECT 1 FROM json_each(grouped.input_data, '$.originInputIds') linked WHERE linked.value = changes.originInputId))
-      OR ((changes.originInputId IS NULL OR json_type(grouped.input_data, '$.originInputIds') IS NULL)
-        AND (EXISTS (SELECT 1 FROM json_each(grouped.input_data, '$.topicIds') linked WHERE linked.value = changes.topicId)
-          OR (json_type(grouped.input_data, '$.topicIds') IS NULL AND grouped.topic_id = changes.topicId)))
-    )`;
+      CAST(COALESCE(changes.attemptId, changes.closedGeneration) AS TEXT)`;
 const undeliveredChangeSql = `NOT EXISTS (${groupedChangeReceiptSql})
   AND NOT EXISTS (SELECT 1 FROM app_inbox_items handled WHERE handled.id = changes.inputId)`;
 
-function conversationChangesSql(selectedReportSql: string, callerAttempts = "app_task_attempts"): string {
+function conversationChangesSql(callerAttempts = "app_task_attempts", pendingTopics = false): string {
   // Keep exact caller selections as keyed attempt probes, separate from Topic history.
   const attempts = [
-    { table: "app_task_attempts", selection: "link.origin_input_id IS NULL" },
+    { table: "app_task_attempts", selection: `link.origin_input_id IS NULL${pendingTopics ? `
+      -- Subtract receipts once per Topic link, then probe only remaining attempts.
+      AND attempt.attempt_id IN (
+        SELECT attempt_id FROM app_task_attempts WHERE app_id = link.task_app_id AND task_id = link.task_id
+        EXCEPT SELECT CAST(COALESCE(json_extract(grouped.input_data, '$.attemptId'),
+          json_extract(grouped.input_data, '$.generation')) AS TEXT) FROM app_inbox_items grouped
+        WHERE ${groupedLinkReceiptSql("link")} AND grouped.input_kind = 'task-outcome'
+      )` : ""}` },
     { table: callerAttempts, selection: `link.origin_input_id IS NOT NULL
       AND attempt.attempt_id IN (SELECT value FROM json_each(CASE WHEN link.result_attempt_id IS NOT NULL
         THEN json_array(link.result_attempt_id) ELSE link.report_attempt_ids END))` },
@@ -102,8 +104,8 @@ function conversationChangesSql(selectedReportSql: string, callerAttempts = "app
       'conversation-result:' || link.app_id || ':' || link.conversation_id || ':' || link.topic_id || ':' || link.task_app_id || ':' || attempt.attempt_id
     ELSE 'conversation-input-result:' || link.origin_input_id || ':' || link.task_app_id || ':' || attempt.attempt_id END AS inputId
   FROM links link
-  JOIN ${table} attempt ON attempt.app_id = link.task_app_id AND attempt.task_id = link.task_id AND ${selection}
-  WHERE ${returnedLinkAttemptSql(selectedReportSql)}`).join(" UNION ALL ");
+  CROSS JOIN ${table} attempt ON attempt.app_id = link.task_app_id AND attempt.task_id = link.task_id AND ${selection}
+  WHERE ${returnedLinkAttemptSql}`).join(" UNION ALL ");
   return `${attempts}
   UNION ALL
   -- Match attempt_id's TEXT affinity so SQLite can push receipt/cursor filters into each arm.
@@ -143,6 +145,8 @@ export function readPendingConversationTaskChangePage(
 ): { changes: ConversationTaskChangeRef[]; nextCursor?: ConversationTaskChangeCursor } {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw new Error("Conversation change limit must be an integer from 1 to 100");
+  // Fresh pages subtract delivered history; continuation pages use the cursor
+  // seek instead of scanning the receipt range again.
   const rows = db
     .prepare(
       `
@@ -163,18 +167,6 @@ export function readPendingConversationTaskChangePage(
             AND conversation_execution.conversation_id = candidate.conversation_id
             AND candidate.task_app_id = conversation_execution.app_id
             AND candidate.task_id = conversation_execution.execution_task_id)
-    ), linked_tasks AS MATERIALIZED (
-      SELECT DISTINCT task_app_id AS app_id, task_id FROM links WHERE origin_input_id IS NULL
-    ), selected_reports AS MATERIALIZED (
-      SELECT admission.app_id, CAST(json_extract(admission.admission_json, '$.taskId') AS TEXT) AS task_id,
-        json_extract(admission.admission_json, '$.taskGeneration') AS task_generation, report.value AS attempt_id,
-        origin_input.app_id AS origin_app_id, origin_input.conversation_id AS origin_conversation_id,
-        origin_input.topic_id AS origin_topic_id
-      FROM linked_tasks linked CROSS JOIN app_task_admissions admission ON admission.app_id = linked.app_id
-        AND CAST(json_extract(admission.admission_json, '$.taskId') AS TEXT) = linked.task_id
-      JOIN app_inbox_items origin_input ON origin_input.id = json_extract(admission.admission_json, '$.inputEvent.data.request.id')
-      JOIN json_each(${admissionReportIdsSql}) report
-      WHERE json_extract(admission.admission_json, '$.resultAttemptId') IS NULL AND report.value IS NOT NULL
     ), target_attempt_ids AS (
       SELECT DISTINCT link.task_app_id AS app_id, target.value AS attempt_id FROM links link
       JOIN json_each(CASE WHEN link.result_attempt_id IS NOT NULL THEN json_array(link.result_attempt_id)
@@ -183,7 +175,7 @@ export function readPendingConversationTaskChangePage(
       SELECT attempt.app_id, attempt.task_id, attempt.attempt_id, attempt.task_generation,
         attempt.started_at, attempt.accepted_result_state FROM target_attempt_ids target
       CROSS JOIN app_task_attempts attempt ON attempt.app_id = target.app_id AND attempt.attempt_id = target.attempt_id
-    ), changes AS (${conversationChangesSql(materializedSelectedReportSql, "return_attempts")})
+    ), changes AS (${conversationChangesSql("return_attempts", !after)})
     SELECT appId, conversationId, topicId, originInputId, taskAppId, taskId, attemptId, closedGeneration,
       changedAt, inputId
     FROM changes
@@ -276,7 +268,7 @@ export function admitConversationTaskChange(
     const changesSql = `WITH links AS MATERIALIZED (
       SELECT * FROM (${conversationTaskLinksSql("task")})
       WHERE app_id = ? AND conversation_id = ? AND task_app_id = ? AND task_id = ?
-    ), changes AS (${conversationChangesSql(directSelectedReportSql)})`;
+    ), changes AS (${conversationChangesSql()})`;
     const args = [
       appId,
       input.conversationId,
