@@ -706,3 +706,176 @@ test("marker recovery acknowledges a Stop control without repeating it", async (
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("no-work lifecycle event under WAL contention emits zero subscriber.failed and clears via journal recovery", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-event-nowork-contention-"));
+  let runtime: AppInboxRuntime | undefined;
+  let db: ReturnType<typeof getDb> | undefined;
+  try {
+    const registry = await fixture(root);
+    const ingress = producer(root);
+    const passiveEvent = ingress.emit({
+      type: "workflow.completed",
+      source: "workflow:test",
+      owner: "agent:may",
+      data: { workflowRunId: "wf_contended_1", workflow: "test", status: "done" },
+    } as any);
+    const passiveEventId = passiveEvent[EVENT_ROW_ID]!;
+    const ordinaryNoWorkEvent = ingress.emit({
+      type: "probe.unmatched",
+      source: "fixture",
+      owner: "fixture",
+      data: { note: "no-work-under-lock" },
+    } as any);
+    const ordinaryEventId = ordinaryNoWorkEvent[EVENT_ROW_ID]!;
+
+    db = getDb(root);
+    const bus = producer(root);
+    const writer = new DbWriter(root);
+    bus.setDeliveryRecorder(writer.recordDelivery);
+    const subscriberFailures: Array<Record<string, unknown>> = [];
+    bus.subscribe((event) => {
+      if (event.type === "subscriber.failed") subscriberFailures.push(event.data as Record<string, unknown>);
+    });
+
+    const lockHolder = Bun.spawn(
+      [
+        "bun",
+        "-e",
+        `import { Database } from "bun:sqlite";
+         const db = new Database(process.argv[1]);
+         db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+         console.log("locked");
+         await Bun.stdin.text();
+         db.exec("COMMIT");
+         db.close();`,
+        join(root, "may.db"),
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      const lockOutput = lockHolder.stdout.getReader();
+      expect(new TextDecoder().decode((await lockOutput.read()).value)).toContain("locked");
+      runtime = await startAppInboxRuntime({
+        db,
+        bus,
+        registry,
+        persistDir: root,
+        schedulesEnabled: false,
+        scanIntervalMs: 10_000,
+      });
+
+      bus.redeliverPersisted(passiveEvent, passiveEventId, "app-inbox-route");
+      bus.redeliverPersisted(ordinaryNoWorkEvent, ordinaryEventId, "app-inbox-route");
+      // Allow any queued subscriber.failed flush microtask/timer to run.
+      await Bun.sleep(20);
+
+      expect(subscriberFailures).toEqual([]);
+      expect(
+        db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(passiveEventId),
+      ).toEqual({ app_admission_pending: 1 });
+      expect(
+        db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(ordinaryEventId),
+      ).toEqual({ app_admission_pending: 1 });
+    } finally {
+      runtime?.close();
+      lockHolder.stdin.end();
+      const exitCode = await Promise.race([
+        lockHolder.exited,
+        Bun.sleep(2_000).then(() => -1),
+      ]);
+      if (exitCode === -1) lockHolder.kill();
+      expect(exitCode).toBe(0);
+    }
+
+    // After lock release, existing journal recovery clears both markers cleanly.
+    runtime = await startAppInboxRuntime({
+      db,
+      bus,
+      registry,
+      persistDir: root,
+      schedulesEnabled: false,
+      scanIntervalMs: 10_000,
+    });
+    await until(
+      () =>
+        db!.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(passiveEventId)
+          ?.app_admission_pending === 0 &&
+        db!.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(ordinaryEventId)
+          ?.app_admission_pending === 0,
+    );
+    expect(subscriberFailures).toEqual([]);
+    expect(getAppEventAdmissionPlan(db, passiveEventId)).toBeNull();
+    expect(getAppEventAdmissionPlan(db, ordinaryEventId)).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS count FROM app_inbox_items").get()).toEqual({ count: 0 });
+    expect(
+      db.prepare("SELECT COUNT(*) AS count FROM events WHERE event_type = 'subscriber.failed'").get(),
+    ).toEqual({ count: 0 });
+  } finally {
+    runtime?.close();
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("genuine non-contention delivery failure on no-work ack is not masked", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-event-nowork-nonbusy-"));
+  let runtime: AppInboxRuntime | undefined;
+  try {
+    const registry = await fixture(root);
+    const ingress = producer(root);
+    const event = ingress.emit({
+      type: "probe.unmatched",
+      source: "fixture",
+      owner: "fixture",
+      data: { note: "non-busy-db-error" },
+    } as any);
+    const eventId = event[EVENT_ROW_ID]!;
+
+    const db = getDb(root);
+    const bus = producer(root);
+    const subscriberFailures: Array<Record<string, unknown>> = [];
+    bus.subscribe((ev) => {
+      if (ev.type === "subscriber.failed") subscriberFailures.push(ev.data as Record<string, unknown>);
+    });
+    const failingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("UPDATE events SET app_admission_pending = 0")) {
+              return {
+                run() {
+                  throw new Error("SQLITE_CORRUPT: database disk image is malformed");
+                },
+              };
+            }
+            return target.prepare(sql);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    runtime = await startAppInboxRuntime({
+      db: failingDb,
+      bus,
+      registry,
+      persistDir: root,
+      schedulesEnabled: false,
+      scanIntervalMs: 10_000,
+    });
+    bus.redeliverPersisted(event, eventId, "app-inbox-route");
+    await until(() => subscriberFailures.length === 1);
+    expect(subscriberFailures[0]).toMatchObject({
+      originalEventType: "probe.unmatched",
+      subscriberPriority: "first",
+    });
+    expect(String(subscriberFailures[0]?.error ?? "")).toContain("SQLITE_CORRUPT");
+    expect(db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(eventId)).toEqual({
+      app_admission_pending: 1,
+    });
+  } finally {
+    runtime?.close();
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

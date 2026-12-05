@@ -9,7 +9,7 @@ import {
   type TaskIntent,
 } from "@may-agent/sdk/app";
 import type { SqliteDb } from "../../lib/db.js";
-import { withSqliteBusyRetry } from "../../lib/db/busy-retry.js";
+import { isSqliteBusy, withSqliteBusyRetry } from "../../lib/db/busy-retry.js";
 import { log } from "@may-agent/sdk/runtime";
 import { createAppObserverRuntime } from "../adapters/producers/app-observer-runtime.js";
 import { createAppScheduleProducer } from "../adapters/producers/app-schedules.js";
@@ -26,6 +26,7 @@ import {
   EVENT_REDELIVERY_REQUIRED,
   EVENT_ROW_ID,
   eventData,
+  isPassiveLifecycleObservation,
   type AgentEvent,
   type DeliveryResult,
   type EventBus,
@@ -1113,11 +1114,34 @@ export async function startAppInboxRuntime(options: StartAppInboxRuntimeOptions)
       // This route alone owns the App-admission acknowledgement. Accepted
       // work is tagged so DbWriter records its Event receipt and acknowledgement
       // atomically; a global receipt from another worker route cannot clear it.
-      // Inspected no-work has no receipt, so acknowledge it directly.
+      // Inspected no-work on passive lifecycle / record-only events piggybacks
+      // on the bus deliveryRecorder write when installed, avoiding a redundant
+      // synchronous write. Otherwise acknowledge directly and defer only
+      // transient SQLITE_BUSY contention to existing journal recovery.
       if (eventId && result === undefined) {
-        withSqliteBusyRetry(`acknowledge App admission for event ${eventId}`, () => {
-          options.db.prepare("UPDATE events SET app_admission_pending = 0 WHERE id = ?").run(eventId);
-        });
+        const recordOnlyOrPassive =
+          (event as AgentEvent & { [EVENT_RECORD_ONLY]?: boolean })[EVENT_RECORD_ONLY] === true ||
+          isPassiveLifecycleObservation(event);
+        if (recordOnlyOrPassive && options.bus.hasDeliveryRecorder) {
+          return {
+            accepted: true,
+            by: "event-interface:record",
+            route: "noop",
+            note: "record-only event persisted; no responsible consumer required",
+            appAdmission: true,
+          };
+        }
+        try {
+          withSqliteBusyRetry(`acknowledge App admission for event ${eventId}`, () => {
+            options.db.prepare("UPDATE events SET app_admission_pending = 0 WHERE id = ?").run(eventId);
+          });
+        } catch (error) {
+          if (!isSqliteBusy(error)) throw error;
+          log(
+            "warn",
+            `[app-inbox-route] deferred no-work App-admission acknowledgement for event ${eventId} due to SQLite write contention: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
       return result ? { ...result, appAdmission: true } : undefined;
     },
