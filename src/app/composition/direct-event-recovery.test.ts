@@ -732,7 +732,14 @@ test("no-work lifecycle event under WAL contention emits zero subscriber.failed 
     db = getDb(root);
     const bus = producer(root);
     const writer = new DbWriter(root);
-    bus.setDeliveryRecorder(writer.recordDelivery);
+    const rejectedDeliveries: Array<{ eventId: number; note: string }> = [];
+    bus.setDeliveryRecorder((event, outcome) => {
+      const id = (event as { [EVENT_ROW_ID]?: number })[EVENT_ROW_ID];
+      if (!outcome.accepted && (id === passiveEventId || id === ordinaryEventId)) {
+        rejectedDeliveries.push({ eventId: id, note: outcome.note });
+      }
+      writer.recordDelivery(event, outcome);
+    });
     const subscriberFailures: Array<Record<string, unknown>> = [];
     bus.subscribe((event) => {
       if (event.type === "subscriber.failed") subscriberFailures.push(event.data as Record<string, unknown>);
@@ -767,9 +774,8 @@ test("no-work lifecycle event under WAL contention emits zero subscriber.failed 
 
       bus.redeliverPersisted(passiveEvent, passiveEventId, "app-inbox-route");
       bus.redeliverPersisted(ordinaryNoWorkEvent, ordinaryEventId, "app-inbox-route");
-      // Allow any queued subscriber.failed flush microtask/timer to run.
-      await Bun.sleep(20);
 
+      expect(rejectedDeliveries).toEqual([]);
       expect(subscriberFailures).toEqual([]);
       expect(
         db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(passiveEventId),
@@ -804,6 +810,7 @@ test("no-work lifecycle event under WAL contention emits zero subscriber.failed 
         db!.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(ordinaryEventId)
           ?.app_admission_pending === 0,
     );
+    expect(rejectedDeliveries).toEqual([]);
     expect(subscriberFailures).toEqual([]);
     expect(getAppEventAdmissionPlan(db, passiveEventId)).toBeNull();
     expect(getAppEventAdmissionPlan(db, ordinaryEventId)).toBeNull();
