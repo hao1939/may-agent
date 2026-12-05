@@ -843,10 +843,6 @@ export class EventBus {
     this.deliveryRecorder = fn;
   }
 
-  get hasDeliveryRecorder(): boolean {
-    return this.deliveryRecorder !== null;
-  }
-
   /** Emit an event. Persists first, then runs "first" and "normal" subscribers.
    * If persistence joins a state transaction, delivery waits for its outer commit.
    *
@@ -1186,7 +1182,7 @@ const PASSIVE_LIFECYCLE_TYPES = new Set<string>([
   "cli.task.failed",
 ]);
 
-export function isPassiveLifecycleObservation(event: AgentEvent): boolean {
+function isPassiveLifecycleObservation(event: AgentEvent): boolean {
   if (!PASSIVE_LIFECYCLE_TYPES.has(event.type)) return false;
   const data = eventData(event);
   if (event.type.startsWith("session.")) return hasKey(data.sessionId);

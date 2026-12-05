@@ -26,7 +26,6 @@ import {
   EVENT_REDELIVERY_REQUIRED,
   EVENT_ROW_ID,
   eventData,
-  isPassiveLifecycleObservation,
   type AgentEvent,
   type DeliveryResult,
   type EventBus,
@@ -1114,23 +1113,9 @@ export async function startAppInboxRuntime(options: StartAppInboxRuntimeOptions)
       // This route alone owns the App-admission acknowledgement. Accepted
       // work is tagged so DbWriter records its Event receipt and acknowledgement
       // atomically; a global receipt from another worker route cannot clear it.
-      // Inspected no-work on passive lifecycle / record-only events piggybacks
-      // on the bus deliveryRecorder write when installed, avoiding a redundant
-      // synchronous write. Otherwise acknowledge directly and defer only
-      // transient SQLITE_BUSY contention to existing journal recovery.
+      // Inspected no-work has no receipt, so acknowledge it directly and defer
+      // only transient SQLITE_BUSY contention to existing journal recovery.
       if (eventId && result === undefined) {
-        const recordOnlyOrPassive =
-          (event as AgentEvent & { [EVENT_RECORD_ONLY]?: boolean })[EVENT_RECORD_ONLY] === true ||
-          isPassiveLifecycleObservation(event);
-        if (recordOnlyOrPassive && options.bus.hasDeliveryRecorder) {
-          return {
-            accepted: true,
-            by: "event-interface:record",
-            route: "noop",
-            note: "record-only event persisted; no responsible consumer required",
-            appAdmission: true,
-          };
-        }
         try {
           withSqliteBusyRetry(`acknowledge App admission for event ${eventId}`, () => {
             options.db.prepare("UPDATE events SET app_admission_pending = 0 WHERE id = ?").run(eventId);

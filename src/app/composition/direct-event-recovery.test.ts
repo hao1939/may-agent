@@ -818,59 +818,68 @@ test("no-work lifecycle event under WAL contention emits zero subscriber.failed 
   }
 });
 
-test("genuine non-contention delivery failure on no-work ack is not masked", async () => {
+test("genuine non-contention delivery failure on no-work ack is not masked (including passive events with DbWriter attached)", async () => {
   const root = mkdtempSync(join(tmpdir(), "may-event-nowork-nonbusy-"));
   let runtime: AppInboxRuntime | undefined;
   try {
     const registry = await fixture(root);
     const ingress = producer(root);
-    const event = ingress.emit({
+    const passiveEvent = ingress.emit({
+      type: "workflow.completed",
+      source: "workflow:test",
+      owner: "agent:may",
+      data: { workflowRunId: "wf_nonbusy_1", workflow: "test", status: "done" },
+    } as any);
+    const passiveEventId = passiveEvent[EVENT_ROW_ID]!;
+    const ordinaryEvent = ingress.emit({
       type: "probe.unmatched",
       source: "fixture",
       owner: "fixture",
       data: { note: "non-busy-db-error" },
     } as any);
-    const eventId = event[EVENT_ROW_ID]!;
+    const ordinaryEventId = ordinaryEvent[EVENT_ROW_ID]!;
 
     const db = getDb(root);
     const bus = producer(root);
+    const writer = new DbWriter(root);
+    bus.setDeliveryRecorder(writer.recordDelivery);
     const subscriberFailures: Array<Record<string, unknown>> = [];
     bus.subscribe((ev) => {
       if (ev.type === "subscriber.failed") subscriberFailures.push(ev.data as Record<string, unknown>);
     });
-    const failingDb = new Proxy(db, {
-      get(target, prop, receiver) {
-        if (prop === "prepare") {
-          return (sql: string) => {
-            if (sql.includes("UPDATE events SET app_admission_pending = 0")) {
-              return {
-                run() {
-                  throw new Error("SQLITE_CORRUPT: database disk image is malformed");
-                },
-              };
-            }
-            return target.prepare(sql);
-          };
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
+    db.exec(`
+      CREATE TRIGGER fail_app_admission_ack
+      BEFORE UPDATE OF app_admission_pending ON events
+      WHEN NEW.app_admission_pending = 0
+      BEGIN
+        SELECT RAISE(ABORT, 'SQLITE_CORRUPT: simulated non-busy ack fault');
+      END;
+    `);
     runtime = await startAppInboxRuntime({
-      db: failingDb,
+      db,
       bus,
       registry,
       persistDir: root,
       schedulesEnabled: false,
       scanIntervalMs: 10_000,
     });
-    bus.redeliverPersisted(event, eventId, "app-inbox-route");
-    await until(() => subscriberFailures.length === 1);
+    bus.redeliverPersisted(passiveEvent, passiveEventId, "app-inbox-route");
+    bus.redeliverPersisted(ordinaryEvent, ordinaryEventId, "app-inbox-route");
+    await until(() => subscriberFailures.length === 2);
     expect(subscriberFailures[0]).toMatchObject({
-      originalEventType: "probe.unmatched",
+      originalEventType: "workflow.completed",
       subscriberPriority: "first",
     });
     expect(String(subscriberFailures[0]?.error ?? "")).toContain("SQLITE_CORRUPT");
-    expect(db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(eventId)).toEqual({
+    expect(subscriberFailures[1]).toMatchObject({
+      originalEventType: "probe.unmatched",
+      subscriberPriority: "first",
+    });
+    expect(String(subscriberFailures[1]?.error ?? "")).toContain("SQLITE_CORRUPT");
+    expect(db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(passiveEventId)).toEqual({
+      app_admission_pending: 1,
+    });
+    expect(db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(ordinaryEventId)).toEqual({
       app_admission_pending: 1,
     });
   } finally {
