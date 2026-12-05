@@ -1,5 +1,40 @@
 # Changelog
 
+## [6.2.0](https://github.com/hao1939/may-agent/compare/v6.1.0...v6.2.0) (2026-12-05)
+
+
+### Features
+
+* **observability,webui:** surface Agent Gym pass^3 consistency alongside live rubric scorecards ([#630](https://github.com/hao1939/may-agent/issues/630)) ([ef11f3d](https://github.com/hao1939/may-agent/commit/ef11f3d970e6d64ad7e866e73ff138732cc0de0b))
+* **sdk,app:** declarative default-models.json baseline + hot-reloaded shared/models.json overlay ([#647](https://github.com/hao1939/may-agent/issues/647)) ([1ad5495](https://github.com/hao1939/may-agent/commit/1ad54954ec1adf7ac2820e281fea0021b7f82bb1))
+* **sdk,app:** unified WorkflowContext across Host & standalone + eve execution polish ([#640](https://github.com/hao1939/may-agent/issues/640)) ([9aeaf32](https://github.com/hao1939/may-agent/commit/9aeaf322150e32680d1a963fd18799fa4e535448))
+* **tasks,metrics:** defer LLM-boundary 429 attempts and add saturation metric ([#657](https://github.com/hao1939/may-agent/issues/657)) ([79b3819](https://github.com/hao1939/may-agent/commit/79b38195e4ff96a9e74a34f156f09f2826257b0e))
+
+
+### Bug Fixes
+
+* **conversations:** filter delivered recovery history before expansion ([#659](https://github.com/hao1939/may-agent/issues/659)) ([13252c5](https://github.com/hao1939/may-agent/commit/13252c578a4e90aa682852e8bfc4ea5b79e08383))
+* **conversations:** subtract delivered Topic history and preserve recovery cursor seeks ([#662](https://github.com/hao1939/may-agent/issues/662)) ([55ae382](https://github.com/hao1939/may-agent/commit/55ae38274ef491c9be0ec56a19a60b206b5727db))
+* **db:** probe terminal task attempts by primary key in listTerminalTaskSessionBindings ([#646](https://github.com/hao1939/may-agent/issues/646)) ([c1762c2](https://github.com/hao1939/may-agent/commit/c1762c2cf921bbc11a5bc0bff32ba39dae8930f1))
+* **http,sdk:** drop brittle INDEXED BY hints and unpriced Carbon route ([#638](https://github.com/hao1939/may-agent/issues/638)) ([b5e1541](https://github.com/hao1939/may-agent/commit/b5e1541e51961307d6549d380bd92c7b21fe8d80))
+* **http:** bound liveness attempt candidate index scans ([#635](https://github.com/hao1939/may-agent/issues/635)) ([17cb064](https://github.com/hao1939/may-agent/commit/17cb0649b0143e1843e75361a6238c6ed47a6f29))
+* **inbox:** defer contended no-work App-admission ack to journal recovery ([#664](https://github.com/hao1939/may-agent/issues/664)) ([b23e277](https://github.com/hao1939/may-agent/commit/b23e2772ddb94fe5fb25e709eca450cf6449bdd2))
+* **inbox:** seek Task matches before Conversation notifications ([#658](https://github.com/hao1939/may-agent/issues/658)) ([482f627](https://github.com/hao1939/may-agent/commit/482f6274db1e95604cfa013a3dae6cdbe27bd83d))
+* **interfaces:** separate May conversation from explicit Task actions ([#628](https://github.com/hao1939/may-agent/issues/628)) ([a700c32](https://github.com/hao1939/may-agent/commit/a700c324c60b8f48d53d8befc9c2bc612c66f2a4))
+* **metrics:** cover convergence in the finish-time attempt index ([#663](https://github.com/hao1939/may-agent/issues/663)) ([6fe82bb](https://github.com/hao1939/may-agent/commit/6fe82bb244809240e7a9282fbed68faf50ec5bad))
+* **metrics:** preserve recovery record-only intent across scheduled and workflow publication ([#661](https://github.com/hao1939/may-agent/issues/661)) ([c69e9a2](https://github.com/hao1939/may-agent/commit/c69e9a2c5723b453ba26a7cffb31f89585349be3))
+* **sql:** drive requester lookup through waiting index ([#656](https://github.com/hao1939/may-agent/issues/656)) ([8b5d4b7](https://github.com/hao1939/may-agent/commit/8b5d4b7e8d10bab56f71b5a8273736b39a9c2192))
+* **tasks:** bound intent admission context reads ([#653](https://github.com/hao1939/may-agent/issues/653)) ([933c741](https://github.com/hao1939/may-agent/commit/933c74192addf20e3f617c516b7cbaee0dce8e5c))
+* **tasks:** honor App closure policy before Host fallback ([#642](https://github.com/hao1939/may-agent/issues/642)) ([4ebdd3b](https://github.com/hao1939/may-agent/commit/4ebdd3bcecbfc9725cc0a4f49ebbe43bcd7d5eed))
+* **workflow,reporting:** reconcile interrupted workflow runs and preserve terminal attempt status ([#644](https://github.com/hao1939/may-agent/issues/644)) ([3385240](https://github.com/hao1939/may-agent/commit/3385240079ef7fa3279f220c67599e507d4f059d))
+* **workflow:** leave endedAt null when startup marks pre-restart runs interrupted ([#645](https://github.com/hao1939/may-agent/issues/645)) ([c20cdc1](https://github.com/hao1939/may-agent/commit/c20cdc153c81550b78b2b9ed31f31de16de18f8e))
+
+
+### Performance Improvements
+
+* **conversations:** bound recovery attempts and grouped receipt checks ([#654](https://github.com/hao1939/may-agent/issues/654)) ([c0fc44b](https://github.com/hao1939/may-agent/commit/c0fc44b7d21c6164691245eaacbd4a7060fda5df))
+* **sql:** filter task links and metric facts before expansion ([#655](https://github.com/hao1939/may-agent/issues/655)) ([23d028a](https://github.com/hao1939/may-agent/commit/23d028ae0d69101a186eca907b1e91e90b2225e1))
+
 ## [6.1.0](https://github.com/hao1939/may-agent/compare/v6.0.0...v6.1.0) (2026-11-26)
 
 
