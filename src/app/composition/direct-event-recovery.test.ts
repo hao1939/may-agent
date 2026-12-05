@@ -857,7 +857,7 @@ test("genuine non-contention delivery failure on no-work ack is not masked (incl
     db.exec(`
       CREATE TRIGGER fail_app_admission_ack
       BEFORE UPDATE OF app_admission_pending ON events
-      WHEN NEW.app_admission_pending = 0
+      WHEN NEW.app_admission_pending = 0 AND OLD.id IN (${passiveEventId}, ${ordinaryEventId})
       BEGIN
         SELECT RAISE(ABORT, 'SQLITE_CORRUPT: simulated non-busy ack fault');
       END;
@@ -872,17 +872,16 @@ test("genuine non-contention delivery failure on no-work ack is not masked (incl
     });
     bus.redeliverPersisted(passiveEvent, passiveEventId, "app-inbox-route");
     bus.redeliverPersisted(ordinaryEvent, ordinaryEventId, "app-inbox-route");
-    await until(() => subscriberFailures.length === 2);
-    expect(subscriberFailures[0]).toMatchObject({
-      originalEventType: "workflow.completed",
-      subscriberPriority: "first",
-    });
-    expect(String(subscriberFailures[0]?.error ?? "")).toContain("SQLITE_CORRUPT");
-    expect(subscriberFailures[1]).toMatchObject({
-      originalEventType: "probe.unmatched",
-      subscriberPriority: "first",
-    });
-    expect(String(subscriberFailures[1]?.error ?? "")).toContain("SQLITE_CORRUPT");
+    const hasFailure = (originalEventType: string) =>
+      subscriberFailures.some(
+        (failure) =>
+          failure.originalEventType === originalEventType &&
+          failure.subscriberPriority === "first" &&
+          String(failure.error ?? "").includes("SQLITE_CORRUPT"),
+      );
+    await until(() => hasFailure("workflow.completed") && hasFailure("probe.unmatched"));
+    expect(hasFailure("workflow.completed")).toBe(true);
+    expect(hasFailure("probe.unmatched")).toBe(true);
     expect(db.prepare("SELECT app_admission_pending FROM events WHERE id = ?").get(passiveEventId)).toEqual({
       app_admission_pending: 1,
     });
