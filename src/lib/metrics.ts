@@ -1,4 +1,5 @@
 import type { SqliteDb } from "./db.js";
+import { EVENT_RECORD_ONLY } from "../app/core/events/bus.js";
 import { stateTransaction } from "./db/transaction.js";
 import { normalizeEventOwner } from "../../packages/control/src/event-envelope.js";
 import type { MetricCalculation, MetricCalculationOptions, MetricDefinition as SdkMetricDefinition } from "@may-agent/sdk/app";
@@ -72,6 +73,7 @@ export interface MetricServiceOptions {
     type: string,
     data?: Record<string, unknown>,
     envelope?: {
+      [EVENT_RECORD_ONLY]?: boolean;
       owner?: string;
       source?: string;
       target?: Record<string, unknown>;
@@ -200,20 +202,11 @@ function urgencyForPriority(priority: unknown): "low" | "normal" | "high" | "imm
 
 export function createMetricService(options: MetricServiceOptions): MetricService {
   const now = () => options.now?.() ?? Date.now();
-  const emit = (
-    type: string,
-    data?: Record<string, unknown>,
-    envelope?: {
-      owner?: string;
-      source?: string;
-      target?: Record<string, unknown>;
-      urgency?: "low" | "normal" | "high" | "immediate";
-      ttl_ms?: number;
-    },
-  ) => options.emit?.(type, data, envelope);
   const emitMetricEvent = (type: string, owner: string, data: Record<string, unknown>) => {
     const project = typeof data.project === "string" && data.project.trim() ? data.project.trim() : "";
-    emit(type, data, {
+    options.emit?.(type, data, {
+      // Recovery is retained evidence; only breaches require a consumer.
+      [EVENT_RECORD_ONLY]: type === "metric.recovered",
       owner: normalizeEventOwner(owner),
       source: options.measuredBy ?? "metrics",
       ...(project ? { target: { project } } : {}),
