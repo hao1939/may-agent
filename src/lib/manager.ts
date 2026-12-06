@@ -644,6 +644,21 @@ export class SubagentManager {
     session.agent.steer(msg as AgentMessage);
   }
 
+  /** Deliver a neutral runtime `[Watcher Notice]` (such as an approaching attempt deadline) without skill parsing. */
+  steerWatcherNotice(sessionId: string, text: string): boolean {
+    if (!text.trim()) return false;
+    const session = this._sessions.get(sessionId);
+    if (!session || session.status !== "running") return false;
+    try {
+      this.assertSessionContinuation(session);
+      if (session.executionScope?.signal.aborted) return false;
+      session.agent.steer({ role: "user", content: [{ type: "text", text }] } as AgentMessage);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Correct owned live work without creating or reviving another execution. */
   followUpHelper(sessionId: string, text: string, callerSessionId?: string): void {
     if (!text.trim()) throw new Error("Helper follow-up requires non-empty content");

@@ -4,7 +4,7 @@ export { readVerifiedApprovalDecision } from "./app-approval.js";
 export type { ApprovalProposal, HostApprovalStamp, VerifiedApprovalDecision } from "./app-approval.js";
 export type { TaskCommunicationQuery } from "./app-conversation.js";
 export { admitTaskReconcileResult, admitTaskChanges, taskChangesSchema, admitTaskResultForSchema, admitTaskVerificationResult, conditionSchema, isTypedConditionSubject, taskActionSchema, taskAgentResultSchema, taskReconcileResultSchema, taskVerificationResultSchema, } from "./task.js";
-export type { Condition, ResourceCreator, TaskRevision, TaskAcceptanceBasis, TaskAction, TaskAppRequest, TaskCondition, TaskRequestCondition, TaskExecutorName, TaskIntent, TaskPriority, TaskStatus, TaskClosure, TaskReconcileResult, TaskChanges, TaskCommunication, TaskInput, TaskChangeReceipt, TaskReconcileState, TaskVerificationContext, TaskVerificationResult, TaskVerifier, TaskReconcileAdmission, } from "./task.js";
+export type { Condition, ResourceCreator, TaskRevision, TaskAcceptanceBasis, TaskAction, TaskAppRequest, TaskCondition, TaskRequestCondition, TaskWatchCondition, TaskExecutorName, TaskIntent, TaskPriority, TaskStatus, TaskClosure, TaskReconcileResult, TaskChanges, TaskCommunication, TaskInput, TaskChangeReceipt, TaskReconcileState, TaskVerificationContext, TaskVerificationResult, TaskVerifier, TaskReconcileAdmission, } from "./task.js";
 export { defineObserver, observationCondition } from "./observer.js";
 export type { ObservationContract, ObservationInterest, ObserverHealth, ResourceObserver } from "./observer.js";
 export { ExecutionDeferredError } from "./workflow.js";
