@@ -75,6 +75,12 @@ export function applyTaskChanges(input: {
     const resourceObservers = (input.descriptor.app.observers ?? []).filter(
       (obs): obs is ResourceObserver => typeof (obs as ResourceObserver).inspect === "function",
     );
+    const existingOpenWatches = new Map(
+      config.resourceStore
+        .readTaskConditions(input.claim.taskId)
+        .filter((entry) => entry.status.state !== "true")
+        .map((entry) => [entry.metadata.id, entry.spec as Condition]),
+    );
     const conditions = (changes.conditions ?? []).map((condition) => {
       if (!("watch" in condition)) return condition;
       const observer = resourceObservers.find((obs) => obs.id === condition.watch);
@@ -83,6 +89,14 @@ export function applyTaskChanges(input: {
         throw new Error(
           `Unknown watcher "${condition.watch}" (installed ResourceObservers: ${available}). Use an installed watcher or afterSeconds fallback.`,
         );
+      }
+      const watchId = `app-watch:${createHash("sha256")
+        .update(JSON.stringify([input.descriptor.id, input.claim.taskId, observer.id, condition.resource]))
+        .digest("hex")
+        .slice(0, 32)}`;
+      const existingSpec = existingOpenWatches.get(watchId);
+      if (existingSpec) {
+        return { ...structuredClone(existingSpec), id: watchId };
       }
       return observationCondition(
         {
@@ -95,7 +109,7 @@ export function applyTaskChanges(input: {
         },
         {
           observerId: observer.id,
-          id: `watch:${observer.id}:${condition.resource}`.slice(0, 200),
+          id: watchId,
           resource: condition.resource,
           expected: {},
           mode: "continuous",

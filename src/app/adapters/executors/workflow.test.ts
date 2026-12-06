@@ -541,6 +541,17 @@ it("converges plain domain outputs (including unrelated state strings) and struc
     summary: "Measured",
     facts: ['execution-facts:{"testsPassed":12}'],
   });
+
+  const beforeWaitMs = Date.now();
+  const rAfterSeconds = await runCase(
+    makeCase(`export const name = "sec"; export const description = "s";
+     export async function execute(ctx) {
+       return ctx.done("Warming", { state: "waiting", summary: "Warming cache", facts: ["warming"], afterSeconds: 30 });
+     }`),
+  );
+  expect(rAfterSeconds.hostCompletion).toBeUndefined();
+  expect(rAfterSeconds.handlerResult.state).toBe("waiting");
+  expect(rAfterSeconds.handlerResult.reviewAt).toBeGreaterThanOrEqual(beforeWaitMs + 30_000);
 });
 
 
