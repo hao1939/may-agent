@@ -18,7 +18,7 @@ export {
 } from "./task.js";
 export type {
   Condition, ResourceCreator, TaskRevision, TaskAcceptanceBasis, TaskAction,
-  TaskAppRequest, TaskCondition, TaskRequestCondition, TaskExecutorName, TaskIntent,
+  TaskAppRequest, TaskCondition, TaskRequestCondition, TaskWatchCondition, TaskExecutorName, TaskIntent,
   TaskPriority, TaskStatus, TaskClosure, TaskReconcileResult, TaskChanges,
   TaskCommunication, TaskInput, TaskChangeReceipt, TaskReconcileState,
   TaskVerificationContext, TaskVerificationResult, TaskVerifier, TaskReconcileAdmission,

@@ -1,4 +1,4 @@
-import type { TaskAttempt } from "@may-agent/sdk/app";
+import type { AppObserver, ResourceObserver, TaskAttempt } from "@may-agent/sdk/app";
 import {
   admitTaskResultForSchema,
   taskAgentResultSchema as appTaskAgentResultSchema,
@@ -88,6 +88,40 @@ function taskAttemptRole(
     instructions = `${instructions.slice(0, MAX_TASK_ROLE_INSTRUCTIONS_BYTES)}\n\n[Selected agent instructions truncated by Runtime.]`;
   }
   return { agent, instructions };
+}
+
+export const MIN_SOFT_DEADLINE_ATTEMPT_MS = 2_000;
+const MAX_SOFT_DEADLINE_LEAD_MS = 2 * 60_000;
+
+export function computeSoftDeadlineTiming(
+  executionTimeoutMs: number,
+): { delayMs: number; remainingMs: number } | null {
+  if (!Number.isFinite(executionTimeoutMs) || executionTimeoutMs < MIN_SOFT_DEADLINE_ATTEMPT_MS) {
+    return null;
+  }
+  const remainingMs = Math.min(MAX_SOFT_DEADLINE_LEAD_MS, Math.max(500, Math.floor(executionTimeoutMs * 0.25)));
+  return { delayMs: Math.max(100, executionTimeoutMs - remainingMs), remainingMs };
+}
+
+export function formatSoftDeadlineWatcherNotice(remainingMs: number): string {
+  const label =
+    remainingMs >= 60_000
+      ? `~${Math.max(1, Math.round(remainingMs / 60_000))}m`
+      : `~${Math.max(1, Math.round(remainingMs / 1_000))}s`;
+  return `[Watcher Notice: Attempt Deadline Approaching] ${label} remaining before hard timeout. If your outcome is already verified, converge now; otherwise stop starting new work and checkpoint via reconcile({ state: "waiting", continue: true, summary, facts, result }) so the next attempt resumes cleanly.`;
+}
+
+function formatAvailableWatchersLine(observers: ReadonlyArray<AppObserver | ResourceObserver> | undefined): string {
+  const resourceObservers = (observers ?? []).filter(
+    (obs): obs is ResourceObserver => typeof (obs as ResourceObserver).inspect === "function",
+  );
+  if (!resourceObservers.length) return "";
+  const items = resourceObservers.map((obs) => {
+    const fmt = obs.resourceFormat?.trim() || "<resource>";
+    const firstSentence = (obs.summary?.trim() || obs.description.trim().split(/(?<=\.)\s+/)[0] || obs.id).slice(0, 140);
+    return `${obs.id} ("${fmt}" — ${firstSentence})`;
+  });
+  return ` AvailableWatchers (\`conditions: [{ watch, resource }]\`): ${items.join("; ")}; or use \`afterSeconds\` fallback.`;
 }
 
 function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
@@ -236,12 +270,33 @@ async function executeTaskAgent(
       description: "Flat Task attempt reconciliation result, validated by the owning Task adapter.",
     }),
   };
+  const softDeadline = computeSoftDeadlineTiming(input.executionTimeoutMs);
+  let softDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearSoftDeadline = () => {
+    if (softDeadlineTimer !== null) {
+      clearTimeout(softDeadlineTimer);
+      softDeadlineTimer = null;
+    }
+  };
+  const watcherHint = formatAvailableWatchersLine(descriptor.app.observers);
+
   const agentOptions = {
     taskContext,
-    contextPrompt: "Pursue the assignment in the current Task decision brief and return the result required by finish().",
+    contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}`,
     taskBinding: taskContext.taskBinding,
     signal: attempt.signal,
-    sessionStarted: input.sessionStarted,
+    sessionStarted: (sessionId: string) => {
+      input.sessionStarted(sessionId);
+      if (softDeadline && typeof manager.steerWatcherNotice === "function") {
+        softDeadlineTimer = setTimeout(() => {
+          softDeadlineTimer = null;
+          if (!attempt.signal.aborted) {
+            manager.steerWatcherNotice(sessionId, formatSoftDeadlineWatcherNotice(softDeadline.remainingMs));
+          }
+        }, softDeadline.delayMs);
+        softDeadlineTimer.unref?.();
+      }
+    },
     source: "app-task-agent",
     projectId: descriptor.id,
     recoveryOwner: APP_TASK_RECOVERY_OWNER,
@@ -263,6 +318,7 @@ async function executeTaskAgent(
   try {
     result = await dispatchAgent();
   } finally {
+    clearSoftDeadline();
     const cleanupPlan = await planCanonicalAgentResidueCleanup(residueGuard);
     restoredAgentResidue = await applyCanonicalAgentResidueCleanup(cleanupPlan);
   }

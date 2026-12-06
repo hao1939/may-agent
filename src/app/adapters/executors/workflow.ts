@@ -106,6 +106,7 @@ const EXPLICIT_RECONCILE_KEYS = new Set([
   "inputKeys",
   "acceptedLiveEventIds",
   "reviewAt",
+  "afterSeconds",
   "report",
   "continue",
   "acceptanceBasis",
