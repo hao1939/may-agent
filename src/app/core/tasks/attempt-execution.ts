@@ -192,11 +192,18 @@ type RuntimeTaskAttempt = {
 /** Use the real final-change path, rolled back, so adapters share admission rules. */
 function preflightTaskResult(
   input: TaskAttemptInput,
-  result: TaskReconcileResult,
+  rawResult: TaskReconcileResult,
   acceptedLiveEventIds: number[],
 ): { reviewAt?: number } {
   const { opts, descriptor, claim } = input;
   const config = appTaskConfig(descriptor);
+  const result: TaskReconcileResult =
+    rawResult.state === "waiting" && rawResult.afterSeconds !== undefined
+      ? (() => {
+          const { afterSeconds, ...rest } = rawResult;
+          return { ...rest, reviewAt: rest.reviewAt ?? Date.now() + afterSeconds * 1000 };
+        })()
+      : rawResult;
   if (result.inputKeys !== undefined) readTaskChangeInputKeys(config, claim, result.inputKeys);
   if (result.state !== "converged" && result.state !== "waiting") return {};
   let resolved: { reviewAt?: number } = {};
@@ -384,7 +391,7 @@ function runtimeTaskAttempt(
           validateCondition: descriptor.app.tasks?.validateCondition,
         });
         if (normalized.resultRejected) return normalized.summary;
-        preflightTaskResult(input, result, trustedEventIds());
+        preflightTaskResult(input, normalized as TaskReconcileResult, trustedEventIds());
         return null;
       } catch (error) {
         return error instanceof Error ? error.message : String(error);

@@ -1,7 +1,14 @@
 import { applyTaskCommunication } from "./task-communication.js";
 import { createAppTaskEvents } from "./app-task-emitter.js";
 import { createHash } from "node:crypto";
-import { admitTaskChanges, type TaskChanges, type TaskChangeReceipt, type Condition } from "@may-agent/sdk/app";
+import {
+  admitTaskChanges,
+  observationCondition,
+  type Condition,
+  type ResourceObserver,
+  type TaskChangeReceipt,
+  type TaskChanges,
+} from "@may-agent/sdk/app";
 import { stateTransaction } from "../../../lib/db/transaction.js";
 import { appTaskConfig, type AppTaskRuntimeDescriptor } from "./runtime-definition.js";
 import type { AppTaskRuntimeOptions } from "./runtime-options.js";
@@ -57,15 +64,74 @@ export function applyTaskChanges(input: {
     )
       return { requests: [], conditionIds: [], actionsApplied: [] };
     const inputKeys = readTaskChangeInputKeys(config, input.claim, changes.inputKeys, input.acceptedLiveEventIds);
+    const resourceObservers = (input.descriptor.app.observers ?? []).filter(
+      (obs): obs is ResourceObserver => typeof (obs as ResourceObserver).inspect === "function",
+    );
+    const existingOpenWatches = new Map(
+      config.resourceStore
+        .readTaskConditions(input.claim.taskId)
+        .filter((entry) => entry.status.state !== "true")
+        .map((entry) => [entry.metadata.id, entry.spec as Condition]),
+    );
+    const conditions = (changes.conditions ?? []).map((condition) => {
+      if (!("watch" in condition)) return condition;
+      const observer = resourceObservers.find((obs) => obs.id === condition.watch);
+      if (!observer) {
+        const available = resourceObservers.map((obs) => obs.id).join(", ") || "none";
+        throw new Error(
+          `Unknown watcher "${condition.watch}" (installed ResourceObservers: ${available}). Use an installed watcher or afterSeconds fallback.`,
+        );
+      }
+      const watchId = `app-watch:${createHash("sha256")
+        .update(JSON.stringify([input.descriptor.id, input.claim.taskId, observer.id, condition.resource]))
+        .digest("hex")
+        .slice(0, 32)}`;
+      const expectedSource = `app:${input.descriptor.id}:observer:${observer.id}`;
+      const existingSpec = existingOpenWatches.get(watchId);
+      const existingExpected =
+        existingSpec?.expected && typeof existingSpec.expected === "object" && !Array.isArray(existingSpec.expected)
+          ? (existingSpec.expected as Record<string, unknown>)
+          : null;
+      if (
+        existingSpec &&
+        existingSpec.type === observer.type &&
+        existingSpec.subject === `resource:${condition.resource}` &&
+        existingSpec.owner === `app:${input.descriptor.id}` &&
+        existingSpec.mode === "continuous" &&
+        existingExpected?.source === expectedSource
+      ) {
+        return { ...structuredClone(existingSpec), id: watchId };
+      }
+      return observationCondition(
+        {
+          appId: input.descriptor.id,
+          id: observer.id,
+          type: observer.type,
+          description: observer.description,
+          intervalMs: observer.intervalMs,
+          timeoutMs: observer.timeoutMs,
+        },
+        {
+          observerId: observer.id,
+          id: watchId,
+          resource: condition.resource,
+          expected: {},
+          mode: "continuous",
+        },
+      );
+    });
     const key = changeKey({
       requests: changes.requests ?? [],
-      conditions: changes.conditions ?? [],
+      conditions: (changes.conditions ?? []).map((condition) =>
+        "watch" in condition
+          ? { ...condition, observerType: resourceObservers.find((obs) => obs.id === condition.watch)?.type }
+          : condition,
+      ),
       actions: changes.actions ?? [],
       inputKeys,
       ...(changes.communication?.length ? { communication: changes.communication } : {}),
     });
     const previous = config.resourceStore.readTaskChangeReceipt(input.claim.taskId, input.claim.generation, key);
-    const conditions = changes.conditions ?? [];
     const linked = linkedTaskAppDependencyConditions(config, input.claim.taskId);
     // Effect receipts remain idempotent, but an explicit attention choice is
     // desired state: A -> B -> A must restore A, not replay its obsolete receipt.

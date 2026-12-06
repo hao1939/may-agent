@@ -2,6 +2,17 @@ import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { defineObserver, Type } from "@may-agent/sdk/app";
+import { createAgentRun } from "@may-agent/sdk/runtime";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { usageReply } from "../../../../test/fixtures/execution-usage.js";
+import { fakeModel } from "../../../../test/fixtures/model.js";
+import { SubagentManager } from "../../../lib/manager.js";
+import { closeDb, getDb } from "../../../lib/db/connection.js";
+import { createTaskAgentRunner } from "../../adapters/executors/managed-agent.js";
+import { EventBus } from "../events/bus.js";
+import { runTaskAgent, runTaskExecutorAttempt, type TaskAttemptInput } from "./attempt-execution.js";
+import { applyTaskChanges } from "./task-changes.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import { admitTaskInput } from "../state/inbox.js";
 import { appTaskTestContext } from "./app-task-test-support.js";
@@ -474,4 +485,407 @@ test.each(["changed-spec", "replaced-id"])("reconsiders inputs with %s waits aft
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("managed agent receives live soft-deadline [Watcher Notice] and resolves { watch, resource } + afterSeconds without wrapper bloat", async () => {
+  const root = mkdtempSync(join(tmpdir(), "task-live-soft-deadline-"));
+  const config = appTaskTestContext({
+    appDir: root,
+    agent: "owner",
+    maxConcurrent: 1,
+    resourceStore: AppTaskResourceStore.fromDb(getDb(root), "sample"),
+    tree: { root_task_id: "root", groups: { root: { id: "root", parent_id: null } } },
+  });
+  const maxAttemptMs = 2_000;
+  const ghObserver = defineObserver({
+    id: "github-pull-request",
+    type: "sample.github.pull-request.state",
+    resourceFormat: "github:owner/repo#number",
+    summary: "GitHub PR state and CI checks.",
+    description: "Read PR resource github:<owner>/<repo>#<number>.",
+    intervalMs: 60_000,
+    timeoutMs: 15_000,
+    async inspect(resource) {
+      return { resource, state: "open", closed: false };
+    },
+  });
+  const milestone = {
+    state: "waiting" as const,
+    continue: true as const,
+    summary: "Diagnosed root cause; checkpointing on soft-deadline notice",
+    facts: ["diagnosed:order-tax"],
+    result: { checkpoint: "diagnosed-v1" },
+  };
+  let turnIndex = 0;
+  let sawWatcherNotice = false;
+
+  const slowProbeTool = {
+    name: "slow_probe",
+    label: "Slow Probe",
+    description: "Simulates bounded diagnostic work until soft-deadline fires.",
+    parameters: Type.Object({}, { additionalProperties: false }),
+    execute: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+      return { content: [{ type: "text" as const, text: "probe done" }], details: undefined };
+    },
+  };
+
+  const manager = new SubagentManager({
+    persistDir: root,
+    agentRunFactory: (options) =>
+      createAgentRun({
+        ...options,
+        initialState: {
+          ...options.initialState,
+          tools: [...options.initialState.tools, slowProbeTool as any],
+        },
+        streamFn: (_model, context) => {
+          turnIndex++;
+          const userTexts = context.messages
+            .filter((m) => m.role === "user")
+            .map((m) =>
+              typeof m.content === "string"
+                ? m.content
+                : m.content
+                    .filter((p) => p.type === "text")
+                    .map((p) => p.text)
+                    .join("\n"),
+            )
+            .join("\n");
+
+          expect(userTexts).not.toContain("executionTimeoutMs=");
+
+          const stream = createAssistantMessageEventStream();
+          if (turnIndex === 1) {
+            stream.push({
+              type: "done",
+              reason: "toolUse",
+              message: usageReply({
+                stopReason: "toolUse",
+                content: [{ type: "toolCall", id: "probe-1", name: "slow_probe", arguments: {} }],
+              }),
+            });
+            return stream;
+          }
+          if (turnIndex === 2) {
+            expect(userTexts).toContain("[Watcher Notice: Attempt Deadline Approaching]");
+            sawWatcherNotice = true;
+            stream.push({
+              type: "done",
+              reason: "toolUse",
+              message: usageReply({
+                stopReason: "toolUse",
+                content: [{ type: "toolCall", id: "ckpt-1", name: "reconcile", arguments: milestone }],
+              }),
+            });
+            return stream;
+          }
+          expect(userTexts).toContain("diagnosed-v1");
+          expect(userTexts).toContain('AvailableWatchers (`conditions: [{ watch, resource }]`): github-pull-request ("github:owner/repo#number"');
+          stream.push({
+            type: "done",
+            reason: "toolUse",
+            message: usageReply({
+              stopReason: "toolUse",
+              content: [
+                {
+                  type: "toolCall",
+                  id: "watch-pr",
+                  name: "reconcile",
+                  arguments: {
+                    state: "waiting",
+                    summary: "Opened PR #660 and watching via github-pull-request",
+                    facts: ["pr:660"],
+                    afterSeconds: 45,
+                    conditions: [{ watch: "github-pull-request", resource: "github:hao1939/may-agent#660" }],
+                  },
+                },
+              ],
+            }),
+          });
+          return stream;
+        },
+      }),
+  });
+  manager.register({
+    name: "owner",
+    description: "Fixture owner",
+    domain: "test",
+    model: fakeModel(),
+    tools: [],
+    appLocal: true,
+    projectId: "sample",
+    projectRoot: root,
+  });
+  const agents = createTaskAgentRunner({ manager });
+
+  try {
+    observeAppTaskIntent(config, {
+      appAgent: "owner",
+      intent: { id: "work", parentId: "root", outcome: "Patch and land PR #660", acceptance: ["Merged"], agent: "owner" },
+    });
+
+    for (let pass = 0; pass < 2; pass++) {
+      const claim = claimObservedAppTask(config, { taskId: "work", appAgent: "owner", handler: "agent" });
+      if (claim.kind !== "claimed") throw new Error(claim.kind);
+      const input = {
+        opts: {
+          projectRoot: root,
+          projectsRoot: root,
+          agentsRoot: root,
+          sharedRoot: root,
+          persistDir: root,
+          bus: new EventBus(),
+          agents,
+        },
+        descriptor: {
+          id: "sample",
+          agent: "owner",
+          appDir: root,
+          projectDir: root,
+          resourceStore: config.resourceStore,
+          app: {
+            id: "sample",
+            version: 1 as const,
+            agent: "owner",
+            inputSchema: Type.Any(),
+            observers: [ghObserver],
+            tasks: { maxConcurrent: 1, maxAttemptMs },
+          },
+        },
+        claim,
+        executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
+        childContext: { live: [], completed: [] },
+        taskSnapshot: { live: [], truncated: false },
+      } as TaskAttemptInput;
+
+      const beforeMs = Date.now();
+      const run = await runTaskExecutorAttempt({
+        ...input,
+        execute: (attempt, taskEvents, acceptedLiveEventIds) =>
+          runTaskAgent({ ...input, attempt, taskEvents, acceptedLiveEventIds }),
+      });
+      if (run.executionFailed) throw new Error(JSON.stringify(run));
+
+      if (pass === 0) {
+        expect(sawWatcherNotice).toBe(true);
+        expect(run.handlerResult).toMatchObject(milestone);
+        deferAppTask(config, claim, { ...run.handlerResult, disposition: "waiting" });
+      } else {
+        expect(run.handlerResult.state).toBe("waiting");
+        expect(run.handlerResult.reviewAt).toBeGreaterThanOrEqual(beforeMs + 45_000);
+        applyTaskChanges({
+          opts: input.opts,
+          descriptor: input.descriptor,
+          claim,
+          changes: { conditions: run.handlerResult.conditions, facts: run.handlerResult.facts },
+          settle: () => deferAppTask(config, claim, { ...run.handlerResult, disposition: "waiting", conditions: undefined }),
+        });
+        const persisted = config.resourceStore.readTaskConditions("work");
+        expect(persisted).toHaveLength(1);
+        expect(persisted[0]?.spec).toMatchObject({
+          type: "sample.github.pull-request.state",
+          subject: "resource:github:hao1939/may-agent#660",
+          mode: "continuous",
+          owner: "app:sample",
+        });
+      }
+    }
+    expect(turnIndex).toBe(3);
+  } finally {
+    for (const session of manager.status()) manager.cancel(session.sessionId);
+    await Promise.allSettled(manager.status().map((session) => manager.waitFor(session.sessionId)));
+    config.resourceStore.close();
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("afterSeconds-only preflight succeeds and { watch, resource } isolates Tasks, long prefixes, and deliveredFingerprints across redeclaration", async () => {
+  const root = mkdtempSync(join(tmpdir(), "task-watch-isolation-"));
+  const config = appTaskTestContext({
+    appDir: root,
+    agent: "owner",
+    maxConcurrent: 2,
+    resourceStore: AppTaskResourceStore.fromDb(getDb(root), "sample"),
+    tree: { root_task_id: "root", groups: { root: { id: "root", parent_id: null } } },
+  });
+  const ghObserver = defineObserver({
+    id: "github-pull-request",
+    type: "sample.github.pull-request.state",
+    description: "Read PR state.",
+    intervalMs: 60_000,
+    timeoutMs: 15_000,
+    async inspect(resource) {
+      return { resource, state: "open", closed: false };
+    },
+  });
+  const descriptor = {
+    id: "sample",
+    agent: "owner",
+    appDir: root,
+    projectDir: root,
+    resourceStore: config.resourceStore,
+    app: {
+      id: "sample",
+      version: 1 as const,
+      agent: "owner",
+      inputSchema: Type.Any(),
+      observers: [ghObserver],
+      tasks: { maxConcurrent: 2 },
+    },
+  };
+  const opts = {
+    projectRoot: root,
+    projectsRoot: root,
+    agentsRoot: root,
+    sharedRoot: root,
+    persistDir: root,
+    bus: new EventBus(),
+  };
+
+  try {
+    // 1. Validate afterSeconds-only waiting result through runtimeTaskAttempt.validateResult with zero existing Conditions
+    observeAppTaskIntent(config, {
+      appAgent: "owner",
+      intent: { id: "timer-only", parentId: "root", outcome: "Warm cache", acceptance: ["Warm"], agent: "owner" },
+    });
+    const timerClaim = claimObservedAppTask(config, { taskId: "timer-only", appAgent: "owner", handler: "agent" });
+    if (timerClaim.kind !== "claimed") throw new Error(timerClaim.kind);
+    await runTaskExecutorAttempt({
+      opts: opts as any,
+      descriptor: descriptor as any,
+      claim: timerClaim,
+      executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
+      childContext: { live: [], completed: [] },
+      taskSnapshot: { live: [], truncated: false },
+      execute: async (attempt) => {
+        const err = attempt.validateResult({
+          state: "waiting",
+          summary: "Cache warming",
+          facts: ["warming"],
+          afterSeconds: 30,
+        });
+        expect(err).toBeNull();
+        return {
+          handlerResult: { state: "converged", summary: "Validated", facts: ["ok"], actions: [] },
+          runId: null,
+        };
+      },
+    });
+    completeAppTask(config, timerClaim, { summary: "Validated", facts: ["ok"] });
+
+    // 2. Separate Tasks watching the same resource at different timestamps + long shared-prefix resources never collide
+    const longPrefix = "r".repeat(240);
+    setSystemTime(1_800_000_000_000);
+    observeAppTaskIntent(config, {
+      appAgent: "owner",
+      intent: { id: "task-a", parentId: "root", outcome: "A", acceptance: ["Done"], agent: "owner" },
+    });
+    const claimA1 = claimObservedAppTask(config, { taskId: "task-a", appAgent: "owner", handler: "agent" });
+    if (claimA1.kind !== "claimed") throw new Error(claimA1.kind);
+    applyTaskChanges({
+      opts: opts as any,
+      descriptor: descriptor as any,
+      claim: claimA1,
+      changes: {
+        facts: ["watch:a"],
+        conditions: [
+          { watch: "github-pull-request", resource: "hao1939/may-agent#660" },
+          { watch: "github-pull-request", resource: `${longPrefix}-1` },
+          { watch: "github-pull-request", resource: `${longPrefix}-2` },
+        ],
+      },
+      settle: () => deferAppTask(config, claimA1, { disposition: "waiting", summary: "Watching", facts: ["watch:a"] }),
+    });
+    expect(config.resourceStore.readTaskConditions("task-a")).toHaveLength(3);
+
+    setSystemTime(1_800_000_060_000);
+    observeAppTaskIntent(config, {
+      appAgent: "owner",
+      intent: { id: "task-b", parentId: "root", outcome: "B", acceptance: ["Done"], agent: "owner" },
+    });
+    const claimB1 = claimObservedAppTask(config, { taskId: "task-b", appAgent: "owner", handler: "agent" });
+    if (claimB1.kind !== "claimed") throw new Error(claimB1.kind);
+    applyTaskChanges({
+      opts: opts as any,
+      descriptor: descriptor as any,
+      claim: claimB1,
+      changes: {
+        facts: ["watch:b"],
+        conditions: [{ watch: "github-pull-request", resource: "hao1939/may-agent#660" }],
+      },
+      settle: () => deferAppTask(config, claimB1, { disposition: "waiting", summary: "Watching", facts: ["watch:b"] }),
+    });
+    expect(config.resourceStore.readTaskConditions("task-b")).toHaveLength(1);
+
+    // 3. Deliver one observation to task-b, redeclare the watch alongside new facts, and confirm unchanged observation stays suppressed!
+    const snapshotEvent = {
+      type: "sample.github.pull-request.state",
+      source: "app:sample:observer:github-pull-request",
+      timestamp: 1_800_000_070_000,
+      data: { resource: "hao1939/may-agent#660", state: "open", closed: false, fingerprint: "abcd".repeat(16) },
+    };
+    expect(trackAppTaskConditionEventForTasks(config, snapshotEvent, ["task-b"])).toHaveLength(1);
+
+    setSystemTime(1_800_000_120_000);
+    const claimB2 = claimObservedAppTask(config, { taskId: "task-b", appAgent: "owner", handler: "agent" });
+    if (claimB2.kind !== "claimed") throw new Error(claimB2.kind);
+    applyTaskChanges({
+      opts: opts as any,
+      descriptor: descriptor as any,
+      claim: claimB2,
+      changes: {
+        facts: ["redeclared-with-new-progress"],
+        conditions: [{ watch: "github-pull-request", resource: "hao1939/may-agent#660" }],
+      },
+      settle: () =>
+        deferAppTask(config, claimB2, {
+          disposition: "waiting",
+          summary: "Still waiting after CI check",
+          facts: ["redeclared-with-new-progress"],
+        }),
+    });
+    const condAfterRedeclare = config.resourceStore.readTaskConditions("task-b")[0]!;
+    expect(condAfterRedeclare.metadata.generation).toBe(1);
+    expect(trackAppTaskConditionEventForTasks(config, snapshotEvent, ["task-b"])).toEqual([]);
+
+    // 4. Same-ID observer replaced with a new event type updates the saved Condition spec and bypasses stale receipt!
+    const ghObserverV2 = defineObserver({
+      ...ghObserver,
+      type: "sample.github.pull-request.v2.state",
+    });
+    const descriptorV2 = {
+      ...descriptor,
+      app: { ...descriptor.app, observers: [ghObserverV2] },
+    };
+    admitTaskInput(config, {
+      appId: "sample",
+      attachment: { kind: "existing", taskId: "task-b" },
+      idempotencyKey: "reload-check",
+      inputContext: { id: "reload-check", source: { kind: "human", id: "operator" }, input: { kind: "message", data: {} } },
+    });
+    const claimB3 = claimObservedAppTask(config, { taskId: "task-b", appAgent: "owner", handler: "agent" });
+    if (claimB3.kind !== "claimed") throw new Error(claimB3.kind);
+    applyTaskChanges({
+      opts: opts as any,
+      descriptor: descriptorV2 as any,
+      claim: claimB3,
+      // Intentionally reuse identical `facts: ["watch:b"]` from claimB1 to verify receipt key includes observerType!
+      changes: {
+        facts: ["watch:b"],
+        conditions: [{ watch: "github-pull-request", resource: "hao1939/may-agent#660" }],
+      },
+      settle: () => deferAppTask(config, claimB3, { disposition: "waiting", summary: "Upgraded observer type", facts: ["watch:b"] }),
+    });
+    const condAfterReplace = config.resourceStore.readTaskConditions("task-b")[0]!;
+    expect(condAfterReplace.spec.type).toBe("sample.github.pull-request.v2.state");
+    expect(condAfterReplace.metadata.generation).toBe(2);
+  } finally {
+    setSystemTime();
+    config.resourceStore.close();
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 

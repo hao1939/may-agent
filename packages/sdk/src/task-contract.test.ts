@@ -517,6 +517,31 @@ describe("project task handler contract", () => {
     ).toBe(false);
   });
 
+  it("admits observer watch shorthand and afterSeconds fallback only when waiting", () => {
+    const waiting = {
+      state: "waiting",
+      summary: "Watch PR and schedule fallback check",
+      facts: ["pr:660"],
+      afterSeconds: 60,
+      conditions: [{ watch: "github-pull-request", resource: "github:hao1939/may-agent#660" }],
+    };
+    expect(Check(taskAgentResultSchema, waiting)).toBe(true);
+    expect(admitTaskReconcileResult(waiting)).toMatchObject({
+      ok: true,
+      result: {
+        state: "waiting",
+        afterSeconds: 60,
+        conditions: [{ watch: "github-pull-request", resource: "github:hao1939/may-agent#660" }],
+      },
+    });
+    expect(admitTaskChanges({ conditions: [{ watch: "github-pull-request", resource: "github:hao1939/may-agent#660" }] }))
+      .toMatchObject({ ok: true });
+    expect(admitTaskReconcileResult({ state: "converged", summary: "Done", facts: [], afterSeconds: 10 }))
+      .toEqual({ ok: false, error: "afterSeconds is valid only for waiting" });
+    expect(admitTaskReconcileResult({ ...waiting, afterSeconds: 0 }))
+      .toEqual({ ok: false, error: "afterSeconds must be a positive integer number of seconds" });
+  });
+
   it("admits waiting for runtime validation against newly declared or saved waits", () => {
     expect(
       admitTaskReconcileResult({ state: "waiting", summary: "Waiting", facts: [], conditions: [] }).ok,
