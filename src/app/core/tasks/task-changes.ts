@@ -1,7 +1,14 @@
 import { applyTaskCommunication } from "./task-communication.js";
 import { createAppTaskEvents } from "./app-task-emitter.js";
 import { createHash } from "node:crypto";
-import { admitTaskChanges, type TaskChanges, type TaskChangeReceipt, type Condition } from "@may-agent/sdk/app";
+import {
+  admitTaskChanges,
+  observationCondition,
+  type Condition,
+  type ResourceObserver,
+  type TaskChangeReceipt,
+  type TaskChanges,
+} from "@may-agent/sdk/app";
 import { stateTransaction } from "../../../lib/db/transaction.js";
 import { appTaskConfig, type AppTaskRuntimeDescriptor } from "./runtime-definition.js";
 import type { AppTaskRuntimeOptions } from "./runtime-options.js";
@@ -65,7 +72,36 @@ export function applyTaskChanges(input: {
       ...(changes.communication?.length ? { communication: changes.communication } : {}),
     });
     const previous = config.resourceStore.readTaskChangeReceipt(input.claim.taskId, input.claim.generation, key);
-    const conditions = changes.conditions ?? [];
+    const resourceObservers = (input.descriptor.app.observers ?? []).filter(
+      (obs): obs is ResourceObserver => typeof (obs as ResourceObserver).inspect === "function",
+    );
+    const conditions = (changes.conditions ?? []).map((condition) => {
+      if (!("watch" in condition)) return condition;
+      const observer = resourceObservers.find((obs) => obs.id === condition.watch);
+      if (!observer) {
+        const available = resourceObservers.map((obs) => obs.id).join(", ") || "none";
+        throw new Error(
+          `Unknown watcher "${condition.watch}" (installed ResourceObservers: ${available}). Use an installed watcher or afterSeconds fallback.`,
+        );
+      }
+      return observationCondition(
+        {
+          appId: input.descriptor.id,
+          id: observer.id,
+          type: observer.type,
+          description: observer.description,
+          intervalMs: observer.intervalMs,
+          timeoutMs: observer.timeoutMs,
+        },
+        {
+          observerId: observer.id,
+          id: `watch:${observer.id}:${condition.resource}`.slice(0, 200),
+          resource: condition.resource,
+          expected: {},
+          mode: "continuous",
+        },
+      );
+    });
     const linked = linkedTaskAppDependencyConditions(config, input.claim.taskId);
     // Effect receipts remain idempotent, but an explicit attention choice is
     // desired state: A -> B -> A must restore A, not replay its obsolete receipt.

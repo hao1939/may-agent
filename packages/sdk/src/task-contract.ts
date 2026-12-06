@@ -58,7 +58,7 @@ export const taskActionSchema = Type.Union([
 ]);
 
 const progressInterestSchema = Type.Union([Type.Literal("immediate"), Type.Literal("next-wake")], {
-  description: "Intermediate progress delivery timing (default next-wake; completion/failure always wake promptly).",
+  description: "Progress wake mode (default next-wake; completion/failure always wake).",
 });
 
 export const conditionSchema = Type.Object(
@@ -116,7 +116,7 @@ const communicationSchema = Type.Array(
   {
     maxItems: 8,
     description:
-      "Publish messages or update Requests only through an accepted input's saved reply context. Use the final result's response for ordinary App answers. Reuse id and content on retry; omit response when publishing messages.",
+      "Publish messages or update Requests via an accepted input's saved reply context; reuse id on retry and omit response when used.",
   },
 );
 
@@ -133,6 +133,12 @@ const resultFields = {
   ),
   result: Type.Optional(objectSchema),
   reviewAt: Type.Optional(Type.Integer({ minimum: 1 })),
+  afterSeconds: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      description: "Relative fallback wake delay in seconds when no installed watcher covers the wait.",
+    }),
+  ),
 
   facts: Type.Array(nonEmptyStringSchema, { maxItems: 32 }),
   actions: Type.Optional(Type.Array(taskActionSchema, { maxItems: 16 })),
@@ -144,7 +150,14 @@ const resultFields = {
           { requestId: nonEmptyStringSchema, progress: Type.Optional(progressInterestSchema) },
           {
             additionalProperties: false,
-            description: "Wait for a request id submitted here or already admitted in this caller generation.",
+            description: "Wait for an outbound request id in this generation.",
+          },
+        ),
+        Type.Object(
+          { watch: nonEmptyStringSchema, resource: nonEmptyStringSchema },
+          {
+            additionalProperties: false,
+            description: "Watch an installed App observer on this resource.",
           },
         ),
       ]),
@@ -410,6 +423,13 @@ export function admitTaskReconcileResult(output: unknown): TaskReconcileAdmissio
   if (output.state !== "waiting" && reviewAt !== undefined) {
     return { ok: false, error: "reviewAt is valid only for waiting" };
   }
+  const afterSeconds = admittedOutput.afterSeconds;
+  if (afterSeconds !== undefined && (!Number.isSafeInteger(afterSeconds) || Number(afterSeconds) <= 0)) {
+    return { ok: false, error: "afterSeconds must be a positive integer number of seconds" };
+  }
+  if (output.state !== "waiting" && afterSeconds !== undefined) {
+    return { ok: false, error: "afterSeconds is valid only for waiting" };
+  }
 
   const rawActions = admittedOutput.actions ?? [];
   if (!Array.isArray(rawActions)) return { ok: false, error: "actions must be an array" };
@@ -433,6 +453,14 @@ export function admitTaskReconcileResult(output: unknown): TaskReconcileAdmissio
       if (declaration.progress !== undefined && declaration.progress !== "immediate" && declaration.progress !== "next-wake")
         return { ok: false, error: `conditions[${index}].progress must be immediate or next-wake` };
       conditions.push({ requestId, ...(declaration.progress === undefined ? {} : { progress: declaration.progress }) });
+      continue;
+    }
+    if (isRecord(declaration) && "watch" in declaration) {
+      const watch = normalizedString(declaration.watch);
+      const resource = normalizedString(declaration.resource);
+      if (!watch) return { ok: false, error: `conditions[${index}].watch must be a non-empty string` };
+      if (!resource) return { ok: false, error: `conditions[${index}].resource must be a non-empty string` };
+      conditions.push({ watch, resource });
       continue;
     }
     const normalized = normalizeCondition(declaration, index);
@@ -496,6 +524,7 @@ export function admitTaskReconcileResult(output: unknown): TaskReconcileAdmissio
       state: "waiting" as const,
       actions,
       ...(reviewAt !== undefined ? { reviewAt: Number(reviewAt) } : {}),
+      ...(afterSeconds !== undefined ? { afterSeconds: Number(afterSeconds) } : {}),
       ...(admittedOutput.continue === true ? { continue: true as const } : {}),
       ...(conditions.length ? { conditions } : {}),
       ...(requests.length ? { requests } : {}),
