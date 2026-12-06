@@ -848,6 +848,38 @@ test("afterSeconds-only preflight succeeds and { watch, resource } isolates Task
     const condAfterRedeclare = config.resourceStore.readTaskConditions("task-b")[0]!;
     expect(condAfterRedeclare.metadata.generation).toBe(1);
     expect(trackAppTaskConditionEventForTasks(config, snapshotEvent, ["task-b"])).toEqual([]);
+
+    // 4. Same-ID observer replaced with a new event type updates the saved Condition spec and bypasses stale receipt!
+    const ghObserverV2 = defineObserver({
+      ...ghObserver,
+      type: "sample.github.pull-request.v2.state",
+    });
+    const descriptorV2 = {
+      ...descriptor,
+      app: { ...descriptor.app, observers: [ghObserverV2] },
+    };
+    admitTaskInput(config, {
+      appId: "sample",
+      attachment: { kind: "existing", taskId: "task-b" },
+      idempotencyKey: "reload-check",
+      inputContext: { id: "reload-check", source: { kind: "human", id: "operator" }, input: { kind: "message", data: {} } },
+    });
+    const claimB3 = claimObservedAppTask(config, { taskId: "task-b", appAgent: "owner", handler: "agent" });
+    if (claimB3.kind !== "claimed") throw new Error(claimB3.kind);
+    applyTaskChanges({
+      opts: opts as any,
+      descriptor: descriptorV2 as any,
+      claim: claimB3,
+      // Intentionally reuse identical `facts: ["watch:b"]` from claimB1 to verify receipt key includes observerType!
+      changes: {
+        facts: ["watch:b"],
+        conditions: [{ watch: "github-pull-request", resource: "hao1939/may-agent#660" }],
+      },
+      settle: () => deferAppTask(config, claimB3, { disposition: "waiting", summary: "Upgraded observer type", facts: ["watch:b"] }),
+    });
+    const condAfterReplace = config.resourceStore.readTaskConditions("task-b")[0]!;
+    expect(condAfterReplace.spec.type).toBe("sample.github.pull-request.v2.state");
+    expect(condAfterReplace.metadata.generation).toBe(2);
   } finally {
     setSystemTime();
     config.resourceStore.close();
