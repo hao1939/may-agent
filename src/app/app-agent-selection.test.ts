@@ -5,14 +5,14 @@ import { normalizeAppAgent, normalizeTaskAgent } from "./app-agent-selection.js"
 const inputSchema = Type.Object({ kind: Type.String(), data: Type.Unknown() });
 
 describe("App agent selection boundary", () => {
-  it("keeps the canonical App agent and keeps Task authoring canonical", () => {
+  it.each(["desired", "create-if-absent"] as const)("normalizes %s Task authoring", (kind) => {
     const definition = normalizeAppAgent({
       id: "sample",
       version: 1,
       agent: "worker",
       inputSchema,
       task: () => ({
-        kind: "desired",
+        kind,
         intent: {
           id: "work/current",
           parentId: "sample",
@@ -29,7 +29,7 @@ describe("App agent selection boundary", () => {
     expect(
       definition.task?.({ id: "input", source: { kind: "system", id: "test" }, input: { kind: "x", data: {} } }),
     ).toMatchObject({
-      kind: "desired",
+      kind,
       intent: { agent: "specialist" },
     });
   });

@@ -108,6 +108,11 @@ function admitAuthorizedTaskInput(config: AppTaskContext, input: TaskInputAdmiss
   if (input.appId !== config.resourceStore.appId) throw new Error("Task input belongs to another App");
   const idempotencyKey = input.idempotencyKey.trim();
   if (!idempotencyKey) throw new Error("App task idempotency key must be non-empty");
+  // Resolve shared work inside the admission transaction, then reuse attach-only
+  // admission (including its identity replay) rather than comparing resolver intent.
+  if (input.attachment.kind === "create-if-absent" && config.resourceStore.readTask(input.attachment.intent.id)) {
+    input = { ...input, attachment: { kind: "existing", taskId: input.attachment.intent.id } };
+  }
   let intent;
   if (input.attachment.kind === "existing") {
     const taskId = input.attachment.taskId.trim();
@@ -136,7 +141,7 @@ function admitAuthorizedTaskInput(config: AppTaskContext, input: TaskInputAdmiss
     if (!intent) throw new AppTaskAdmissionError(`Task ${taskId} does not exist in App ${input.appId}`);
   } else {
     intent = input.attachment.intent;
-    const expectedGeneration = input.attachment.expectedGeneration;
+    const expectedGeneration = input.attachment.kind === "desired" ? input.attachment.expectedGeneration : undefined;
     if (expectedGeneration !== undefined) {
       if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1) {
         throw new AppTaskRevisionAdmissionError("Task revision expectedGeneration must be a positive integer");
