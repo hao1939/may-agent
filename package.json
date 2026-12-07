@@ -44,9 +44,9 @@
     "lint:fix": "eslint src/ packages/ scripts/ test/ --fix"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.6.1",
-    "@earendil-works/pi-ai": "1.6.1",
-    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@may-agent/control": "workspace:*",
     "@may-agent/sdk": "workspace:*",
     "diff": "^9.0.0",
