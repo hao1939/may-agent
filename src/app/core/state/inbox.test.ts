@@ -161,6 +161,104 @@ describe("request-to-Task state operation", () => {
     expect(claimAppInboxItem(db, "next", "handler-two", 60_000)).not.toBeNull();
   });
 
+  it("creates shared work once and attaches drifted resolver input from another creator without revision", async () => {
+    const { db, config, input } = fixture();
+    admitTaskInput(config, input);
+    const taskId = "shared/delivery";
+    const app = defineApp({
+      id: "example", version: 1, agent: "example-owner", inputSchema: Type.Unknown(), tasks: {},
+      task: ({ input }) => ({
+        kind: "create-if-absent",
+        intent: {
+          id: taskId, parentId: "project", outcome: String(input.data),
+          acceptance: [`Accept ${input.data}`],
+        },
+      }),
+    });
+    const host = new AppInboxHost({ db, apps: [app], attachTask: (input) => admitTaskInput(config, input) });
+    const save = (id: string, caller: string) => createAppInboxItem(db, {
+      id, appId: "example", creator: { appId: "other", taskId: caller },
+      source: { kind: "app", id: "other" }, input: { kind: "delivery", data: id },
+    }).item;
+    const first = save("first-delivery", "first-caller");
+    await host.recoverAdmissions();
+    expect(host.get(first.id)).toMatchObject({ waitingOn: { kind: "task", id: taskId } });
+    const retained = config.resourceStore.readTask(taskId)!;
+    expect(retained).toMatchObject({
+      metadata: { generation: 1, creator: { appId: "other", taskId: "first-caller" } },
+      spec: { outcome: first.id, acceptance: [`Accept ${first.id}`] },
+    });
+
+    const second = save("second-delivery", "second-caller");
+    await host.recoverAdmissions();
+    expect(host.get(second.id)).toMatchObject({ waitingOn: { kind: "task", id: taskId } });
+    const current = config.resourceStore.readTask(taskId)!;
+    expect(current.spec).toEqual(retained.spec);
+    expect(current.metadata.creator).toEqual(retained.metadata.creator);
+    expect(current.metadata.generation).toBe(1);
+    const events = () => config.resourceStore.readTaskContext({ taskIds: [taskId] }).taskTriggers?.[taskId]?.events;
+    expect(events()).toHaveLength(2);
+    for (const item of [first, second]) {
+      const key = `task:${item.id}`;
+      expect(config.resourceStore.readTaskContext({ taskIds: [], admissionIds: [key] })
+        .appTaskAdmissions?.[key]?.inputEvent).toMatchObject({
+          data: { request: { id: item.id, source: item.source, input: item.input } },
+        });
+    }
+    const replay = {
+      appId: "example", creator: second.creator,
+      attachment: {
+        kind: "create-if-absent" as const,
+        intent: { id: taskId, parentId: "missing-parent", outcome: "New resolver drift", acceptance: ["Drifted"] },
+      },
+      idempotencyKey: `task:${second.id}`, inboxInputId: second.id,
+      inputContext: { id: second.id, source: second.source, input: second.input },
+    };
+    expect(admitTaskInput(config, replay)).toMatchObject({ taskId, generation: 1, changed: false });
+    expect(events()).toHaveLength(2);
+    expect(() => admitTaskInput(config, {
+      ...replay, attachment: { kind: "desired", intent: { ...replay.attachment.intent, parentId: "project" } },
+      inboxInputId: undefined, idempotencyKey: "unauthorized-revision",
+    })).toThrow("Only the recorded creator");
+    expect(config.resourceStore.readTask(taskId)?.spec).toEqual(retained.spec);
+    expect(() => admitTaskInput(config, {
+      ...replay, attachment: { kind: "existing", taskId: "absent" },
+      inboxInputId: undefined, idempotencyKey: "missing-existing",
+    })).toThrow("does not exist");
+  });
+
+  it.each(["create-if-absent", "desired", "existing"] as const)(
+    "rejects surrounding-whitespace IDs for %s on first use, follow-up and replay",
+    (kind) => {
+      const { db, config, input } = fixture();
+      const taskId = " shared/delivery ";
+      const intent = { id: taskId, parentId: "project", outcome: "Shared work", acceptance: ["Delivered"] };
+      const attachment = kind === "existing" ? { kind, taskId } : { kind, intent };
+      const rejected = { ...input, attachment };
+      expect(() => admitTaskInput(config, rejected)).toThrow("Task id must not have surrounding whitespace");
+      expect(config.resourceStore.readTask(taskId)).toBeNull();
+      expect(config.resourceStore.readTask(taskId.trim())).toBeNull();
+      expect(getAppInboxItem(db, input.inboxInputId)?.waitingOn).toBeUndefined();
+
+      // A valid trimmed sibling must not turn a malformed ID into an attachment,
+      // even when the input identity already has an admission to that sibling.
+      const sibling = {
+        ...input, attachment: { kind: "create-if-absent" as const, intent: { ...intent, id: taskId.trim() } },
+      };
+      admitTaskInput(config, sibling);
+      const retained = config.resourceStore.readTaskContext({ taskIds: [taskId.trim()] });
+      expect(() => admitTaskInput(config, {
+        ...rejected, inboxInputId: undefined, idempotencyKey: "fresh-follow-up",
+      })).toThrow("Task id must not have surrounding whitespace");
+      expect(() => admitTaskInput(config, rejected)).toThrow("Task id must not have surrounding whitespace");
+      expect(admitTaskInput(config, sibling)).toMatchObject({ taskId: taskId.trim(), generation: 1, changed: false });
+      expect(config.resourceStore.readTaskContext({ taskIds: [taskId.trim()] })).toEqual(retained);
+      expect(config.resourceStore.readTask(taskId)).toBeNull();
+      expect(config.resourceStore.readTaskContext({ taskIds: [], admissionIds: ["fresh-follow-up"] })
+        .appTaskAdmissions?.["fresh-follow-up"]).toBeUndefined();
+    },
+  );
+
   it("replays a lost reply without duplicating input and rejects changed desired work", () => {
     const { config, input } = fixture();
     let authorized = 0;

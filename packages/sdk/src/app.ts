@@ -248,6 +248,8 @@ export type AppTaskInput<TData = unknown> = {
 
 export type AppTaskAttachment =
   | { kind: "existing"; taskId: string }
+  /** Create with this intent only when absent; otherwise attach input without revising the retained Task. */
+  | { kind: "create-if-absent"; intent: TaskIntent }
   | {
       kind: "desired";
       intent: TaskIntent;
