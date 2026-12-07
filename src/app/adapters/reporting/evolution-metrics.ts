@@ -342,43 +342,52 @@ export function buildAppEvolutionMetrics(appId: string, ownerAgent = appId): Met
       source: "Complete priced execution_usage USD / verified outcomes in rolling 7d (partial/unpriced = no_exposure)",
       description:
         "Price-weighted USD per verified outcome over the rolling 7d window when 100% of executions in the window have complete token pricing. Unpriced, partially priced, or zero-outcome windows emit no_exposure rather than reporting partial spend as complete cost.",
-      sourceQuery: `WITH u AS (
+      sourceQuery: `WITH usage_14d AS MATERIALIZED (
+          SELECT
+            started_at,
+            attempt_id,
+            (CASE WHEN outcome IS NOT NULL
+              AND json_extract(data, '$.totals.replies') > 0
+              AND json_extract(data, '$.totals.measuredReplies') = json_extract(data, '$.totals.replies')
+              AND json_extract(data, '$.totals.estimatedCostReplies') = json_extract(data, '$.totals.replies')
+              THEN 1 ELSE 0 END) AS is_priced,
+            COALESCE(json_extract(data, '$.totals.estimatedCost'), 0) AS est_cost
+          FROM execution_usage
+          WHERE app_id = ${sqlApp}
+            AND started_at >= ${NOW_SQL} - ${2 * WEEK_MS} AND started_at < ${NOW_SQL}
+        ),
+        u AS (
           SELECT
             COUNT(*) AS total_n,
-            COUNT(CASE WHEN outcome IS NOT NULL
-              AND json_extract(data, '$.totals.replies') > 0
-              AND json_extract(data, '$.totals.measuredReplies') = json_extract(data, '$.totals.replies')
-              AND json_extract(data, '$.totals.estimatedCostReplies') = json_extract(data, '$.totals.replies')
-              THEN 1 END) AS priced_n,
-            SUM(CASE WHEN outcome IS NOT NULL
-              AND json_extract(data, '$.totals.replies') > 0
-              AND json_extract(data, '$.totals.measuredReplies') = json_extract(data, '$.totals.replies')
-              AND json_extract(data, '$.totals.estimatedCostReplies') = json_extract(data, '$.totals.replies')
-              THEN COALESCE(json_extract(data, '$.totals.estimatedCost'), 0) ELSE 0 END) AS usd
-          FROM execution_usage
-          WHERE +app_id = ${sqlApp}
-            AND started_at >= ${NOW_SQL} - ${WEEK_MS} AND started_at < ${NOW_SQL}
+            COUNT(CASE WHEN is_priced = 1 THEN 1 END) AS priced_n,
+            SUM(CASE WHEN is_priced = 1 THEN est_cost ELSE 0 END) AS usd
+          FROM usage_14d
+          WHERE started_at >= ${NOW_SQL} - ${WEEK_MS}
         ),
         usage_attempts AS MATERIALIZED (
           SELECT DISTINCT attempt_id
-          FROM execution_usage
-          WHERE +app_id = ${sqlApp}
-            AND started_at >= ${NOW_SQL} - ${2 * WEEK_MS} AND started_at < ${NOW_SQL}
-            AND attempt_id IS NOT NULL AND attempt_id != ''
+          FROM usage_14d
+          WHERE attempt_id IS NOT NULL AND attempt_id != ''
+        ),
+        missing_att AS MATERIALIZED (
+          SELECT
+            a.attempt_id,
+            COALESCE(json_extract(a.attempt_json, '$.sessionId'), '') AS session_id
+          FROM app_task_attempts a
+          LEFT JOIN usage_attempts ua ON ua.attempt_id = a.attempt_id
+          WHERE a.app_id = ${sqlApp}
+            AND a.started_at >= ${NOW_SQL} - ${WEEK_MS} AND a.started_at < ${NOW_SQL}
+            AND COALESCE(json_extract(a.attempt_json, '$.handler'), '') NOT LIKE 'workflow:%'
+            AND ua.attempt_id IS NULL
         ),
         unpriced_att AS (
           SELECT COUNT(*) AS n
-          FROM app_task_attempts a
-          LEFT JOIN usage_attempts ua ON ua.attempt_id = a.attempt_id
-          WHERE +a.app_id = ${sqlApp}
-            AND a.started_at >= ${NOW_SQL} - ${WEEK_MS} AND a.started_at < ${NOW_SQL}
-            AND ua.attempt_id IS NULL
-            AND COALESCE(json_extract(a.attempt_json, '$.handler'), '') NOT LIKE 'workflow:%'
-            AND NOT EXISTS (
-              SELECT 1 FROM execution_usage eu
-              WHERE eu.session_id = COALESCE(json_extract(a.attempt_json, '$.sessionId'), '')
-                AND eu.app_id = a.app_id
-            )
+          FROM missing_att m
+          WHERE NOT EXISTS (
+            SELECT 1 FROM execution_usage eu
+            WHERE eu.session_id = m.session_id
+              AND eu.app_id = ${sqlApp}
+          )
         ),
         outc AS (
           SELECT
