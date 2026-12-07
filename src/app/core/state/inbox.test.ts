@@ -227,6 +227,38 @@ describe("request-to-Task state operation", () => {
     })).toThrow("does not exist");
   });
 
+  it.each(["create-if-absent", "desired", "existing"] as const)(
+    "rejects surrounding-whitespace IDs for %s on first use, follow-up and replay",
+    (kind) => {
+      const { db, config, input } = fixture();
+      const taskId = " shared/delivery ";
+      const intent = { id: taskId, parentId: "project", outcome: "Shared work", acceptance: ["Delivered"] };
+      const attachment = kind === "existing" ? { kind, taskId } : { kind, intent };
+      const rejected = { ...input, attachment };
+      expect(() => admitTaskInput(config, rejected)).toThrow("Task id must not have surrounding whitespace");
+      expect(config.resourceStore.readTask(taskId)).toBeNull();
+      expect(config.resourceStore.readTask(taskId.trim())).toBeNull();
+      expect(getAppInboxItem(db, input.inboxInputId)?.waitingOn).toBeUndefined();
+
+      // A valid trimmed sibling must not turn a malformed ID into an attachment,
+      // even when the input identity already has an admission to that sibling.
+      const sibling = {
+        ...input, attachment: { kind: "create-if-absent" as const, intent: { ...intent, id: taskId.trim() } },
+      };
+      admitTaskInput(config, sibling);
+      const retained = config.resourceStore.readTaskContext({ taskIds: [taskId.trim()] });
+      expect(() => admitTaskInput(config, {
+        ...rejected, inboxInputId: undefined, idempotencyKey: "fresh-follow-up",
+      })).toThrow("Task id must not have surrounding whitespace");
+      expect(() => admitTaskInput(config, rejected)).toThrow("Task id must not have surrounding whitespace");
+      expect(admitTaskInput(config, sibling)).toMatchObject({ taskId: taskId.trim(), generation: 1, changed: false });
+      expect(config.resourceStore.readTaskContext({ taskIds: [taskId.trim()] })).toEqual(retained);
+      expect(config.resourceStore.readTask(taskId)).toBeNull();
+      expect(config.resourceStore.readTaskContext({ taskIds: [], admissionIds: ["fresh-follow-up"] })
+        .appTaskAdmissions?.["fresh-follow-up"]).toBeUndefined();
+    },
+  );
+
   it("replays a lost reply without duplicating input and rejects changed desired work", () => {
     const { config, input } = fixture();
     let authorized = 0;

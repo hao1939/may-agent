@@ -44,6 +44,8 @@ export type TaskInputAdmission = {
 export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission): AppTaskObservationResult {
   return stateTransaction(config.resourceStore.db, () => {
     input.authorize?.();
+    const taskId = input.attachment.kind === "existing" ? input.attachment.taskId : input.attachment.intent.id;
+    if (taskId !== taskId.trim()) throw new AppTaskAdmissionError("Task id must not have surrounding whitespace");
     const db = config.resourceStore.db;
     const item = input.inboxInputId ? getAppInboxItem(db, input.inboxInputId) : null;
     if (input.inboxInputId) {
@@ -62,8 +64,7 @@ export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission
       if (item.waitingOn?.kind === "task") {
         const task = config.resourceStore.readTask(item.waitingOn.id);
         if (!task) throw new Error(`Attached Task ${item.waitingOn.id} is missing`);
-        const target = input.attachment.kind === "existing" ? input.attachment.taskId : input.attachment.intent.id;
-        if (target !== item.waitingOn.id) throw new Error("Cannot remap an admitted input to different work");
+        if (taskId !== item.waitingOn.id) throw new Error("Cannot remap an admitted input to different work");
         return admitAuthorizedTaskInput(config, {
           ...input,
           idempotencyKey: item.taskAdmissionKey ?? input.idempotencyKey,
@@ -75,13 +76,11 @@ export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission
         (item.lease && item.lease.expiresAt > (input.now ?? Date.now()))
       )
         throw new Error("Input is already owned or completed");
-      const taskId = input.attachment.kind === "existing" ? input.attachment.taskId : input.attachment.intent.id;
       if (item.targetTaskId && item.targetTaskId !== taskId) throw new Error("Cannot replace an exact Task target");
     }
     // A released Host could commit the Task before saving its input link.
     // Reuse that exact admission during the offline upgrade/restart boundary.
     if (item) {
-      const taskId = input.attachment.kind === "existing" ? input.attachment.taskId : input.attachment.intent.id;
       const keys = [input.idempotencyKey, `task:${item.id}:desired:${taskId}`, `task:${item.id}:existing:${taskId}`];
       const admissions = config.resourceStore.readTaskContext({ taskIds: [], admissionIds: keys }).appTaskAdmissions;
       input = { ...input, idempotencyKey: keys.find((key) => admissions?.[key]) ?? input.idempotencyKey };
