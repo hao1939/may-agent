@@ -878,7 +878,7 @@ describe("common Task lifecycle", () => {
       facts: ["ci:pending"],
       conditions: [
         {
-          id: "ci",
+          id: "observer:ci",
           type: "github.workflow.completed",
           subject: "pipeline-run:123",
           expected: "success",
@@ -913,8 +913,9 @@ describe("common Task lifecycle", () => {
     const tree = f.config.resourceStore.readTaskContext({ taskIds: ["conversation", "observer"] });
     expect(tree.resources?.conversation?.status.phase).toBe("waiting");
     expect(tree.resources?.conversation?.status.conditionIds).toEqual(["review"]);
-    expect(tree.resources?.observer?.status.conditionIds).toEqual(["ci"]);
-    expect(tree.conditions?.ci).toBeDefined();
+    expect(tree.resources?.observer?.status.conditionIds).toEqual(["observer:ci"]);
+    expect(tree.conditions?.ci).toBeUndefined();
+    expect(tree.conditions?.["observer:ci"]).toBeDefined();
     expect(tree.conditions?.review).toBeDefined();
   });
 

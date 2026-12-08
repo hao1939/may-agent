@@ -246,8 +246,13 @@ function isResourceObservationCondition(condition: AppTaskCondition): boolean {
     expected.source.startsWith("app:") && expected.source.includes(":observer:");
 }
 
-function matchesTerminalResourceRoute(condition: AppTaskCondition, event: Record<string, unknown>): boolean {
-  if (!isTerminalResourceEvent(event) || !isResourceObservationCondition(condition)) return false;
+export function matchesResourceObserverScope(
+  condition: AppTaskCondition,
+  event: Record<string, unknown>,
+): boolean {
+  if (condition.spec.type !== event.type || !isResourceObservationCondition(condition)) return false;
+  const subject = typedSubject(condition.spec.subject);
+  if (!subject || String(eventField(event, ...fieldAliases(subject.field)) ?? "") !== subject.value) return false;
   const expected = condition.spec.expected as Record<string, unknown>;
   const correlation = Object.fromEntries(
     ["source", "timestamp"]
@@ -255,6 +260,10 @@ function matchesTerminalResourceRoute(condition: AppTaskCondition, event: Record
       .map((field) => [field, expected[field]]),
   );
   return matchesExpectedRecord(correlation, event);
+}
+
+function matchesTerminalResourceRoute(condition: AppTaskCondition, event: Record<string, unknown>): boolean {
+  return isTerminalResourceEvent(event) && matchesResourceObserverScope(condition, event);
 }
 
 function matches(condition: AppTaskCondition, event: Record<string, unknown>, includeTerminalRoute = true): boolean {
@@ -411,12 +420,14 @@ function applyConditionEvent(
   allowedTaskIds?: ReadonlySet<string>,
   changedConditionIds?: Set<string>,
   store?: AppTaskResourceStore,
+  blockedConditionIds?: ReadonlySet<string>,
 ): boolean {
   const now = new Date().toISOString();
   let changed = false;
   const eventWakes = new Map<string, AppTaskConditionWake>();
 
   for (const [id, condition] of Object.entries(tree.conditions ?? {})) {
+    if (blockedConditionIds?.has(id)) continue;
     if (!isCondition(condition)) continue;
     const report = isAppInputReport(condition, event);
     const predicateMatched = report
@@ -594,12 +605,14 @@ export function matchingAppTaskConditionTaskIds(
   config: AppTaskContext,
   event: Record<string, unknown>,
   allowedTaskIds?: Iterable<string>,
+  blockedConditionIds?: ReadonlySet<string>,
 ): string[] {
   const allowed = allowedTaskIds ? new Set(allowedTaskIds) : undefined;
   const eventType = typeof event.type === "string" ? event.type : "";
   const routes = config.resourceStore.readConditionRoutes(eventType, allowed);
   const matched = new Set<string>();
   for (const { condition, taskIds } of routes ?? []) {
+    if (blockedConditionIds?.has(condition.metadata.id)) continue;
     if (!matchesAppTaskCondition(condition, event, config.resourceStore)) continue;
     for (const taskId of taskIds) {
       if (allowed && !allowed.has(taskId)) continue;
@@ -621,6 +634,7 @@ export function trackAppTaskConditionEventForTasks(
   config: AppTaskContext,
   event: Record<string, unknown>,
   taskIds: Iterable<string>,
+  blockedConditionIds?: ReadonlySet<string>,
 ): AppTaskConditionWake[] {
   const allowed = new Set(taskIds);
   if (allowed.size === 0) return [];
@@ -636,15 +650,17 @@ export function trackAppTaskConditionEventForTasks(
       continue;
     // Consuming a wake does not erase evidence for a newly declared wait.
     // The current Condition must still need and match this observation.
-    const provesOpenCondition = tree.resources?.[taskId]?.status.conditionIds?.some((id) =>
-      matchesAppTaskCondition(tree.conditions?.[id], event, config.resourceStore),
+    const provesOpenCondition = tree.resources?.[taskId]?.status.conditionIds?.some(
+      (id) =>
+        !blockedConditionIds?.has(id) &&
+        matchesAppTaskCondition(tree.conditions?.[id], event, config.resourceStore),
     );
     if (!provesOpenCondition) allowed.delete(taskId);
   }
   if (allowed.size === 0) return [];
   const wakes = new Map<string, AppTaskConditionWake>();
   const changedConditionIds = new Set<string>();
-  if (applyConditionEvent(tree, event, wakes, allowed, changedConditionIds, config.resourceStore)) {
+  if (applyConditionEvent(tree, event, wakes, allowed, changedConditionIds, config.resourceStore, blockedConditionIds)) {
     saveConditionMutation(config, tree, wakes, changedConditionIds);
   }
   return [...wakes.values()];
