@@ -394,105 +394,107 @@ test("Condition recovery rechecks eligibility under the write lock when concurre
   }
 });
 
-test("Condition recovery fences stale continuous app.dependency.updated feedback while allowing its own sequential writes", () => {
-  const f = recoveryFixture();
-  const setupDelegatedFeedback = (
-    callerId: string,
-    workerId: string,
-    admissionKey: string,
-    includeFailure: boolean,
-  ) => {
-    const { item } = createAppInboxItem(f.db, {
-      appId: "sample",
+function setupDelegatedFeedback(
+  f: ReturnType<typeof recoveryFixture>,
+  callerId: string,
+  workerId: string,
+  admissionKey: string,
+  includeFailure: boolean,
+) {
+  const { item } = createAppInboxItem(f.db, {
+    appId: "sample",
+    source: { kind: "app", id: "sample" },
+    input: { kind: "goal", data: { title: workerId } },
+    idempotencyKey: admissionKey,
+    now: 2000,
+  });
+  observeAppTaskIntent(f.config, {
+    appAgent: "sample-owner",
+    intent: {
+      id: workerId,
+      parentId: "operations",
+      outcome: "Run delegated work",
+      acceptance: ["Delegated work finished"],
+    },
+  });
+  admitTaskInput(f.config, {
+    appId: "sample",
+    attachment: { kind: "existing", taskId: workerId },
+    idempotencyKey: admissionKey,
+    inputContext: {
+      id: item.id,
       source: { kind: "app", id: "sample" },
       input: { kind: "goal", data: { title: workerId } },
-      idempotencyKey: admissionKey,
-      now: 2000,
-    });
-    observeAppTaskIntent(f.config, {
-      appAgent: "sample-owner",
-      intent: {
-        id: workerId,
-        parentId: "operations",
-        outcome: "Run delegated work",
-        acceptance: ["Delegated work finished"],
-      },
-    });
-    admitTaskInput(f.config, {
-      appId: "sample",
-      attachment: { kind: "existing", taskId: workerId },
-      idempotencyKey: admissionKey,
-      inputContext: {
-        id: item.id,
-        source: { kind: "app", id: "sample" },
-        input: { kind: "goal", data: { title: workerId } },
-      },
-    });
-    linkTaskInput(f.db, item.id, workerId, admissionKey, 2000);
+    },
+  });
+  linkTaskInput(f.db, item.id, workerId, admissionKey, 2000);
 
-    const progressClaim = claimObservedAppTask(f.config, {
+  const progressClaim = claimObservedAppTask(f.config, {
+    taskId: workerId,
+    appAgent: "sample-owner",
+    handler: "agent",
+  });
+  if (progressClaim.kind !== "claimed") throw new Error(`Expected claim, got ${progressClaim.kind}`);
+  deferAppTask(f.config, progressClaim, {
+    disposition: "waiting",
+    continue: true,
+    report: true,
+    summary: `${workerId} saved progress v1`,
+    facts: ["progress:v1"],
+  });
+
+  if (includeFailure) {
+    const failureClaim = claimObservedAppTask(f.config, {
       taskId: workerId,
       appAgent: "sample-owner",
       handler: "agent",
     });
-    if (progressClaim.kind !== "claimed") throw new Error(`Expected claim, got ${progressClaim.kind}`);
-    deferAppTask(f.config, progressClaim, {
-      disposition: "waiting",
-      continue: true,
-      report: true,
-      summary: `${workerId} saved progress v1`,
-      facts: ["progress:v1"],
+    if (failureClaim.kind !== "claimed") throw new Error(`Expected claim, got ${failureClaim.kind}`);
+    reportAppTaskFailure(f.config, failureClaim, {
+      summary: `${workerId} saved failure v2`,
+      facts: ["failure:v2"],
     });
+  }
 
-    if (includeFailure) {
-      const failureClaim = claimObservedAppTask(f.config, {
-        taskId: workerId,
-        appAgent: "sample-owner",
-        handler: "agent",
-      });
-      if (failureClaim.kind !== "claimed") throw new Error(`Expected claim, got ${failureClaim.kind}`);
-      reportAppTaskFailure(f.config, failureClaim, {
-        summary: `${workerId} saved failure v2`,
-        facts: ["failure:v2"],
-      });
-    }
-
-    observeAppTaskIntent(f.config, {
-      appAgent: "sample-owner",
-      intent: {
-        id: callerId,
-        parentId: "operations",
-        outcome: "Track delegated progress",
-        acceptance: ["Progress observed"],
+  observeAppTaskIntent(f.config, {
+    appAgent: "sample-owner",
+    intent: {
+      id: callerId,
+      parentId: "operations",
+      outcome: "Track delegated progress",
+      acceptance: ["Progress observed"],
+    },
+  });
+  const callerClaim = claimObservedAppTask(f.config, {
+    taskId: callerId,
+    appAgent: "sample-owner",
+    handler: "agent",
+  });
+  if (callerClaim.kind !== "claimed") throw new Error(`Expected claim, got ${callerClaim.kind}`);
+  deferAppTask(f.config, callerClaim, {
+    disposition: "waiting",
+    summary: "Watch delegated feedback",
+    conditions: [
+      {
+        id: `app-request:${item.id}`,
+        type: "app.dependency.updated",
+        subject: `id:${item.id}`,
+        expected: { kind: "app" },
+        owner: "app:sample",
+        mode: "continuous",
       },
-    });
-    const callerClaim = claimObservedAppTask(f.config, {
-      taskId: callerId,
-      appAgent: "sample-owner",
-      handler: "agent",
-    });
-    if (callerClaim.kind !== "claimed") throw new Error(`Expected claim, got ${callerClaim.kind}`);
-    deferAppTask(f.config, callerClaim, {
-      disposition: "waiting",
-      summary: "Watch delegated feedback",
-      conditions: [
-        {
-          id: `app-request:${item.id}`,
-          type: "app.dependency.updated",
-          subject: `id:${item.id}`,
-          expected: { kind: "app" },
-          owner: "app:sample",
-          mode: "continuous",
-        },
-      ],
-    });
-    return item;
-  };
+    ],
+  });
+  return item;
+}
+
+test("Condition recovery fences stale continuous app.dependency.updated feedback while allowing its own sequential writes", () => {
+  const f = recoveryFixture();
 
   // 1. Concurrent live delivery races with feedback recovery for caller-raced.
-  const racedItem = setupDelegatedFeedback("caller-raced", "worker-raced", "ask:raced", false);
+  const racedItem = setupDelegatedFeedback(f, "caller-raced", "worker-raced", "ask:raced", false);
   // 2. Recovery itself writes two sequential reports for caller-multi without live interference.
-  setupDelegatedFeedback("caller-multi", "worker-multi", "ask:multi", true);
+  setupDelegatedFeedback(f, "caller-multi", "worker-multi", "ask:multi", true);
   f.reopen();
 
   const writer = openDatabase(join(f.root, "state", "may.db"));
@@ -574,88 +576,7 @@ test("Condition recovery fences stale continuous app.dependency.updated feedback
 
 test("Condition recovery applies a later matching journal event after its own saved-feedback writes without duplicate delivery", () => {
   const f = recoveryFixture();
-  const { item } = createAppInboxItem(f.db, {
-    appId: "sample",
-    source: { kind: "app", id: "sample" },
-    input: { kind: "goal", data: { title: "worker-journal-chain" } },
-    idempotencyKey: "ask:journal-chain",
-    now: 2000,
-  });
-  observeAppTaskIntent(f.config, {
-    appAgent: "sample-owner",
-    intent: {
-      id: "worker-journal-chain",
-      parentId: "operations",
-      outcome: "Run delegated work",
-      acceptance: ["Delegated work finished"],
-    },
-  });
-  admitTaskInput(f.config, {
-    appId: "sample",
-    attachment: { kind: "existing", taskId: "worker-journal-chain" },
-    idempotencyKey: "ask:journal-chain",
-    inputContext: {
-      id: item.id,
-      source: { kind: "app", id: "sample" },
-      input: { kind: "goal", data: { title: "worker-journal-chain" } },
-    },
-  });
-  linkTaskInput(f.db, item.id, "worker-journal-chain", "ask:journal-chain", 2000);
-
-  const progressClaim = claimObservedAppTask(f.config, {
-    taskId: "worker-journal-chain",
-    appAgent: "sample-owner",
-    handler: "agent",
-  });
-  if (progressClaim.kind !== "claimed") throw new Error(`Expected claim, got ${progressClaim.kind}`);
-  deferAppTask(f.config, progressClaim, {
-    disposition: "waiting",
-    continue: true,
-    report: true,
-    summary: "worker-journal-chain saved progress v1",
-    facts: ["progress:v1"],
-  });
-
-  const failureClaim = claimObservedAppTask(f.config, {
-    taskId: "worker-journal-chain",
-    appAgent: "sample-owner",
-    handler: "agent",
-  });
-  if (failureClaim.kind !== "claimed") throw new Error(`Expected claim, got ${failureClaim.kind}`);
-  reportAppTaskFailure(f.config, failureClaim, {
-    summary: "worker-journal-chain saved failure v2",
-    facts: ["failure:v2"],
-  });
-
-  observeAppTaskIntent(f.config, {
-    appAgent: "sample-owner",
-    intent: {
-      id: "caller-journal-chain",
-      parentId: "operations",
-      outcome: "Track delegated progress",
-      acceptance: ["Latest journal feedback observed"],
-    },
-  });
-  const callerClaim = claimObservedAppTask(f.config, {
-    taskId: "caller-journal-chain",
-    appAgent: "sample-owner",
-    handler: "agent",
-  });
-  if (callerClaim.kind !== "claimed") throw new Error(`Expected claim, got ${callerClaim.kind}`);
-  deferAppTask(f.config, callerClaim, {
-    disposition: "waiting",
-    summary: "Watch delegated feedback",
-    conditions: [
-      {
-        id: `app-request:${item.id}`,
-        type: "app.dependency.updated",
-        subject: `id:${item.id}`,
-        expected: { kind: "app" },
-        owner: "app:sample",
-        mode: "continuous",
-      },
-    ],
-  });
+  const item = setupDelegatedFeedback(f, "caller-journal-chain", "worker-journal-chain", "ask:journal-chain", true);
 
   // Persist a distinct later matching journal event (revision 3) alongside the
   // saved feedback reports (revisions 1 and 2).
