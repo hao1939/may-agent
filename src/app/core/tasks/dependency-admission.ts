@@ -492,22 +492,83 @@ export function recoverTaskConditions(
     for (const { condition, taskIds } of feedbackRoutes) {
       if (conditionIds && !conditionIds.includes(condition.metadata.id)) continue;
       if (!condition.spec.subject.startsWith("id:")) continue;
-      const item = getAppInboxItem(db, condition.spec.subject.slice(3));
+      const itemId = condition.spec.subject.slice(3);
+      const item = getAppInboxItem(db, itemId);
       if (!item || item.source.kind !== "app" || item.source.id !== descriptor.id) continue;
       const source = AppTaskResourceStore.activeFromDb(db, item.appId);
       const reports = item.taskAdmissionKey && item.waitingOn?.kind === "task" && source && !source.isCancelled(item.waitingOn.id)
         ? (["progress", "failure"] as const).flatMap((kind) => {
             const report = readAppTaskAdmissionOutcome({ resourceStore: source }, item.waitingOn!.id, item.taskAdmissionKey!, kind);
-            return report ? [report] : [];
-          }).sort((a, b) => (a.reportRevision ?? 1) - (b.reportRevision ?? 1))
+            return report ? [{ kind, report }] : [];
+          }).sort((a, b) => (a.report.reportRevision ?? 1) - (b.report.reportRevision ?? 1))
         : [];
-      const feedbackEvents = reports.map((report) => appInputFeedbackEvent(item, report, "blocked")!);
-      if (item.status === "done" && item.result) feedbackEvents.push(appInputFeedbackEvent(item, item.result, "done")!);
+      const feedbackCandidates: Array<
+        | {
+            kind: "progress" | "failure";
+            report: (typeof reports)[number]["report"];
+            event: NonNullable<ReturnType<typeof appInputFeedbackEvent>>;
+          }
+        | {
+            kind: "done";
+            event: NonNullable<ReturnType<typeof appInputFeedbackEvent>>;
+          }
+      > = reports.map(({ kind, report }) => ({ kind, report, event: appInputFeedbackEvent(item, report, "blocked")! }));
+      if (item.status === "done" && item.result) {
+        feedbackCandidates.push({ kind: "done", event: appInputFeedbackEvent(item, item.result, "done")! });
+      }
       const candidateTaskIds = taskIds.filter((id) => allowed.has(id));
       if (candidateTaskIds.length === 0) continue;
-      for (const event of feedbackEvents) {
+      for (const candidate of feedbackCandidates) {
+        const { event } = candidate;
         if (!matchesAppTaskCondition(condition, event, config.resourceStore)) continue;
         const wakes = stateTransaction(config.resourceStore.db, () => {
+          const txDb = config.resourceStore.db;
+          const currentItem = getAppInboxItem(txDb, itemId);
+          if (
+            !currentItem ||
+            currentItem.source.kind !== "app" ||
+            currentItem.source.id !== descriptor.id ||
+            currentItem.appId !== item.appId ||
+            !isDeepStrictEqual(currentItem.waitingOn, item.waitingOn)
+          ) {
+            return [];
+          }
+          if (candidate.kind === "done") {
+            if (
+              currentItem.status !== "done" ||
+              !currentItem.result ||
+              !isDeepStrictEqual(currentItem.result, item.result)
+            ) {
+              return [];
+            }
+          } else {
+            if (
+              !currentItem.taskAdmissionKey ||
+              currentItem.taskAdmissionKey !== item.taskAdmissionKey ||
+              currentItem.waitingOn?.kind !== "task" ||
+              currentItem.waitingOn.id !== item.waitingOn?.id
+            ) {
+              return [];
+            }
+            const currentSource = AppTaskResourceStore.activeFromDb(txDb, currentItem.appId);
+            if (!currentSource || currentSource.isCancelled(currentItem.waitingOn.id)) {
+              return [];
+            }
+            const currentReport = readAppTaskAdmissionOutcome(
+              { resourceStore: currentSource },
+              currentItem.waitingOn.id,
+              currentItem.taskAdmissionKey,
+              candidate.kind,
+            );
+            if (
+              !currentReport ||
+              currentReport.attemptId !== candidate.report.attemptId ||
+              currentReport.generation !== candidate.report.generation ||
+              currentReport.reportRevision !== candidate.report.reportRevision
+            ) {
+              return [];
+            }
+          }
           const currentRoutes = config.resourceStore.readConditionRoutes("app.dependency.updated", candidateTaskIds);
           const txBlockedConditionIds = blockedStaleContinuousConditionIds(
             currentRoutes,

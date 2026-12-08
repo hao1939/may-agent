@@ -14,6 +14,7 @@ import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import { admitTaskInput, linkTaskInput } from "../state/inbox.js";
 import { matchesAppTaskCondition, trackAppTaskConditionEventForTasks } from "./app-task-condition-tracker.js";
 import {
+  cancelAppTask,
   claimObservedAppTask,
   deferAppTask,
   observeAppTaskIntent,
@@ -632,4 +633,50 @@ test("Condition recovery applies a later matching journal event after its own sa
     triggerAfterRepeat?.events ?? (triggerAfterRepeat ? [{ event: triggerAfterRepeat.event }] : [])
   ).map((entry) => (entry.event.data as Record<string, unknown>)?.summary);
   expect(queuedAfterRepeat).toEqual(queuedSummaries);
+});
+
+test("Condition recovery skips saved feedback when the source worker Task is cancelled before replay takes the write lock", () => {
+  const f = recoveryFixture();
+  setupDelegatedFeedback(f, "caller-cancelled-worker", "worker-cancelled", "ask:cancelled-worker", false);
+  f.reopen();
+
+  const writer = openDatabase(join(f.root, "state", "may.db"));
+  writer.exec("PRAGMA busy_timeout = 0");
+  const writerStore = AppTaskResourceStore.activeFromDb(writer, "sample")!;
+  const writerConfig = { ...f.config, resourceStore: writerStore };
+  const exec = f.db.exec.bind(f.db);
+  let cancelledBeforeTx = 0;
+
+  const spy = spyOn(f.db, "exec").mockImplementation((sql) => {
+    if (sql.trim().toUpperCase() === "BEGIN IMMEDIATE" && cancelledBeforeTx === 0) {
+      const worker = writerStore.readTask("worker-cancelled")!;
+      const cancellation = cancelAppTask(writerConfig, {
+        appId: "sample",
+        taskId: "worker-cancelled",
+        reason: "Owner withdrew delegated worker before replay transaction",
+        expectedGeneration: worker.metadata.generation,
+        expectedResourceVersion: worker.metadata.resourceVersion,
+      });
+      expect(cancellation.applied).toBe(true);
+      expect(writerStore.isCancelled("worker-cancelled")).toBe(true);
+      cancelledBeforeTx += 1;
+    }
+    return exec(sql);
+  });
+
+  try {
+    expect(f.recover()).toEqual([]);
+    expect(cancelledBeforeTx).toBe(1);
+
+    const condition = f.config.resourceStore.readTaskConditions("caller-cancelled-worker")[0]!;
+    expect(condition.status.state).toBe("unknown");
+    expect(condition.status.observed).toBeUndefined();
+    const trigger = f.config.resourceStore.readTaskContext({ taskIds: ["caller-cancelled-worker"] }).taskTriggers?.[
+      "caller-cancelled-worker"
+    ];
+    expect(trigger).toBeUndefined();
+  } finally {
+    spy.mockRestore();
+    writer.close();
+  }
 });
