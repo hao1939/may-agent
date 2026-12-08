@@ -498,6 +498,7 @@ export function applyDbSchema(db: SqliteDb): void {
     // type-specific discovery objects after preserving their exact outstanding subset.
     db.exec("DROP TRIGGER IF EXISTS trg_events_referential_retention");
     db.exec("DROP TABLE IF EXISTS event_trace_links");
+    db.exec("DROP TABLE IF EXISTS resource_observations");
     db.exec("DROP TABLE IF EXISTS event_pair_runs");
     db.exec("DROP VIEW IF EXISTS event_direct_app_recovery_candidates");
     db.exec("DROP INDEX IF EXISTS idx_events_direct_app_recovery");

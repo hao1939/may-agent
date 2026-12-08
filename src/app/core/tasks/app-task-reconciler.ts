@@ -1,4 +1,5 @@
 import { currentProcessInstance, isProcessInstanceAlive } from "../../../lib/process-identity.js";
+import { isHumanActionOwner } from "./human-condition.js";
 import type { PendingTaskSettlement } from "./result.js";
 import { attemptSessionIds, pendingTaskWorkspaceConstraint } from "./app-task-state.js";
 import type { TaskWorkspaceConstraint } from "./workspace.js";
@@ -896,7 +897,6 @@ function unlinkExactTaskCondition(tree: TaskTree, taskId: string, conditionId: s
   touchResource(resource, {
     conditionIds: resource.status.conditionIds.filter((id) => id !== conditionId),
   });
-  // A shared Condition remains available to every other linked Task.
   pruneUnlinkedConditions(tree);
 }
 
@@ -947,8 +947,8 @@ function materializeWaitingConditions(
     const linkedToAnotherTask = Object.values(tree.resources ?? {}).some(
       (resource) => resource.metadata.id !== taskId && resource.status.conditionIds?.includes(id),
     );
-    if (current && !sameSpec && linkedToAnotherTask) {
-      throw new Error(`Condition ${id} is already linked to another task with a different specification`);
+    if (current && linkedToAnotherTask) {
+      throw new Error(`Condition ${id} is already linked to another task`);
     }
     // Changing when to consider progress does not invalidate the observed fact.
     const { progress: _oldInterest, ...oldObservationSpec } = savedSpec ?? {};
@@ -3681,6 +3681,9 @@ function validateConditions(
     const owner = requireNonEmptyString(condition.owner, `Handler result Condition ${identity} owner`);
     if (owner !== "human" && !/^[a-z][a-z0-9-]*:[^\s:]+$/.test(owner)) {
       throw new Error(`Handler result Condition ${identity} owner must be a canonical kind:identity`);
+    }
+    if (isHumanActionOwner(owner) && condition.mode === "continuous") {
+      throw new Error(`Handler result Condition ${identity} with human owner cannot use continuous mode`);
     }
   }
 }
