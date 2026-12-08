@@ -1,11 +1,15 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Condition } from "@may-agent/sdk/app";
 import { appTaskRuntimeTestSuite } from "../../../../test/fixtures/app-task-runtime.js";
+import { openDatabase } from "../../../lib/db.js";
 import { DbWriter } from "../../../lib/db-writer.js";
 import { closeDb, getDb } from "../../../lib/db/connection.js";
 import { EVENT_ROW_ID } from "../events/bus.js";
+import { createAppEventAdmissionPlan, getAppEventAdmissionPlan } from "../state/app-event-admission-store.js";
+import { createAppInboxItem, reuseAppInboxSubmission } from "../state/app-inbox-store.js";
+import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import { matchesAppTaskCondition, trackAppTaskConditionEventForTasks } from "./app-task-condition-tracker.js";
 import { claimObservedAppTask, deferAppTask, observeAppTaskIntent } from "./app-task-reconciler.js";
 import { recoverTaskConditions } from "./dependency-admission.js";
@@ -191,4 +195,191 @@ test("Condition recovery retains the known publication time of pre-envelope hist
     timestamp: 3000,
     data: event.data,
   });
+});
+
+test("Condition recovery leaves the WAL writer slot free for Inbox admission writes during journal scan and hydration", () => {
+  const f = recoveryFixture();
+  const proof = "Artifact body hydrated during recovery. ".repeat(1000);
+  f.wait("work", { ...fresh, proof });
+  setSystemTime(new Date(3000));
+  const event = f.publish(2500, { proof });
+  const eventId = Number(event[EVENT_ROW_ID]);
+  expect(f.db.prepare("SELECT body_ref FROM events WHERE id = ?").get(eventId)?.body_ref).toBeString();
+  f.reopen();
+
+  const writer = openDatabase(join(f.root, "state", "may.db"));
+  writer.exec("PRAGMA busy_timeout = 0");
+  const prepare = f.db.prepare.bind(f.db);
+  let scanPausedWrites = 0;
+  let hydrationPausedWrites = 0;
+  let inboxItemId = "";
+
+  const spy = spyOn(f.db, "prepare").mockImplementation((sql) => {
+    const statement = prepare(sql);
+    if (sql.includes("FROM events") && sql.includes("ORDER BY id DESC") && sql.includes("LIMIT 2000")) {
+      return {
+        ...statement,
+        all: (...params: unknown[]) => {
+          const rows = statement.all(...params);
+          // Pause mid-scan: a second connection with busy_timeout=0 must be able
+          // to take BEGIN IMMEDIATE for an App event admission plan write.
+          createAppEventAdmissionPlan(writer, {
+            eventId,
+            registrySnapshotId: "boot:1",
+            registryGeneration: 1,
+            now: 3100,
+            routes: [
+              {
+                appId: "sample",
+                kind: "inbox",
+                routeId: "concurrent-admission",
+                input: { kind: "goal", data: { title: "concurrent" } },
+                conditionTaskIds: [],
+              },
+            ],
+          });
+          scanPausedWrites += 1;
+          return rows;
+        },
+      };
+    }
+    if (sql.includes("SELECT event_type, source, owner, data, envelope_json, body_ref")) {
+      return {
+        ...statement,
+        get: (...params: unknown[]) => {
+          const row = statement.get(...params);
+          // Pause mid-hydration: a second connection with busy_timeout=0 must be
+          // able to write and correlate an App inbox item while payloads hydrate.
+          const created = createAppInboxItem(writer, {
+            appId: "sample",
+            source: { kind: "app", id: "caller" },
+            input: { kind: "goal", data: { title: "during-hydration" } },
+            idempotencyKey: "concurrent-hydration-write",
+            now: 3200,
+          });
+          inboxItemId = created.item.id;
+          const linked = reuseAppInboxSubmission(writer, {
+            appId: "sample",
+            source: { kind: "app", id: "caller" },
+            input: { kind: "goal", data: { title: "during-hydration" } },
+            idempotencyKey: "concurrent-hydration-write",
+            originEventId: eventId,
+            now: 3250,
+          });
+          expect(linked?.item.originEventId).toBe(eventId);
+          hydrationPausedWrites += 1;
+          return row;
+        },
+      };
+    }
+    return statement;
+  });
+
+  try {
+    expect(f.recover()).toEqual(["work"]);
+    expect(scanPausedWrites).toBe(1);
+    expect(hydrationPausedWrites).toBe(1);
+    expect(getAppEventAdmissionPlan(writer, eventId)?.commands[0]?.routeId).toBe("concurrent-admission");
+    expect(writer.prepare("SELECT origin_event_id FROM app_inbox_items WHERE id = ?").get(inboxItemId)).toEqual({
+      origin_event_id: eventId,
+    });
+    expect(f.config.resourceStore.readTaskConditions("work")[0]?.status.state).toBe("true");
+  } finally {
+    spy.mockRestore();
+    writer.close();
+  }
+});
+
+test("Condition recovery rechecks eligibility under the write lock when concurrent live delivery advances a Condition", () => {
+  const f = recoveryFixture();
+  // 1. One-shot Condition satisfied concurrently while scan is paused.
+  f.wait("oneshot", fresh);
+  // 2. Continuous Condition updated concurrently with a newer snapshot while scan is paused.
+  observeAppTaskIntent(f.config, {
+    appAgent: "sample-owner",
+    intent: {
+      id: "continuous-work",
+      parentId: "operations",
+      outcome: "Track latest continuous state",
+      acceptance: ["Latest state observed"],
+    },
+  });
+  const continuousClaim = claimObservedAppTask(f.config, {
+    taskId: "continuous-work",
+    appAgent: "sample-owner",
+    handler: "agent",
+  });
+  if (continuousClaim.kind !== "claimed") throw new Error(`Expected claim, got ${continuousClaim.kind}`);
+  deferAppTask(f.config, continuousClaim, {
+    disposition: "waiting",
+    summary: "Watch continuous resource",
+    conditions: [
+      {
+        id: "continuous-work:state",
+        type: "sample.observed",
+        subject: "resource:sample",
+        expected: { source, state: "ready" },
+        owner: "app:sample",
+        mode: "continuous",
+      },
+    ],
+  });
+
+  setSystemTime(new Date(3000));
+  const scanned = f.publish(2500, { fingerprint: "fp-old" });
+  const scannedId = Number(scanned[EVENT_ROW_ID]);
+  f.reopen();
+
+  const writer = openDatabase(join(f.root, "state", "may.db"));
+  writer.exec("PRAGMA busy_timeout = 0");
+  const writerStore = AppTaskResourceStore.activeFromDb(writer, "sample")!;
+  const writerConfig = { ...f.config, resourceStore: writerStore };
+  const prepare = f.db.prepare.bind(f.db);
+  let concurrentUpdates = 0;
+
+  const spy = spyOn(f.db, "prepare").mockImplementation((sql) => {
+    const statement = prepare(sql);
+    if (sql.includes("FROM events") && sql.includes("ORDER BY id DESC") && sql.includes("LIMIT 2000")) {
+      return {
+        ...statement,
+        all: (...params: unknown[]) => {
+          const rows = statement.all(...params);
+          // Deliver a newer live event on the second connection while the
+          // recovery scan is paused between unlocked read and mutation.
+          const liveEvent = {
+            type: "sample.observed",
+            source,
+            owner: "app:sample",
+            timestamp: 2600,
+            eventId: scannedId + 100,
+            data: { resource: "sample", state: "ready", fingerprint: "fp-newer" },
+          };
+          expect(
+            trackAppTaskConditionEventForTasks(writerConfig, liveEvent, ["oneshot", "continuous-work"]),
+          ).toHaveLength(2);
+          concurrentUpdates += 1;
+          return rows;
+        },
+      };
+    }
+    return statement;
+  });
+
+  try {
+    // Rechecking inside the mutation transaction must skip both Tasks because
+    // the one-shot Condition is now satisfied and the continuous Condition
+    // already advanced past the pre-scan snapshot.
+    expect(f.recover()).toEqual([]);
+    expect(concurrentUpdates).toBe(1);
+    expect(f.config.resourceStore.readTaskConditions("oneshot")[0]?.status.state).toBe("true");
+    const continuousCond = f.config.resourceStore.readTaskConditions("continuous-work")[0]!;
+    expect(continuousCond.status.deliveredFingerprints?.["continuous-work"]).toBe("fp-newer:0");
+    expect(
+      (f.config.resourceStore.readTaskContext({ taskIds: ["continuous-work"] }).taskTriggers?.["continuous-work"]?.event
+        .data as Record<string, unknown>)?.fingerprint,
+    ).toBe("fp-newer");
+  } finally {
+    spy.mockRestore();
+    writer.close();
+  }
 });
