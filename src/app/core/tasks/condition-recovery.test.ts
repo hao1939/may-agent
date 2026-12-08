@@ -70,6 +70,9 @@ function recoveryFixture() {
         data: { resource: "sample", state: "ready", ...data },
       });
     },
+    emitEvent(event: Parameters<typeof bus.emit>[0]) {
+      return bus.emit(event);
+    },
     recover() {
       const descriptor: AppTaskRuntimeDescriptor = {
         id: "sample",
@@ -567,4 +570,145 @@ test("Condition recovery fences stale continuous app.dependency.updated feedback
     spy.mockRestore();
     writer.close();
   }
+});
+
+test("Condition recovery applies a later matching journal event after its own saved-feedback writes without duplicate delivery", () => {
+  const f = recoveryFixture();
+  const { item } = createAppInboxItem(f.db, {
+    appId: "sample",
+    source: { kind: "app", id: "sample" },
+    input: { kind: "goal", data: { title: "worker-journal-chain" } },
+    idempotencyKey: "ask:journal-chain",
+    now: 2000,
+  });
+  observeAppTaskIntent(f.config, {
+    appAgent: "sample-owner",
+    intent: {
+      id: "worker-journal-chain",
+      parentId: "operations",
+      outcome: "Run delegated work",
+      acceptance: ["Delegated work finished"],
+    },
+  });
+  admitTaskInput(f.config, {
+    appId: "sample",
+    attachment: { kind: "existing", taskId: "worker-journal-chain" },
+    idempotencyKey: "ask:journal-chain",
+    inputContext: {
+      id: item.id,
+      source: { kind: "app", id: "sample" },
+      input: { kind: "goal", data: { title: "worker-journal-chain" } },
+    },
+  });
+  linkTaskInput(f.db, item.id, "worker-journal-chain", "ask:journal-chain", 2000);
+
+  const progressClaim = claimObservedAppTask(f.config, {
+    taskId: "worker-journal-chain",
+    appAgent: "sample-owner",
+    handler: "agent",
+  });
+  if (progressClaim.kind !== "claimed") throw new Error(`Expected claim, got ${progressClaim.kind}`);
+  deferAppTask(f.config, progressClaim, {
+    disposition: "waiting",
+    continue: true,
+    report: true,
+    summary: "worker-journal-chain saved progress v1",
+    facts: ["progress:v1"],
+  });
+
+  const failureClaim = claimObservedAppTask(f.config, {
+    taskId: "worker-journal-chain",
+    appAgent: "sample-owner",
+    handler: "agent",
+  });
+  if (failureClaim.kind !== "claimed") throw new Error(`Expected claim, got ${failureClaim.kind}`);
+  reportAppTaskFailure(f.config, failureClaim, {
+    summary: "worker-journal-chain saved failure v2",
+    facts: ["failure:v2"],
+  });
+
+  observeAppTaskIntent(f.config, {
+    appAgent: "sample-owner",
+    intent: {
+      id: "caller-journal-chain",
+      parentId: "operations",
+      outcome: "Track delegated progress",
+      acceptance: ["Latest journal feedback observed"],
+    },
+  });
+  const callerClaim = claimObservedAppTask(f.config, {
+    taskId: "caller-journal-chain",
+    appAgent: "sample-owner",
+    handler: "agent",
+  });
+  if (callerClaim.kind !== "claimed") throw new Error(`Expected claim, got ${callerClaim.kind}`);
+  deferAppTask(f.config, callerClaim, {
+    disposition: "waiting",
+    summary: "Watch delegated feedback",
+    conditions: [
+      {
+        id: `app-request:${item.id}`,
+        type: "app.dependency.updated",
+        subject: `id:${item.id}`,
+        expected: { kind: "app" },
+        owner: "app:sample",
+        mode: "continuous",
+      },
+    ],
+  });
+
+  // Persist a distinct later matching journal event (revision 3) alongside the
+  // saved feedback reports (revisions 1 and 2).
+  setSystemTime(new Date(3000));
+  const laterJournalFeedback = appInputFeedbackEvent(
+    item,
+    {
+      state: "waiting",
+      attemptId: "attempt-journal-v3",
+      reportRevision: 3,
+      summary: "worker-journal-chain journal progress v3",
+      facts: ["progress:v3"],
+    },
+    "blocked",
+  )!;
+  f.emitEvent({
+    type: laterJournalFeedback.type,
+    source: laterJournalFeedback.source,
+    owner: laterJournalFeedback.owner,
+    timestamp: 3000,
+    target: { project: "sample" },
+    data: laterJournalFeedback.data,
+  });
+  f.reopen();
+
+  // First recovery must apply saved feedback (v1, v2) and carry forward its own
+  // fenced continuous Condition version so the later journal event (v3) is also
+  // observed and queued in the same pass.
+  expect(f.recover()).toEqual(["caller-journal-chain"]);
+
+  const condition = f.config.resourceStore.readTaskConditions("caller-journal-chain")[0]!;
+  expect(condition.status.observed).toMatchObject({
+    summary: "worker-journal-chain journal progress v3",
+    reportRevision: 3,
+  });
+  const trigger = f.config.resourceStore.readTaskContext({ taskIds: ["caller-journal-chain"] }).taskTriggers?.[
+    "caller-journal-chain"
+  ];
+  const queuedSummaries = (trigger?.events ?? (trigger ? [{ event: trigger.event }] : [])).map(
+    (entry) => (entry.event.data as Record<string, unknown>)?.summary,
+  );
+  expect(queuedSummaries).toEqual([
+    "worker-journal-chain saved progress v1",
+    "worker-journal-chain saved failure v2",
+    "worker-journal-chain journal progress v3",
+  ]);
+
+  // Repeating recovery must not duplicate delivery.
+  expect(f.recover()).toEqual([]);
+  const triggerAfterRepeat = f.config.resourceStore.readTaskContext({ taskIds: ["caller-journal-chain"] })
+    .taskTriggers?.["caller-journal-chain"];
+  const queuedAfterRepeat = (
+    triggerAfterRepeat?.events ?? (triggerAfterRepeat ? [{ event: triggerAfterRepeat.event }] : [])
+  ).map((entry) => (entry.event.data as Record<string, unknown>)?.summary);
+  expect(queuedAfterRepeat).toEqual(queuedSummaries);
 });

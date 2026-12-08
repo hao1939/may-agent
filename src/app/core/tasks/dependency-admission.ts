@@ -527,6 +527,11 @@ export function recoverTaskConditions(
           }
           const eligibleTaskIds = current.taskIds.filter((id) => allowed.has(id));
           if (eligibleTaskIds.length === 0) return [];
+          const staleInJournalBeforeWrite = blockedStaleContinuousConditionIds(
+            currentRoutes,
+            continuousSnapshotById,
+            txBlockedConditionIds,
+          );
           const applied = trackAppTaskConditionEventForTasks(config, event, eligibleTaskIds, txBlockedConditionIds);
           for (const { condition: updatedCondition } of config.resourceStore.readConditionRoutes(
             "app.dependency.updated",
@@ -538,10 +543,14 @@ export function recoverTaskConditions(
             ) {
               continue;
             }
-            feedbackContinuousSnapshotById.set(updatedCondition.metadata.id, {
+            const nextSnapshot = {
               generation: updatedCondition.metadata.generation,
               resourceVersion: updatedCondition.metadata.resourceVersion,
-            });
+            };
+            feedbackContinuousSnapshotById.set(updatedCondition.metadata.id, nextSnapshot);
+            if (!staleInJournalBeforeWrite.has(updatedCondition.metadata.id)) {
+              continuousSnapshotById.set(updatedCondition.metadata.id, nextSnapshot);
+            }
           }
           return applied;
         });
