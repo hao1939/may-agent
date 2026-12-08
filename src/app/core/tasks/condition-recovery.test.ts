@@ -7,11 +7,18 @@ import { openDatabase } from "../../../lib/db.js";
 import { DbWriter } from "../../../lib/db-writer.js";
 import { closeDb, getDb } from "../../../lib/db/connection.js";
 import { EVENT_ROW_ID } from "../events/bus.js";
+import { appInputFeedbackEvent } from "../inbox/input-result.js";
 import { createAppEventAdmissionPlan, getAppEventAdmissionPlan } from "../state/app-event-admission-store.js";
 import { createAppInboxItem, reuseAppInboxSubmission } from "../state/app-inbox-store.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
+import { admitTaskInput, linkTaskInput } from "../state/inbox.js";
 import { matchesAppTaskCondition, trackAppTaskConditionEventForTasks } from "./app-task-condition-tracker.js";
-import { claimObservedAppTask, deferAppTask, observeAppTaskIntent } from "./app-task-reconciler.js";
+import {
+  claimObservedAppTask,
+  deferAppTask,
+  observeAppTaskIntent,
+  reportAppTaskFailure,
+} from "./app-task-reconciler.js";
 import { recoverTaskConditions } from "./dependency-admission.js";
 import type { AppTaskRuntimeDescriptor } from "./runtime-definition.js";
 
@@ -378,6 +385,184 @@ test("Condition recovery rechecks eligibility under the write lock when concurre
       (f.config.resourceStore.readTaskContext({ taskIds: ["continuous-work"] }).taskTriggers?.["continuous-work"]?.event
         .data as Record<string, unknown>)?.fingerprint,
     ).toBe("fp-newer");
+  } finally {
+    spy.mockRestore();
+    writer.close();
+  }
+});
+
+test("Condition recovery fences stale continuous app.dependency.updated feedback while allowing its own sequential writes", () => {
+  const f = recoveryFixture();
+  const setupDelegatedFeedback = (
+    callerId: string,
+    workerId: string,
+    admissionKey: string,
+    includeFailure: boolean,
+  ) => {
+    const { item } = createAppInboxItem(f.db, {
+      appId: "sample",
+      source: { kind: "app", id: "sample" },
+      input: { kind: "goal", data: { title: workerId } },
+      idempotencyKey: admissionKey,
+      now: 2000,
+    });
+    observeAppTaskIntent(f.config, {
+      appAgent: "sample-owner",
+      intent: {
+        id: workerId,
+        parentId: "operations",
+        outcome: "Run delegated work",
+        acceptance: ["Delegated work finished"],
+      },
+    });
+    admitTaskInput(f.config, {
+      appId: "sample",
+      attachment: { kind: "existing", taskId: workerId },
+      idempotencyKey: admissionKey,
+      inputContext: {
+        id: item.id,
+        source: { kind: "app", id: "sample" },
+        input: { kind: "goal", data: { title: workerId } },
+      },
+    });
+    linkTaskInput(f.db, item.id, workerId, admissionKey, 2000);
+
+    const progressClaim = claimObservedAppTask(f.config, {
+      taskId: workerId,
+      appAgent: "sample-owner",
+      handler: "agent",
+    });
+    if (progressClaim.kind !== "claimed") throw new Error(`Expected claim, got ${progressClaim.kind}`);
+    deferAppTask(f.config, progressClaim, {
+      disposition: "waiting",
+      continue: true,
+      report: true,
+      summary: `${workerId} saved progress v1`,
+      facts: ["progress:v1"],
+    });
+
+    if (includeFailure) {
+      const failureClaim = claimObservedAppTask(f.config, {
+        taskId: workerId,
+        appAgent: "sample-owner",
+        handler: "agent",
+      });
+      if (failureClaim.kind !== "claimed") throw new Error(`Expected claim, got ${failureClaim.kind}`);
+      reportAppTaskFailure(f.config, failureClaim, {
+        summary: `${workerId} saved failure v2`,
+        facts: ["failure:v2"],
+      });
+    }
+
+    observeAppTaskIntent(f.config, {
+      appAgent: "sample-owner",
+      intent: {
+        id: callerId,
+        parentId: "operations",
+        outcome: "Track delegated progress",
+        acceptance: ["Progress observed"],
+      },
+    });
+    const callerClaim = claimObservedAppTask(f.config, {
+      taskId: callerId,
+      appAgent: "sample-owner",
+      handler: "agent",
+    });
+    if (callerClaim.kind !== "claimed") throw new Error(`Expected claim, got ${callerClaim.kind}`);
+    deferAppTask(f.config, callerClaim, {
+      disposition: "waiting",
+      summary: "Watch delegated feedback",
+      conditions: [
+        {
+          id: `app-request:${item.id}`,
+          type: "app.dependency.updated",
+          subject: `id:${item.id}`,
+          expected: { kind: "app" },
+          owner: "app:sample",
+          mode: "continuous",
+        },
+      ],
+    });
+    return item;
+  };
+
+  // 1. Concurrent live delivery races with feedback recovery for caller-raced.
+  const racedItem = setupDelegatedFeedback("caller-raced", "worker-raced", "ask:raced", false);
+  // 2. Recovery itself writes two sequential reports for caller-multi without live interference.
+  setupDelegatedFeedback("caller-multi", "worker-multi", "ask:multi", true);
+  f.reopen();
+
+  const writer = openDatabase(join(f.root, "state", "may.db"));
+  writer.exec("PRAGMA busy_timeout = 0");
+  const writerStore = AppTaskResourceStore.activeFromDb(writer, "sample")!;
+  const writerConfig = { ...f.config, resourceStore: writerStore };
+  const prepare = f.db.prepare.bind(f.db);
+  let liveDelivered = 0;
+
+  const spy = spyOn(f.db, "prepare").mockImplementation((sql) => {
+    const statement = prepare(sql);
+    if (sql.includes("FROM app_inbox_items") && sql.includes("WHERE id = ?")) {
+      return {
+        ...statement,
+        get: (...params: unknown[]) => {
+          const row = statement.get(...params);
+          if (params[0] === racedItem.id && liveDelivered === 0) {
+            const liveFeedback = appInputFeedbackEvent(
+              racedItem,
+              {
+                state: "waiting",
+                attemptId: "attempt-live-v2",
+                reportRevision: 2,
+                summary: "worker-raced live progress v2",
+                facts: ["progress:v2"],
+              },
+              "blocked",
+            )!;
+            expect(trackAppTaskConditionEventForTasks(writerConfig, liveFeedback, ["caller-raced"])).toEqual([
+              { taskId: "caller-raced", conditionId: `app-request:${racedItem.id}` },
+            ]);
+            liveDelivered += 1;
+          }
+          return row;
+        },
+      };
+    }
+    return statement;
+  });
+
+  try {
+    // Only caller-multi should be recovered; caller-raced must be fenced because
+    // live delivery already advanced its continuous Condition's resourceVersion.
+    expect(f.recover()).toEqual(["caller-multi"]);
+    expect(liveDelivered).toBe(1);
+
+    const racedCondition = f.config.resourceStore.readTaskConditions("caller-raced")[0]!;
+    expect(racedCondition.status.observed).toMatchObject({
+      summary: "worker-raced live progress v2",
+      reportRevision: 2,
+    });
+    const racedTrigger = f.config.resourceStore.readTaskContext({ taskIds: ["caller-raced"] }).taskTriggers?.[
+      "caller-raced"
+    ];
+    const racedEvents = racedTrigger?.events ?? (racedTrigger ? [{ event: racedTrigger.event }] : []);
+    expect(racedEvents).toHaveLength(1);
+    expect((racedEvents[0]?.event.data as Record<string, unknown>)?.summary).toBe("worker-raced live progress v2");
+
+    // Recovery's own first write (progress v1) must update its local snapshot so
+    // the second saved report (failure v2) still applies in the same recovery pass.
+    const multiCondition = f.config.resourceStore.readTaskConditions("caller-multi")[0]!;
+    expect(multiCondition.status.observed).toMatchObject({
+      summary: "worker-multi saved failure v2",
+      reportRevision: 2,
+    });
+    const multiTrigger = f.config.resourceStore.readTaskContext({ taskIds: ["caller-multi"] }).taskTriggers?.[
+      "caller-multi"
+    ];
+    const multiEvents = multiTrigger?.events ?? (multiTrigger ? [{ event: multiTrigger.event }] : []);
+    expect(multiEvents.map((entry) => (entry.event.data as Record<string, unknown>)?.summary)).toEqual([
+      "worker-multi saved progress v1",
+      "worker-multi saved failure v2",
+    ]);
   } finally {
     spy.mockRestore();
     writer.close();
