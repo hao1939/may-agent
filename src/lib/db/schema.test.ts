@@ -143,6 +143,10 @@ describe("canonical database schema", () => {
       const conditionRouteIndexes = db.prepare("PRAGMA index_list(app_task_condition_routes)").all() as Array<{
         name: string;
       }>;
+      const executionUsageIndexes = db.prepare("PRAGMA index_list(execution_usage)").all() as Array<{ name: string }>;
+      const attemptIndexes = db.prepare("PRAGMA index_list(app_task_attempts)").all() as Array<{ name: string }>;
+      expect(executionUsageIndexes.some(({ name }) => name === "idx_execution_usage_app_started_pricing")).toBe(true);
+      expect(attemptIndexes.some(({ name }) => name === "idx_app_task_attempts_non_workflow_started")).toBe(true);
       const conditionIndexes = db.prepare("PRAGMA index_list(app_task_conditions)").all() as Array<{ name: string }>;
       expect(sessionIndexes.some(({ name }) => name === "idx_sess_agent_started")).toBe(true);
       expect(sessionIndexes.some(({ name }) => name === "idx_sess_task_binding")).toBe(true);

@@ -57,6 +57,15 @@ CREATE INDEX IF NOT EXISTS idx_app_task_attempts_running_started
   ON app_task_attempts(started_at DESC, app_id, attempt_id)
   WHERE state = 'running';
 
+CREATE INDEX IF NOT EXISTS idx_app_task_attempts_non_workflow_started
+  ON app_task_attempts(
+    app_id,
+    started_at,
+    attempt_id,
+    COALESCE(json_extract(attempt_json, '$.sessionId'), '')
+  )
+  WHERE COALESCE(json_extract(attempt_json, '$.handler'), '') NOT LIKE 'workflow:%';
+
 CREATE INDEX IF NOT EXISTS idx_scorecard_attempts
   ON app_task_attempts(
     COALESCE(
@@ -130,6 +139,18 @@ CREATE TABLE IF NOT EXISTS execution_usage (
 CREATE INDEX IF NOT EXISTS idx_execution_usage_started ON execution_usage(started_at);
 CREATE INDEX IF NOT EXISTS idx_execution_usage_updated ON execution_usage(updated_at);
 CREATE INDEX IF NOT EXISTS idx_execution_usage_session ON execution_usage(session_id);
+CREATE INDEX IF NOT EXISTS idx_execution_usage_app_started_pricing
+  ON execution_usage(
+    app_id,
+    started_at,
+    attempt_id,
+    (CASE WHEN outcome IS NOT NULL
+      AND json_extract(data, '$.totals.replies') > 0
+      AND json_extract(data, '$.totals.measuredReplies') = json_extract(data, '$.totals.replies')
+      AND json_extract(data, '$.totals.estimatedCostReplies') = json_extract(data, '$.totals.replies')
+      THEN 1 ELSE 0 END),
+    COALESCE(json_extract(data, '$.totals.estimatedCost'), 0)
+  );
 
 CREATE TABLE IF NOT EXISTS sessions (
   sessionId       TEXT PRIMARY KEY,
