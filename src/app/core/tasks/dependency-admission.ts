@@ -17,6 +17,8 @@ import { stateTransaction } from "../../../lib/db/transaction.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import {
   matchesAppTaskCondition,
+  matchesAppTaskConditionFacts,
+  matchesResourceObserverScope,
   matchingAppTaskConditionTaskIds,
   trackAppTaskConditionEventForTasks,
 } from "./app-task-condition-tracker.js";
@@ -396,75 +398,100 @@ export function recoverTaskConditions(
   input: { conditionIds?: string[]; taskId?: string } = {},
 ): string[] {
   if (!opts.persistDir) return [];
-  const conditionIds = input.taskId
-    ? config.resourceStore.readTaskConditions(input.taskId).map((condition) => condition.metadata.id)
-    : input.conditionIds;
-  if (conditionIds?.length === 0) return [];
-  const resourceScope = config.resourceStore.readOpenConditionReplayScope(conditionIds);
-  const eventTypes = resourceScope.eventTypes;
-  if (eventTypes.length === 0) return [];
+  const persistDir = opts.persistDir;
+  const db = getDb(persistDir);
+  return stateTransaction(config.resourceStore.db, () => {
+    const conditionIds = input.taskId
+      ? config.resourceStore.readTaskConditions(input.taskId).map((condition) => condition.metadata.id)
+      : input.conditionIds;
+    if (conditionIds?.length === 0) return [];
+    const resourceScope = config.resourceStore.readOpenConditionReplayScope(conditionIds);
+    const eventTypes = resourceScope.eventTypes;
+    if (eventTypes.length === 0) return [];
 
-  const placeholders = eventTypes.map(() => "?").join(", ");
-  const db = getDb(opts.persistDir);
-  const rows = db
-    .prepare(
-      `SELECT id
-       FROM events
-       WHERE (
-         project_id = ?
-         OR owner = ?
-         OR (
-           json_valid(data) = 1
-           AND (
-             json_extract(data, '$.project') = ?
-             OR json_extract(data, '$.target.project') = ?
+    const placeholders = eventTypes.map(() => "?").join(", ");
+    const rows = db
+      .prepare(
+        `SELECT id
+         FROM events
+         WHERE (
+           project_id = ?
+           OR owner = ?
+           OR (
+             json_valid(data) = 1
+             AND (
+               json_extract(data, '$.project') = ?
+               OR json_extract(data, '$.target.project') = ?
+             )
            )
          )
-       )
-         AND event_type IN (${placeholders})
-       ORDER BY id DESC
-       LIMIT 2000`,
-    )
-    .all(descriptor.id, `app:${descriptor.id}`, descriptor.id, descriptor.id, ...eventTypes) as Array<{ id: number }>;
+           AND event_type IN (${placeholders})
+         ORDER BY id DESC
+         LIMIT 2000`,
+      )
+      .all(descriptor.id, `app:${descriptor.id}`, descriptor.id, descriptor.id, ...eventTypes) as Array<{ id: number }>;
 
-  const events: Record<string, unknown>[] = [];
-  for (const row of rows.reverse()) {
-    // The columns select candidates; the saved envelope and verified full body
-    // supply matching facts, exactly as they do during admission recovery.
-    const event = loadPersistedEvent(db, row.id, opts.persistDir);
-    if (event) events.push({ ...event, eventId: row.id });
-  }
+    const events: Record<string, unknown>[] = [];
+    for (const row of rows.reverse()) {
+      // The columns select candidates; the saved envelope and verified full body
+      // supply matching facts, exactly as they do during admission recovery.
+      const event = loadPersistedEvent(db, row.id, persistDir);
+      if (event) events.push({ ...event, eventId: row.id });
+    }
 
-  // A feedback notification can be lost before it reaches the journal.
-  // Read each wait's exact saved answer or selected report, not a later Task result.
-  // Use the normal Condition transition and trigger.
-  const allowed = new Set(resourceScope.taskIds);
-  const recoveredTaskIds = new Set<string>();
-  if (eventTypes.includes("app.dependency.updated")) {
-    for (const { condition, taskIds } of config.resourceStore.readConditionRoutes("app.dependency.updated", allowed)) {
-      if (conditionIds && !conditionIds.includes(condition.metadata.id)) continue;
-      if (!condition.spec.subject.startsWith("id:")) continue;
-      const item = getAppInboxItem(db, condition.spec.subject.slice(3));
-      if (!item || item.source.kind !== "app" || item.source.id !== descriptor.id) continue;
-      const source = AppTaskResourceStore.activeFromDb(db, item.appId);
-      const reports = item.taskAdmissionKey && item.waitingOn?.kind === "task" && source && !source.isCancelled(item.waitingOn.id)
-        ? (["progress", "failure"] as const).flatMap((kind) => {
-            const report = readAppTaskAdmissionOutcome({ resourceStore: source }, item.waitingOn!.id, item.taskAdmissionKey!, kind);
-            return report ? [report] : [];
-          }).sort((a, b) => (a.reportRevision ?? 1) - (b.reportRevision ?? 1))
-        : [];
-      const events = reports.map((report) => appInputFeedbackEvent(item, report, "blocked")!);
-      if (item.status === "done" && item.result) events.push(appInputFeedbackEvent(item, item.result, "done")!);
-      for (const event of events) {
-        if (!matchesAppTaskCondition(condition, event, config.resourceStore)) continue;
-        for (const wake of trackAppTaskConditionEventForTasks(config, event, taskIds.filter((id) => allowed.has(id))))
-          recoveredTaskIds.add(wake.taskId);
+    // A feedback notification can be lost before it reaches the journal.
+    // Read each wait's exact saved answer or selected report, not a later Task result.
+    // Use the normal Condition transition and trigger.
+    const allowed = new Set(resourceScope.taskIds);
+    const recoveredTaskIds = new Set<string>();
+    if (eventTypes.includes("app.dependency.updated")) {
+      for (const { condition, taskIds } of config.resourceStore.readConditionRoutes("app.dependency.updated", allowed)) {
+        if (conditionIds && !conditionIds.includes(condition.metadata.id)) continue;
+        if (!condition.spec.subject.startsWith("id:")) continue;
+        const item = getAppInboxItem(db, condition.spec.subject.slice(3));
+        if (!item || item.source.kind !== "app" || item.source.id !== descriptor.id) continue;
+        const source = AppTaskResourceStore.activeFromDb(db, item.appId);
+        const reports = item.taskAdmissionKey && item.waitingOn?.kind === "task" && source && !source.isCancelled(item.waitingOn.id)
+          ? (["progress", "failure"] as const).flatMap((kind) => {
+              const report = readAppTaskAdmissionOutcome({ resourceStore: source }, item.waitingOn!.id, item.taskAdmissionKey!, kind);
+              return report ? [report] : [];
+            }).sort((a, b) => (a.reportRevision ?? 1) - (b.reportRevision ?? 1))
+          : [];
+        const events = reports.map((report) => appInputFeedbackEvent(item, report, "blocked")!);
+        if (item.status === "done" && item.result) events.push(appInputFeedbackEvent(item, item.result, "done")!);
+        for (const event of events) {
+          if (!matchesAppTaskCondition(condition, event, config.resourceStore)) continue;
+          for (const wake of trackAppTaskConditionEventForTasks(config, event, taskIds.filter((id) => allowed.has(id))))
+            recoveredTaskIds.add(wake.taskId);
+        }
       }
     }
-  }
-  const wakes = events.flatMap((event) => {
-    const taskIds = matchingAppTaskConditionTaskIds(config, event, allowed);
-    return trackAppTaskConditionEventForTasks(config, event, taskIds);
+    const continuousRoutes = eventTypes.flatMap((type) =>
+      config.resourceStore
+        .readConditionRoutes(type, allowed)
+        .filter(({ condition }) => condition.spec.mode === "continuous"),
+    );
+    // Continuous watches track current state, not event history: evaluate only
+    // the newest matching journal snapshot per continuous Condition.
+    const latestIndexByConditionId = new Map<string, number>();
+    for (let idx = 0; idx < events.length; idx++) {
+      const event = events[idx]!;
+      for (const { condition } of continuousRoutes) {
+        if (matchesResourceObserverScope(condition, event) || matchesAppTaskConditionFacts(condition, event)) {
+          latestIndexByConditionId.set(condition.metadata.id, idx);
+        }
+      }
+    }
+    const wakes = events.flatMap((event, idx) => {
+      const blockedConditionIds = new Set<string>();
+      for (const { condition } of continuousRoutes) {
+        if (latestIndexByConditionId.get(condition.metadata.id) !== idx) {
+          blockedConditionIds.add(condition.metadata.id);
+        }
+      }
+      const taskIds = matchingAppTaskConditionTaskIds(config, event, allowed, blockedConditionIds);
+      return trackAppTaskConditionEventForTasks(config, event, taskIds, blockedConditionIds);
+    });
+    return [...new Set([...recoveredTaskIds, ...wakes.map((wake) => wake.taskId)])];
   });
-  return [...new Set([...recoveredTaskIds, ...wakes.map((wake) => wake.taskId)])];
 }

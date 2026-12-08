@@ -8,11 +8,13 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { usageReply } from "../../../../test/fixtures/execution-usage.js";
 import { fakeModel } from "../../../../test/fixtures/model.js";
 import { SubagentManager } from "../../../lib/manager.js";
+import { DbWriter } from "../../../lib/db-writer.js";
 import { closeDb, getDb } from "../../../lib/db/connection.js";
 import { createTaskAgentRunner } from "../../adapters/executors/managed-agent.js";
-import { EventBus } from "../events/bus.js";
+import { EVENT_ROW_ID, EventBus } from "../events/bus.js";
 import { runTaskAgent, runTaskExecutorAttempt, type TaskAttemptInput } from "./attempt-execution.js";
 import { applyTaskChanges } from "./task-changes.js";
+import { recoverTaskConditions } from "./dependency-admission.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import { admitTaskInput } from "../state/inbox.js";
 import { appTaskTestContext } from "./app-task-test-support.js";
@@ -818,18 +820,35 @@ test("afterSeconds-only preflight succeeds and { watch, resource } isolates Task
     });
     expect(config.resourceStore.readTaskConditions("task-b")).toHaveLength(1);
 
-    // 3. Deliver one observation to task-b, redeclare the watch alongside new facts, and confirm unchanged observation stays suppressed!
-    const snapshotEvent = {
-      type: "sample.github.pull-request.state",
-      source: "app:sample:observer:github-pull-request",
-      timestamp: 1_800_000_070_000,
-      data: { resource: "hao1939/may-agent#660", state: "open", closed: false, fingerprint: "abcd".repeat(16) },
+    // 3. Persist two distinct snapshots (F1 -> F2) in forward order on EventBus:
+    //    task-b processes F1 then F2, redeclares, and recoverTaskConditions stays quiet (zero F1<->F2 spin);
+    //    task-a (missed both live wakes) recovers only the newest snapshot F2;
+    //    and a genuine later revert F3(F1) wakes once!
+    opts.bus.setPersistenceSubscriber(new DbWriter(root).handler);
+    const emitPrState = (timestamp: number, fingerprint: string, closed = false) => {
+      const emitted = opts.bus.emit({
+        type: "sample.github.pull-request.state",
+        source: "app:sample:observer:github-pull-request",
+        owner: "app:sample",
+        timestamp,
+        data: { resource: "hao1939/may-agent#660", state: closed ? "closed" : "open", closed, fingerprint },
+      });
+      return { ...emitted, eventId: Number(emitted[EVENT_ROW_ID]) };
     };
-    expect(trackAppTaskConditionEventForTasks(config, snapshotEvent, ["task-b"])).toHaveLength(1);
+    const snapshot1 = emitPrState(1_800_000_070_000, "abcd".repeat(16));
+    expect(trackAppTaskConditionEventForTasks(config, snapshot1, ["task-b"])).toHaveLength(1);
+    const claimB1Snap = claimObservedAppTask(config, { taskId: "task-b", appAgent: "owner", handler: "agent" });
+    if (claimB1Snap.kind !== "claimed") throw new Error(claimB1Snap.kind);
+    deferAppTask(config, claimB1Snap, { disposition: "waiting", summary: "Saw F1", facts: ["saw-f1"] });
+
+    const snapshot2 = emitPrState(1_800_000_080_000, "ef01".repeat(16));
+    expect(trackAppTaskConditionEventForTasks(config, snapshot2, ["task-b"])).toHaveLength(1);
 
     setSystemTime(1_800_000_120_000);
     const claimB2 = claimObservedAppTask(config, { taskId: "task-b", appAgent: "owner", handler: "agent" });
     if (claimB2.kind !== "claimed") throw new Error(claimB2.kind);
+    expect(claimB2.events).toHaveLength(1);
+    expect((claimB2.events[0]!.event.data as Record<string, unknown>).fingerprint).toBe("ef01".repeat(16));
     applyTaskChanges({
       opts: opts as any,
       descriptor: descriptor as any,
@@ -847,7 +866,113 @@ test("afterSeconds-only preflight succeeds and { watch, resource } isolates Task
     });
     const condAfterRedeclare = config.resourceStore.readTaskConditions("task-b")[0]!;
     expect(condAfterRedeclare.metadata.generation).toBe(1);
-    expect(trackAppTaskConditionEventForTasks(config, snapshotEvent, ["task-b"])).toEqual([]);
+    expect(recoverTaskConditions(opts as any, descriptor as any, config, { taskId: "task-b" })).toEqual([]);
+    expect(recoverTaskConditions(opts as any, descriptor as any, config)).toEqual(["task-a"]);
+    const claimA2 = claimObservedAppTask(config, { taskId: "task-a", appAgent: "owner", handler: "agent" });
+    if (claimA2.kind !== "claimed") throw new Error(claimA2.kind);
+    expect(claimA2.events).toHaveLength(1);
+    expect((claimA2.events[0]!.event.data as Record<string, unknown>).fingerprint).toBe("ef01".repeat(16));
+    deferAppTask(config, claimA2, { disposition: "waiting", summary: "Recovered latest snapshot", facts: ["recovered-a"] });
+    expect(recoverTaskConditions(opts as any, descriptor as any, config)).toEqual([]);
+    const siblingConditionId = config.resourceStore
+      .readTaskConditions("task-a")
+      .find((c) => !c.spec.subject.endsWith("#660"))!.metadata.id;
+    expect(recoverTaskConditions(opts as any, descriptor as any, config, { conditionIds: [siblingConditionId] })).toEqual([]);
+
+    emitPrState(1_800_000_130_000, "abcd".repeat(16));
+    expect(recoverTaskConditions(opts as any, descriptor as any, config, { taskId: "task-b" })).toEqual(["task-b"]);
+    const claimB2Revert = claimObservedAppTask(config, { taskId: "task-b", appAgent: "owner", handler: "agent" });
+    if (claimB2Revert.kind !== "claimed") throw new Error(claimB2Revert.kind);
+    deferAppTask(config, claimB2Revert, {
+      disposition: "waiting",
+      summary: "Handled genuine state revert",
+      facts: ["handled-revert"],
+    });
+    expect(recoverTaskConditions(opts as any, descriptor as any, config, { taskId: "task-b" })).toEqual([]);
+
+    // Source-agnostic continuous Conditions ignore later non-matching events on the same subject.
+    observeAppTaskIntent(config, {
+      appAgent: "owner",
+      intent: { id: "task-c", parentId: "root", outcome: "C", acceptance: ["Done"], agent: "owner" },
+    });
+    const claimC = claimObservedAppTask(config, { taskId: "task-c", appAgent: "owner", handler: "agent" });
+    if (claimC.kind !== "claimed") throw new Error(claimC.kind);
+    deferAppTask(config, claimC, {
+      disposition: "waiting",
+      summary: "Watch ready state regardless of source",
+      conditions: [
+        {
+          id: "watch:ready",
+          type: "sample.custom.state",
+          subject: "id:42",
+          expected: { field: "state", equals: "ready" },
+          owner: "observer:custom",
+          mode: "continuous",
+        },
+      ],
+    });
+    opts.bus.emit({
+      type: "sample.custom.state",
+      source: "producer-a",
+      owner: "app:sample",
+      timestamp: 1_800_000_131_000,
+      data: { id: "42", state: "ready", fingerprint: "fp-ready" },
+    });
+    opts.bus.emit({
+      type: "sample.custom.state",
+      source: "producer-b",
+      owner: "app:sample",
+      timestamp: 1_800_000_132_000,
+      data: { id: "42", state: "other", fingerprint: "fp-other" },
+    });
+    expect(recoverTaskConditions(opts as any, descriptor as any, config, { taskId: "task-c" })).toEqual(["task-c"]);
+
+    // One-shot Condition on a reopened Task ignores pre-reopen matches and still wakes on post-reopen terminal mismatch.
+    observeAppTaskIntent(config, {
+      appAgent: "owner",
+      intent: { id: "task-d", parentId: "root", outcome: "D", acceptance: ["Done"], agent: "owner" },
+    });
+    const claimD1 = claimObservedAppTask(config, { taskId: "task-d", appAgent: "owner", handler: "agent" });
+    if (claimD1.kind !== "claimed") throw new Error(claimD1.kind);
+    completeAppTask(config, claimD1, { summary: "Initial pass", facts: ["done-1"] });
+    opts.bus.emit({
+      type: "sample.github.pull-request.state",
+      source: "app:sample:observer:github-pull-request",
+      owner: "app:sample",
+      timestamp: 1_800_000_133_000,
+      data: { resource: "hao1939/may-agent#999", state: "ready", closed: false, fingerprint: "fp-pre-reopen" },
+    });
+    setSystemTime(1_800_000_140_000);
+    admitTaskInput(config, {
+      appId: "sample",
+      attachment: { kind: "existing", taskId: "task-d" },
+      idempotencyKey: "reopen-d",
+      inputContext: { id: "reopen-d", source: { kind: "human", id: "operator" }, input: { kind: "message", data: {} } },
+    });
+    const claimD2 = claimObservedAppTask(config, { taskId: "task-d", appAgent: "owner", handler: "agent" });
+    if (claimD2.kind !== "claimed") throw new Error(claimD2.kind);
+    deferAppTask(config, claimD2, {
+      disposition: "waiting",
+      summary: "Wait for ready after reopen",
+      conditions: [
+        {
+          id: "watch:d-oneshot",
+          type: "sample.github.pull-request.state",
+          subject: "resource:hao1939/may-agent#999",
+          expected: { field: "state", equals: "ready", source: "app:sample:observer:github-pull-request" },
+          owner: "observer:github-pull-request",
+          mode: "one-shot",
+        },
+      ],
+    });
+    opts.bus.emit({
+      type: "sample.github.pull-request.state",
+      source: "app:sample:observer:github-pull-request",
+      owner: "app:sample",
+      timestamp: 1_800_000_145_000,
+      data: { resource: "hao1939/may-agent#999", state: "closed", closed: true, fingerprint: "fp-post-reopen-closed" },
+    });
+    expect(recoverTaskConditions(opts as any, descriptor as any, config, { taskId: "task-d" })).toEqual(["task-d"]);
 
     // 4. Same-ID observer replaced with a new event type updates the saved Condition spec and bypasses stale receipt!
     const ghObserverV2 = defineObserver({
