@@ -575,6 +575,88 @@ test("Condition recovery fences stale continuous app.dependency.updated feedback
   }
 });
 
+test("Condition recovery fences saved continuous feedback when live revision 2 arrives during the unlocked journal query", () => {
+  const f = recoveryFixture();
+
+  // 1. Concurrent live delivery arrives during the unlocked journal query, before saved-feedback selection.
+  const racedItem = setupDelegatedFeedback(f, "caller-raced", "worker-raced", "ask:raced", false);
+  // 2. Unraced caller still recovers both sequential saved reports.
+  setupDelegatedFeedback(f, "caller-multi", "worker-multi", "ask:multi", true);
+  f.reopen();
+
+  const writer = openDatabase(join(f.root, "state", "may.db"));
+  writer.exec("PRAGMA busy_timeout = 0");
+  const writerStore = AppTaskResourceStore.activeFromDb(writer, "sample")!;
+  const writerConfig = { ...f.config, resourceStore: writerStore };
+  const prepare = f.db.prepare.bind(f.db);
+  let liveDelivered = 0;
+
+  const spy = spyOn(f.db, "prepare").mockImplementation((sql) => {
+    const statement = prepare(sql);
+    if (sql.includes("FROM events") && sql.includes("event_type IN")) {
+      return {
+        ...statement,
+        all: (...params: unknown[]) => {
+          const rows = statement.all(...params);
+          if (liveDelivered === 0) {
+            const liveFeedback = appInputFeedbackEvent(
+              racedItem,
+              {
+                state: "waiting",
+                attemptId: "attempt-live-v2",
+                reportRevision: 2,
+                summary: "worker-raced live progress v2",
+                facts: ["progress:v2"],
+              },
+              "blocked",
+            )!;
+            expect(trackAppTaskConditionEventForTasks(writerConfig, liveFeedback, ["caller-raced"])).toEqual([
+              { taskId: "caller-raced", conditionId: `app-request:${racedItem.id}` },
+            ]);
+            liveDelivered += 1;
+          }
+          return rows;
+        },
+      };
+    }
+    return statement;
+  });
+
+  try {
+    expect(f.recover()).toEqual(["caller-multi"]);
+    expect(liveDelivered).toBe(1);
+
+    const racedCondition = f.config.resourceStore.readTaskConditions("caller-raced")[0]!;
+    expect(racedCondition.status.observed).toMatchObject({
+      summary: "worker-raced live progress v2",
+      reportRevision: 2,
+    });
+    const racedTrigger = f.config.resourceStore.readTaskContext({ taskIds: ["caller-raced"] }).taskTriggers?.[
+      "caller-raced"
+    ];
+    const racedEvents = racedTrigger?.events ?? (racedTrigger ? [{ event: racedTrigger.event }] : []);
+    expect(racedEvents).toHaveLength(1);
+    expect((racedEvents[0]?.event.data as Record<string, unknown>)?.summary).toBe("worker-raced live progress v2");
+
+    const multiCondition = f.config.resourceStore.readTaskConditions("caller-multi")[0]!;
+    expect(multiCondition.status.observed).toMatchObject({
+      summary: "worker-multi saved failure v2",
+      reportRevision: 2,
+    });
+    const multiTrigger = f.config.resourceStore.readTaskContext({ taskIds: ["caller-multi"] }).taskTriggers?.[
+      "caller-multi"
+    ];
+    const multiEvents = multiTrigger?.events ?? (multiTrigger ? [{ event: multiTrigger.event }] : []);
+    expect(multiEvents.map((entry) => (entry.event.data as Record<string, unknown>)?.summary)).toEqual([
+      "worker-multi saved progress v1",
+      "worker-multi saved failure v2",
+    ]);
+  } finally {
+    spy.mockRestore();
+    writer.close();
+  }
+});
+
 test("Condition recovery applies a later matching journal event after its own saved-feedback writes without duplicate delivery", () => {
   const f = recoveryFixture();
   const item = setupDelegatedFeedback(f, "caller-journal-chain", "worker-journal-chain", "ask:journal-chain", true);

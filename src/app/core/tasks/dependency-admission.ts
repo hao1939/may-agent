@@ -481,14 +481,6 @@ export function recoverTaskConditions(
   const recoveredTaskIds = new Set<string>();
   if (eventTypes.includes("app.dependency.updated")) {
     const feedbackRoutes = config.resourceStore.readConditionRoutes("app.dependency.updated", allowed);
-    const feedbackContinuousSnapshotById = new Map(
-      feedbackRoutes
-        .filter(({ condition }) => condition.spec.mode === "continuous")
-        .map(({ condition }) => [
-          condition.metadata.id,
-          { generation: condition.metadata.generation, resourceVersion: condition.metadata.resourceVersion },
-        ]),
-    );
     for (const { condition, taskIds } of feedbackRoutes) {
       if (conditionIds && !conditionIds.includes(condition.metadata.id)) continue;
       if (!condition.spec.subject.startsWith("id:")) continue;
@@ -572,7 +564,7 @@ export function recoverTaskConditions(
           const currentRoutes = config.resourceStore.readConditionRoutes("app.dependency.updated", candidateTaskIds);
           const txBlockedConditionIds = blockedStaleContinuousConditionIds(
             currentRoutes,
-            feedbackContinuousSnapshotById,
+            continuousSnapshotById,
           );
           const current = currentRoutes.find(
             (route) =>
@@ -588,11 +580,6 @@ export function recoverTaskConditions(
           }
           const eligibleTaskIds = current.taskIds.filter((id) => allowed.has(id));
           if (eligibleTaskIds.length === 0) return [];
-          const staleInJournalBeforeWrite = blockedStaleContinuousConditionIds(
-            currentRoutes,
-            continuousSnapshotById,
-            txBlockedConditionIds,
-          );
           const applied = trackAppTaskConditionEventForTasks(config, event, eligibleTaskIds, txBlockedConditionIds);
           for (const { condition: updatedCondition } of config.resourceStore.readConditionRoutes(
             "app.dependency.updated",
@@ -604,14 +591,10 @@ export function recoverTaskConditions(
             ) {
               continue;
             }
-            const nextSnapshot = {
+            continuousSnapshotById.set(updatedCondition.metadata.id, {
               generation: updatedCondition.metadata.generation,
               resourceVersion: updatedCondition.metadata.resourceVersion,
-            };
-            feedbackContinuousSnapshotById.set(updatedCondition.metadata.id, nextSnapshot);
-            if (!staleInJournalBeforeWrite.has(updatedCondition.metadata.id)) {
-              continuousSnapshotById.set(updatedCondition.metadata.id, nextSnapshot);
-            }
+            });
           }
           return applied;
         });
