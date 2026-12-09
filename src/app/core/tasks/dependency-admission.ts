@@ -400,98 +400,243 @@ export function recoverTaskConditions(
   if (!opts.persistDir) return [];
   const persistDir = opts.persistDir;
   const db = getDb(persistDir);
-  return stateTransaction(config.resourceStore.db, () => {
-    const conditionIds = input.taskId
-      ? config.resourceStore.readTaskConditions(input.taskId).map((condition) => condition.metadata.id)
-      : input.conditionIds;
-    if (conditionIds?.length === 0) return [];
-    const resourceScope = config.resourceStore.readOpenConditionReplayScope(conditionIds);
-    const eventTypes = resourceScope.eventTypes;
-    if (eventTypes.length === 0) return [];
+  const conditionIds = input.taskId
+    ? config.resourceStore.readTaskConditions(input.taskId).map((condition) => condition.metadata.id)
+    : input.conditionIds;
+  if (conditionIds?.length === 0) return [];
+  const resourceScope = config.resourceStore.readOpenConditionReplayScope(conditionIds);
+  const eventTypes = resourceScope.eventTypes;
+  if (eventTypes.length === 0) return [];
 
-    const placeholders = eventTypes.map(() => "?").join(", ");
-    const rows = db
-      .prepare(
-        `SELECT id
-         FROM events
-         WHERE (
-           project_id = ?
-           OR owner = ?
-           OR (
-             json_valid(data) = 1
-             AND (
-               json_extract(data, '$.project') = ?
-               OR json_extract(data, '$.target.project') = ?
-             )
+  const allowed = new Set(resourceScope.taskIds);
+  // Capture continuous Condition versions before scanning the journal so a
+  // concurrent live delivery or redeclaration during the unlocked read cannot
+  // be overwritten by an older scanned snapshot.
+  const continuousRoutes = eventTypes.flatMap((type) =>
+    config.resourceStore
+      .readConditionRoutes(type, allowed)
+      .filter(({ condition }) => condition.spec.mode === "continuous"),
+  );
+  const continuousSnapshotById = new Map(
+    continuousRoutes.map(({ condition }) => [
+      condition.metadata.id,
+      { generation: condition.metadata.generation, resourceVersion: condition.metadata.resourceVersion },
+    ]),
+  );
+
+  const placeholders = eventTypes.map(() => "?").join(", ");
+  const rows = db
+    .prepare(
+      `SELECT id
+       FROM events
+       WHERE (
+         project_id = ?
+         OR owner = ?
+         OR (
+           json_valid(data) = 1
+           AND (
+             json_extract(data, '$.project') = ?
+             OR json_extract(data, '$.target.project') = ?
            )
          )
-           AND event_type IN (${placeholders})
-         ORDER BY id DESC
-         LIMIT 2000`,
-      )
-      .all(descriptor.id, `app:${descriptor.id}`, descriptor.id, descriptor.id, ...eventTypes) as Array<{ id: number }>;
+       )
+         AND event_type IN (${placeholders})
+       ORDER BY id DESC
+       LIMIT 2000`,
+    )
+    .all(descriptor.id, `app:${descriptor.id}`, descriptor.id, descriptor.id, ...eventTypes) as Array<{ id: number }>;
 
-    const events: Record<string, unknown>[] = [];
-    for (const row of rows.reverse()) {
-      // The columns select candidates; the saved envelope and verified full body
-      // supply matching facts, exactly as they do during admission recovery.
-      const event = loadPersistedEvent(db, row.id, persistDir);
-      if (event) events.push({ ...event, eventId: row.id });
-    }
+  const events: Record<string, unknown>[] = [];
+  for (const row of rows.reverse()) {
+    // The columns select candidates; the saved envelope and verified full body
+    // supply matching facts, exactly as they do during admission recovery.
+    const event = loadPersistedEvent(db, row.id, persistDir);
+    if (event) events.push({ ...event, eventId: row.id });
+  }
 
-    // A feedback notification can be lost before it reaches the journal.
-    // Read each wait's exact saved answer or selected report, not a later Task result.
-    // Use the normal Condition transition and trigger.
-    const allowed = new Set(resourceScope.taskIds);
-    const recoveredTaskIds = new Set<string>();
-    if (eventTypes.includes("app.dependency.updated")) {
-      for (const { condition, taskIds } of config.resourceStore.readConditionRoutes("app.dependency.updated", allowed)) {
-        if (conditionIds && !conditionIds.includes(condition.metadata.id)) continue;
-        if (!condition.spec.subject.startsWith("id:")) continue;
-        const item = getAppInboxItem(db, condition.spec.subject.slice(3));
-        if (!item || item.source.kind !== "app" || item.source.id !== descriptor.id) continue;
-        const source = AppTaskResourceStore.activeFromDb(db, item.appId);
-        const reports = item.taskAdmissionKey && item.waitingOn?.kind === "task" && source && !source.isCancelled(item.waitingOn.id)
-          ? (["progress", "failure"] as const).flatMap((kind) => {
-              const report = readAppTaskAdmissionOutcome({ resourceStore: source }, item.waitingOn!.id, item.taskAdmissionKey!, kind);
-              return report ? [report] : [];
-            }).sort((a, b) => (a.reportRevision ?? 1) - (b.reportRevision ?? 1))
-          : [];
-        const events = reports.map((report) => appInputFeedbackEvent(item, report, "blocked")!);
-        if (item.status === "done" && item.result) events.push(appInputFeedbackEvent(item, item.result, "done")!);
-        for (const event of events) {
-          if (!matchesAppTaskCondition(condition, event, config.resourceStore)) continue;
-          for (const wake of trackAppTaskConditionEventForTasks(config, event, taskIds.filter((id) => allowed.has(id))))
-            recoveredTaskIds.add(wake.taskId);
-        }
+  const blockedStaleContinuousConditionIds = (
+    routes: ReturnType<AppTaskResourceStore["readConditionRoutes"]>,
+    snapshots: ReadonlyMap<string, { generation: number; resourceVersion: number }>,
+    baseBlocked?: ReadonlySet<string>,
+  ) => {
+    const blocked = new Set(baseBlocked);
+    for (const { condition } of routes) {
+      if (condition.spec.mode !== "continuous") continue;
+      const snapshot = snapshots.get(condition.metadata.id);
+      if (
+        !snapshot ||
+        snapshot.generation !== condition.metadata.generation ||
+        snapshot.resourceVersion !== condition.metadata.resourceVersion
+      ) {
+        blocked.add(condition.metadata.id);
       }
     }
-    const continuousRoutes = eventTypes.flatMap((type) =>
-      config.resourceStore
-        .readConditionRoutes(type, allowed)
-        .filter(({ condition }) => condition.spec.mode === "continuous"),
-    );
-    // Continuous watches track current state, not event history: evaluate only
-    // the newest matching journal snapshot per continuous Condition.
-    const latestIndexByConditionId = new Map<string, number>();
-    for (let idx = 0; idx < events.length; idx++) {
-      const event = events[idx]!;
-      for (const { condition } of continuousRoutes) {
-        if (matchesResourceObserverScope(condition, event) || matchesAppTaskConditionFacts(condition, event)) {
-          latestIndexByConditionId.set(condition.metadata.id, idx);
-        }
+    return blocked;
+  };
+
+  // A feedback notification can be lost before it reaches the journal.
+  // Read each wait's exact saved answer or selected report, not a later Task result.
+  // Use the normal Condition transition and trigger, taking the write lock only
+  // for actual mutations and rechecking route/Condition eligibility under it.
+  const recoveredTaskIds = new Set<string>();
+  if (eventTypes.includes("app.dependency.updated")) {
+    const feedbackRoutes = config.resourceStore.readConditionRoutes("app.dependency.updated", allowed);
+    for (const { condition, taskIds } of feedbackRoutes) {
+      if (conditionIds && !conditionIds.includes(condition.metadata.id)) continue;
+      if (!condition.spec.subject.startsWith("id:")) continue;
+      const itemId = condition.spec.subject.slice(3);
+      const item = getAppInboxItem(db, itemId);
+      if (!item || item.source.kind !== "app" || item.source.id !== descriptor.id) continue;
+      const source = AppTaskResourceStore.activeFromDb(db, item.appId);
+      const reports = item.taskAdmissionKey && item.waitingOn?.kind === "task" && source && !source.isCancelled(item.waitingOn.id)
+        ? (["progress", "failure"] as const).flatMap((kind) => {
+            const report = readAppTaskAdmissionOutcome({ resourceStore: source }, item.waitingOn!.id, item.taskAdmissionKey!, kind);
+            return report ? [{ kind, report }] : [];
+          }).sort((a, b) => (a.report.reportRevision ?? 1) - (b.report.reportRevision ?? 1))
+        : [];
+      const feedbackCandidates: Array<
+        | {
+            kind: "progress" | "failure";
+            report: (typeof reports)[number]["report"];
+            event: NonNullable<ReturnType<typeof appInputFeedbackEvent>>;
+          }
+        | {
+            kind: "done";
+            event: NonNullable<ReturnType<typeof appInputFeedbackEvent>>;
+          }
+      > = reports.map(({ kind, report }) => ({ kind, report, event: appInputFeedbackEvent(item, report, "blocked")! }));
+      if (item.status === "done" && item.result) {
+        feedbackCandidates.push({ kind: "done", event: appInputFeedbackEvent(item, item.result, "done")! });
+      }
+      const candidateTaskIds = taskIds.filter((id) => allowed.has(id));
+      if (candidateTaskIds.length === 0) continue;
+      for (const candidate of feedbackCandidates) {
+        const { event } = candidate;
+        if (!matchesAppTaskCondition(condition, event, config.resourceStore)) continue;
+        const wakes = stateTransaction(config.resourceStore.db, () => {
+          const txDb = config.resourceStore.db;
+          const currentItem = getAppInboxItem(txDb, itemId);
+          if (
+            !currentItem ||
+            currentItem.source.kind !== "app" ||
+            currentItem.source.id !== descriptor.id ||
+            currentItem.appId !== item.appId ||
+            !isDeepStrictEqual(currentItem.waitingOn, item.waitingOn)
+          ) {
+            return [];
+          }
+          if (candidate.kind === "done") {
+            if (
+              currentItem.status !== "done" ||
+              !currentItem.result ||
+              !isDeepStrictEqual(currentItem.result, item.result)
+            ) {
+              return [];
+            }
+          } else {
+            if (
+              !currentItem.taskAdmissionKey ||
+              currentItem.taskAdmissionKey !== item.taskAdmissionKey ||
+              currentItem.waitingOn?.kind !== "task" ||
+              currentItem.waitingOn.id !== item.waitingOn?.id
+            ) {
+              return [];
+            }
+            const currentSource = AppTaskResourceStore.activeFromDb(txDb, currentItem.appId);
+            if (!currentSource || currentSource.isCancelled(currentItem.waitingOn.id)) {
+              return [];
+            }
+            const currentReport = readAppTaskAdmissionOutcome(
+              { resourceStore: currentSource },
+              currentItem.waitingOn.id,
+              currentItem.taskAdmissionKey,
+              candidate.kind,
+            );
+            if (
+              !currentReport ||
+              currentReport.attemptId !== candidate.report.attemptId ||
+              currentReport.generation !== candidate.report.generation ||
+              currentReport.reportRevision !== candidate.report.reportRevision
+            ) {
+              return [];
+            }
+          }
+          const currentRoutes = config.resourceStore.readConditionRoutes("app.dependency.updated", candidateTaskIds);
+          const txBlockedConditionIds = blockedStaleContinuousConditionIds(
+            currentRoutes,
+            continuousSnapshotById,
+          );
+          const current = currentRoutes.find(
+            (route) =>
+              route.condition.metadata.id === condition.metadata.id &&
+              route.condition.metadata.generation === condition.metadata.generation,
+          );
+          if (
+            !current ||
+            txBlockedConditionIds.has(current.condition.metadata.id) ||
+            !matchesAppTaskCondition(current.condition, event, config.resourceStore)
+          ) {
+            return [];
+          }
+          const eligibleTaskIds = current.taskIds.filter((id) => allowed.has(id));
+          if (eligibleTaskIds.length === 0) return [];
+          const applied = trackAppTaskConditionEventForTasks(config, event, eligibleTaskIds, txBlockedConditionIds);
+          for (const { condition: updatedCondition } of config.resourceStore.readConditionRoutes(
+            "app.dependency.updated",
+            eligibleTaskIds,
+          )) {
+            if (
+              updatedCondition.spec.mode !== "continuous" ||
+              txBlockedConditionIds.has(updatedCondition.metadata.id)
+            ) {
+              continue;
+            }
+            continuousSnapshotById.set(updatedCondition.metadata.id, {
+              generation: updatedCondition.metadata.generation,
+              resourceVersion: updatedCondition.metadata.resourceVersion,
+            });
+          }
+          return applied;
+        });
+        for (const wake of wakes) recoveredTaskIds.add(wake.taskId);
       }
     }
-    const wakes = events.flatMap((event, idx) => {
-      const blockedConditionIds = new Set<string>();
-      for (const { condition } of continuousRoutes) {
-        if (latestIndexByConditionId.get(condition.metadata.id) !== idx) {
-          blockedConditionIds.add(condition.metadata.id);
-        }
+  }
+
+  // Continuous watches track current state, not event history: evaluate only
+  // the newest matching journal snapshot per continuous Condition.
+  const latestIndexByConditionId = new Map<string, number>();
+  for (let idx = 0; idx < events.length; idx++) {
+    const event = events[idx]!;
+    for (const { condition } of continuousRoutes) {
+      if (matchesResourceObserverScope(condition, event) || matchesAppTaskConditionFacts(condition, event)) {
+        latestIndexByConditionId.set(condition.metadata.id, idx);
       }
-      const taskIds = matchingAppTaskConditionTaskIds(config, event, allowed, blockedConditionIds);
-      return trackAppTaskConditionEventForTasks(config, event, taskIds, blockedConditionIds);
+    }
+  }
+
+  for (let idx = 0; idx < events.length; idx++) {
+    const event = events[idx]!;
+    const blockedConditionIds = new Set<string>();
+    for (const { condition } of continuousRoutes) {
+      if (latestIndexByConditionId.get(condition.metadata.id) !== idx) {
+        blockedConditionIds.add(condition.metadata.id);
+      }
+    }
+    const candidateTaskIds = matchingAppTaskConditionTaskIds(config, event, allowed, blockedConditionIds);
+    if (candidateTaskIds.length === 0) continue;
+    const eventType = typeof event.type === "string" ? event.type : "";
+    const wakes = stateTransaction(config.resourceStore.db, () => {
+      const txBlockedConditionIds = blockedStaleContinuousConditionIds(
+        config.resourceStore.readConditionRoutes(eventType, candidateTaskIds),
+        continuousSnapshotById,
+        blockedConditionIds,
+      );
+      const eligibleTaskIds = matchingAppTaskConditionTaskIds(config, event, candidateTaskIds, txBlockedConditionIds);
+      if (eligibleTaskIds.length === 0) return [];
+      return trackAppTaskConditionEventForTasks(config, event, eligibleTaskIds, txBlockedConditionIds);
     });
-    return [...new Set([...recoveredTaskIds, ...wakes.map((wake) => wake.taskId)])];
-  });
+    for (const wake of wakes) recoveredTaskIds.add(wake.taskId);
+  }
+  return [...recoveredTaskIds];
 }
