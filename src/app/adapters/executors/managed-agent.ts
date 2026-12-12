@@ -27,6 +27,7 @@ import {
   rejectConvergedDirectAgentResidue,
 } from "./agent-workspace.js";
 import { taskExecutionContext } from "./task-context.js";
+import { routeTaskWithDecisionModel } from "./decision-router.js";
 
 function firstNonEmptyString(...values: unknown[]): string | null {
   for (const v of values) if (typeof v === "string" && v.trim()) return v.trim();
@@ -312,7 +313,7 @@ async function executeTaskAgent(
   const restoredSessionMessages = loadTaskPiSession(descriptor.id, task.id, attempt.role.agent);
   const attemptInputSection = formatAttemptInputSection(reconciliationEvents, descriptor.id, task.id);
 
-  const prompt = restoredSessionMessages
+  const basePrompt = restoredSessionMessages
     ? [
         `## Incremental Task Wake (task=${task.id}, gen=${task.generation}, rv=${attempt.resourceVersion})`,
         "Continue this Task from the prior session context. Only new/changed state is shown below.",
@@ -346,6 +347,11 @@ async function executeTaskAgent(
         ...formatCompactDependencyCatalog(dependencyCatalog),
         ...attemptInputSection,
       ].join("\n");
+
+  const decisionRoute = await routeTaskWithDecisionModel(basePrompt);
+  const prompt = decisionRoute?.playbookHint
+    ? `${basePrompt}\n\n> Proactive context hint (read on demand if needed): \`${decisionRoute.playbookHint}\``
+    : basePrompt;
 
   const taskContext = taskExecutionContext(input, definitions);
   const admissionOptions = {
