@@ -116,12 +116,13 @@ export async function prepareAgents(
   const fileWritePolicy = readFileWritePolicy(effectiveSharedRoot, opts.projectRoot);
   const baseModels = getStableBaseModels(opts.models);
   const hasReleaseModelsFile = existsSync(resolve(effectiveSharedRoot, "models.json"));
+  const hasLocalModelsFile = Boolean(process.env.MAY_LOCAL_MODELS_FILE?.trim());
   const hasCustomBaseModels = Object.keys(baseModels).length > 0;
   const allErrors: ValidationError[] = [];
   let models: Record<string, ModelWithApiKey>;
   try {
     models =
-      hasReleaseModelsFile || !hasCustomBaseModels
+      hasReleaseModelsFile || hasLocalModelsFile || !hasCustomBaseModels
         ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
         : { ...baseModels };
   } catch (error) {

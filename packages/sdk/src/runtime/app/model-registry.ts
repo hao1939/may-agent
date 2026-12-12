@@ -61,9 +61,11 @@ export type ProviderJsonEntry = {
   models?: ModelJsonEntry[];
 };
 
-/** Pi-style declarative models.json schema (`providers.<id>.models[]`). */
+/** Pi-style declarative models.json schema (`providers.<id>.models[]`, plus optional logical `roles`). */
 export type ModelsJsonConfig = {
   providers: Record<string, ProviderJsonEntry>;
+  /** Optional logical role -> concrete model ID mappings (e.g. { "coding": "inkling-2-mini" }). */
+  roles?: Record<string, string>;
 };
 
 export type CreateModelRegistryOptions = {
@@ -128,6 +130,7 @@ export function applyModelsJsonConfig(
   config: ModelsJsonConfig,
   env: NodeJS.ProcessEnv,
   pendingFallbacks: Map<string, string>,
+  pendingRoles?: Map<string, string>,
 ): void {
   const defaultBaseUrl = env.MODEL_BASE_URL || "http://localhost:4000";
   const defaultApiKey = env.MODEL_API_KEY || "not-needed";
@@ -219,12 +222,22 @@ export function applyModelsJsonConfig(
       }
     }
   }
+
+  if (pendingRoles && config.roles && typeof config.roles === "object") {
+    for (const [role, targetId] of Object.entries(config.roles)) {
+      const trimmedRole = role.trim();
+      const trimmedTarget = typeof targetId === "string" ? targetId.trim() : "";
+      if (!trimmedRole || !trimmedTarget) continue;
+      pendingRoles.set(trimmedRole, trimmedTarget);
+    }
+  }
 }
 
 /**
  * Build the active model registry from the SDK's declarative `default-models.json`
  * baseline plus an optional `pi-agent`-style `shared/models.json` overlay
- * (`options.config`, `options.modelsFile`, `env.MAY_MODELS_FILE`, or `options.sharedRoot/models.json`).
+ * (`options.config`, `options.modelsFile`, `env.MAY_MODELS_FILE`, or `options.sharedRoot/models.json`),
+ * followed by an optional deployment-local `env.MAY_LOCAL_MODELS_FILE` overlay.
  */
 export function createModelRegistry(
   env: NodeJS.ProcessEnv = process.env,
@@ -232,8 +245,9 @@ export function createModelRegistry(
 ): ModelRegistry {
   const registry: ModelRegistry = {};
   const pendingFallbacks = new Map<string, string>();
+  const pendingRoles = new Map<string, string>();
 
-  applyModelsJsonConfig(registry, defaultModels as unknown as ModelsJsonConfig, env, pendingFallbacks);
+  applyModelsJsonConfig(registry, defaultModels as unknown as ModelsJsonConfig, env, pendingFallbacks, pendingRoles);
 
   if (options?.baseModels) {
     for (const [id, model] of Object.entries(options.baseModels)) {
@@ -250,24 +264,31 @@ export function createModelRegistry(
   let overlayLabel = "default-models.json";
   if (options?.config) {
     overlayLabel = "inline models config";
-    applyModelsJsonConfig(registry, options.config, env, pendingFallbacks);
+    applyModelsJsonConfig(registry, options.config, env, pendingFallbacks, pendingRoles);
   } else if (options?.modelsFile?.trim()) {
     const explicitFile = options.modelsFile.trim();
     const parsed = JSON.parse(readFileSync(explicitFile, "utf8")) as ModelsJsonConfig;
     overlayLabel = explicitFile;
-    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
+    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks, pendingRoles);
   } else if (options?.sharedRoot !== undefined) {
     const sharedModelsFile = join(options.sharedRoot, "models.json");
     if (existsSync(sharedModelsFile)) {
       const parsed = JSON.parse(readFileSync(sharedModelsFile, "utf8")) as ModelsJsonConfig;
       overlayLabel = sharedModelsFile;
-      applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
+      applyModelsJsonConfig(registry, parsed, env, pendingFallbacks, pendingRoles);
     }
   } else if (env.MAY_MODELS_FILE?.trim()) {
     const envModelsFile = env.MAY_MODELS_FILE.trim();
     const parsed = JSON.parse(readFileSync(envModelsFile, "utf8")) as ModelsJsonConfig;
     overlayLabel = envModelsFile;
-    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
+    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks, pendingRoles);
+  }
+
+  const localModelsFile = env.MAY_LOCAL_MODELS_FILE?.trim();
+  if (localModelsFile && existsSync(localModelsFile)) {
+    const parsed = JSON.parse(readFileSync(localModelsFile, "utf8")) as ModelsJsonConfig;
+    overlayLabel = localModelsFile;
+    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks, pendingRoles);
   }
 
   for (const [modelId, fallbackId] of pendingFallbacks.entries()) {
@@ -284,5 +305,15 @@ export function createModelRegistry(
     }
     source.fallbackModel = target;
   }
+
+  for (const [role, targetId] of pendingRoles.entries()) {
+    const target = registry[targetId];
+    if (!target) {
+      throw new Error(`Role '${role}' in ${overlayLabel} references unknown model '${targetId}'`);
+    }
+    // Bind role name directly to the concrete model so runtime context, DB usage, and logs record the real provider/id.
+    registry[role] = target;
+  }
+
   return registry;
 }

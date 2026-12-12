@@ -587,4 +587,74 @@ describe("model registry", () => {
       { inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 0 },
     ]);
   });
+
+  it("applies MAY_LOCAL_MODELS_FILE overlay with logical roles while preserving concrete provider/id", () => {
+    const dir = mkdtempSync(join(tmpdir(), "may-local-models-"));
+    try {
+      const sharedDir = join(dir, "shared");
+      const localFile = join(dir, "local-models.json");
+      writeFileSync(
+        localFile,
+        JSON.stringify({
+          providers: {
+            "local-llama": {
+              baseUrl: "$LOCAL_LLAMA_BASE_URL",
+              apiKey: "local",
+              api: "openai-completions",
+              models: [
+                {
+                  id: "inkling-2-mini",
+                  name: "Inkling 2 Mini",
+                  reasoning: true,
+                  input: ["text", "image"],
+                  contextWindow: 131072,
+                  maxTokens: 16384,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                  compat: { supportsDeveloperRole: false, supportsStrictMode: false, maxTokensField: "max_tokens" },
+                },
+              ],
+            },
+          },
+          roles: {
+            coding: "inkling-2-mini",
+            "gpt-6.1-sol": "inkling-2-mini",
+          },
+        }),
+      );
+
+      const registry = createModelRegistry(
+        {
+          LOCAL_LLAMA_BASE_URL: "http://127.0.0.1:9931/v1",
+          MAY_LOCAL_MODELS_FILE: localFile,
+        },
+        { sharedRoot: sharedDir },
+      );
+
+      // Both logical role and remapped legacy ID resolve to the real concrete provider/id
+      expect(registry["coding"]).toBe(registry["inkling-2-mini"]);
+      expect(registry["coding"]).toMatchObject({
+        provider: "local-llama",
+        id: "inkling-2-mini",
+        baseUrl: "http://127.0.0.1:9931/v1",
+      });
+      expect(registry["gpt-6.1-sol"]).toMatchObject({
+        provider: "local-llama",
+        id: "inkling-2-mini",
+      });
+
+      expect(() =>
+        createModelRegistry(
+          {},
+          {
+            config: {
+              providers: {},
+              roles: { coding: "nonexistent-model" },
+            },
+          },
+        ),
+      ).toThrow(/unknown model 'nonexistent-model'/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
