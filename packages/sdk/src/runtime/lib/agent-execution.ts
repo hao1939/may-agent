@@ -996,6 +996,13 @@ const SEQUENTIAL_TOOL_NAMES = new Set([
 ]);
 
 export const DEFAULT_MODEL_REQUEST_TIMEOUT_MS = 300_000;
+
+export function resolveModelRequestTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.MAY_MODEL_REQUEST_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_MODEL_REQUEST_TIMEOUT_MS;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MODEL_REQUEST_TIMEOUT_MS;
+}
 const GITHUB_COPILOT_IDE_TOKEN_EXPIRED_PATTERN =
   /Github_copilotException\s*-\s*IDE token expired:\s*unauthorized:\s*token expired/i;
 
@@ -1226,16 +1233,15 @@ function normalizeContextForModel(model: Model<Api>, context: Parameters<SimpleS
   } as Parameters<SimpleStreamFunction>[1];
 }
 
-const boundedStreamSimple = withGithubCopilotIdeTokenRecovery((model, context, options) =>
-  streamSimple(model, normalizeContextForModel(model, context), {
+const boundedStreamSimple = withGithubCopilotIdeTokenRecovery((model, context, options) => {
+  const timeoutMs = options?.timeoutMs ?? resolveModelRequestTimeoutMs();
+  return streamSimple(model, normalizeContextForModel(model, context), {
     ...options,
-    signal: options?.signal
-      ? AbortSignal.any([options.signal, AbortSignal.timeout(DEFAULT_MODEL_REQUEST_TIMEOUT_MS)])
-      : AbortSignal.timeout(DEFAULT_MODEL_REQUEST_TIMEOUT_MS),
-    timeoutMs: options?.timeoutMs ?? DEFAULT_MODEL_REQUEST_TIMEOUT_MS,
+    signal: options?.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+    timeoutMs,
     maxRetries: options?.maxRetries ?? 1,
-  }),
-);
+  });
+});
 
 export type PreparedAgentExecution = {
   preparation: PreparationMeasurement;
