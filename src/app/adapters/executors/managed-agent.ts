@@ -3,10 +3,10 @@ import {
   admitTaskResultForSchema,
   taskAgentResultSchema as appTaskAgentResultSchema,
 } from "@may-agent/sdk/app";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import { createFinishTool } from "@may-agent/sdk/runtime";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { resolvedExecutionRecipient } from "../../../lib/execution-recipient.js";
 import type { SubagentManager } from "../../../lib/manager.js";
@@ -201,6 +201,104 @@ function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
   };
 }
 
+const INLINE_ATTEMPT_INPUT_LIMIT_BYTES = 3_000;
+const MAX_TASK_PI_SESSION_BYTES = 60_000;
+
+function taskSessionDir(appId: string, taskId: string): string {
+  const stateRoot = process.env.STATE_DIR?.trim() || "/tmp/may-agent-state";
+  const safeKey = `${appId}__${taskId}`.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120);
+  return join(stateRoot, "task-sessions", safeKey);
+}
+
+function formatCompactDependencyCatalog(catalog: ReturnType<TaskAgentInput["dependencies"]["slice"]>): string[] {
+  if (!catalog.length) return [];
+  const lines = [
+    "",
+    "## Installed Apps (read project.json for full details)",
+    ...catalog.map((dep) => {
+      const rec = dep as Record<string, unknown>;
+      const id = String(rec.appId ?? rec.id ?? "unknown");
+      const owner = rec.owner ? ` (owner: ${String(rec.owner)})` : "";
+      const summary = String(rec.description ?? rec.goal ?? "").replace(/\s+/g, " ").slice(0, 140);
+      return `- \`${id}\`${owner}${summary ? `: ${summary}` : ""}`;
+    }),
+  ];
+  return lines;
+}
+
+function formatAttemptInputSection(
+  reconciliationEvents: TaskAttempt["events"],
+  appId: string,
+  taskId: string,
+): string[] {
+  if (!reconciliationEvents.items.length && !reconciliationEvents.continuedInputs?.length) return [];
+  const compactJson = JSON.stringify(reconciliationEvents);
+  if (Buffer.byteLength(compactJson) <= INLINE_ATTEMPT_INPUT_LIMIT_BYTES) {
+    return ["", "## Assigned Attempt Input", "```json", compactJson, "```"];
+  }
+  const dir = taskSessionDir(appId, taskId);
+  mkdirSync(dir, { recursive: true });
+  const spillPath = join(dir, "attempt-input.json");
+  writeFileSync(spillPath, JSON.stringify(reconciliationEvents, null, 2), "utf8");
+  const latestItem = reconciliationEvents.items[reconciliationEvents.items.length - 1];
+  const latestComm = reconciliationEvents.communication?.[reconciliationEvents.communication.length - 1];
+  const summary = {
+    spilledTo: spillPath,
+    totalBytes: Buffer.byteLength(compactJson),
+    itemCount: reconciliationEvents.items.length,
+    communicationCount: reconciliationEvents.communication?.length ?? 0,
+    continuedInputCount: reconciliationEvents.continuedInputs?.length ?? 0,
+    ...(latestComm ? { latestCommunication: latestComm } : {}),
+    ...(latestItem ? { latestItem } : {}),
+  };
+  const summaryJson = JSON.stringify(summary);
+  return [
+    "",
+    "## Assigned Attempt Input (summary — read full JSON from `spilledTo` only if needed)",
+    "```json",
+    summaryJson.length <= INLINE_ATTEMPT_INPUT_LIMIT_BYTES
+      ? summaryJson
+      : JSON.stringify({
+          spilledTo: spillPath,
+          totalBytes: Buffer.byteLength(compactJson),
+          itemCount: reconciliationEvents.items.length,
+          communicationCount: reconciliationEvents.communication?.length ?? 0,
+          continuedInputCount: reconciliationEvents.continuedInputs?.length ?? 0,
+        }),
+    "```",
+  ];
+}
+
+function loadTaskPiSession(appId: string, taskId: string, agent: string): AgentMessage[] | undefined {
+  if (process.env.MAY_INCREMENTAL_SESSIONS === "0") return undefined;
+  try {
+    const filePath = join(taskSessionDir(appId, taskId), "pi-session.json");
+    if (!existsSync(filePath)) return undefined;
+    const raw = readFileSync(filePath, "utf8");
+    if (Buffer.byteLength(raw) > MAX_TASK_PI_SESSION_BYTES) return undefined;
+    const parsed = JSON.parse(raw) as { taskId?: string; agent?: string; messages?: unknown };
+    if (parsed.taskId !== taskId || parsed.agent !== agent || !Array.isArray(parsed.messages) || parsed.messages.length === 0) {
+      return undefined;
+    }
+    return parsed.messages as AgentMessage[];
+  } catch {
+    return undefined;
+  }
+}
+
+function saveTaskPiSession(appId: string, taskId: string, agent: string, messages: AgentMessage[] | undefined): void {
+  if (process.env.MAY_INCREMENTAL_SESSIONS === "0" || !messages || messages.length === 0) return;
+  try {
+    const payload = JSON.stringify({ taskId, agent, messages });
+    if (Buffer.byteLength(payload) > MAX_TASK_PI_SESSION_BYTES) return;
+    const dir = taskSessionDir(appId, taskId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "pi-session.json"), payload, "utf8");
+  } catch {
+    // Best-effort cache; may.db remains durable source of truth.
+  }
+}
+
 async function executeTaskAgent(
   input: TaskAgentInput,
   manager: SubagentManager,
@@ -211,48 +309,43 @@ async function executeTaskAgent(
   const reconciliationEvents = attempt.events;
   const trace = childEventTrace(event);
   const dependencyCatalog = input.dependencies;
-  const prompt = [
-    ...(attempt.events.communication?.length
-      ? [
-          "This Task handles communication through saved input context. Use communication changes in finish() to publish a message, accept/refine an ask, or record its disposition. Select inputId from events.inputs; infra retains the recipient and delivery route. Keep the original human promise when requesting a contribution from another Task. A message does not imply fulfillment or convergence: use ordinary waiting/continue/requests/Conditions while work remains. Request records alone do not schedule execution. Keep background work quiet unless a useful message is owed. Read every assigned Request in events.communication before working. Close a Request only with its own explanation and evidence. An open Request requires continuing work or a real wait, and prevents convergence. Use requests plus request Conditions to commission independent work and receive its result; the original human promise stays here.",
-        ]
-      : []),
-    "## Reconciliation Task",
-    "```json",
-    JSON.stringify(
-      {
-        appId: descriptor.id,
-        taskId: task.id,
-        generation: task.generation,
-        resourceVersion: attempt.resourceVersion,
-        agent: attempt.role.agent,
-        outcome: task.outcome,
-        acceptance: task.acceptance,
-        input: task.input ?? {},
-        children: projectAppTaskChildPromptContext(input.childContext),
-        waits: attempt.waits,
-        paths: input.executionPaths,
-        declaredOutputs: attempt.declaredOutputPaths,
-        ...(attempt.previousAttempt ? { previousAttempt: attempt.previousAttempt } : {}),
-      },
-      null,
-      2,
-    ),
-    "```",
-    ...(dependencyCatalog.length
-      ? [
-          "",
-          "## Installed Apps",
-          "Choose the accountable App by responsibility. These are the currently installed App request targets:",
-          "```json",
-          JSON.stringify(dependencyCatalog, null, 2),
-          "```",
-        ]
-      : []),
-    ...(reconciliationEvents.items.length || reconciliationEvents.continuedInputs?.length
-      ? ["", "## Assigned Attempt Input", "```json", JSON.stringify(reconciliationEvents, null, 2), "```"]
-      : []),
-  ].join("\n");
+  const restoredSessionMessages = loadTaskPiSession(descriptor.id, task.id, attempt.role.agent);
+  const attemptInputSection = formatAttemptInputSection(reconciliationEvents, descriptor.id, task.id);
+
+  const prompt = restoredSessionMessages
+    ? [
+        `## Incremental Task Wake (task=${task.id}, gen=${task.generation}, rv=${attempt.resourceVersion})`,
+        "Continue this Task from the prior session context. Only new/changed state is shown below.",
+        ...(attempt.waits?.length ? ["", "### Active Waits", "```json", JSON.stringify(attempt.waits), "```"] : []),
+        ...attemptInputSection,
+      ].join("\n")
+    : [
+        ...(attempt.events.communication?.length
+          ? [
+              "This Task handles communication through saved input context. Use communication changes in finish() to publish a message, accept/refine an ask, or record its disposition. Select inputId from events.inputs; infra retains the recipient and delivery route. Keep the original human promise when requesting a contribution from another Task. A message does not imply fulfillment or convergence: use ordinary waiting/continue/requests/Conditions while work remains. Request records alone do not schedule execution. Keep background work quiet unless a useful message is owed. Read every assigned Request in events.communication before working. Close a Request only with its own explanation and evidence. An open Request requires continuing work or a real wait, and prevents convergence. Use requests plus request Conditions to commission independent work and receive its result; the original human promise stays here.",
+            ]
+          : []),
+        "## Reconciliation Task",
+        "```json",
+        JSON.stringify({
+          appId: descriptor.id,
+          taskId: task.id,
+          generation: task.generation,
+          resourceVersion: attempt.resourceVersion,
+          agent: attempt.role.agent,
+          outcome: task.outcome,
+          acceptance: task.acceptance,
+          input: task.input ?? {},
+          children: projectAppTaskChildPromptContext(input.childContext),
+          waits: attempt.waits,
+          paths: input.executionPaths,
+          declaredOutputs: attempt.declaredOutputPaths,
+          ...(attempt.previousAttempt ? { previousAttempt: attempt.previousAttempt } : {}),
+        }),
+        "```",
+        ...formatCompactDependencyCatalog(dependencyCatalog),
+        ...attemptInputSection,
+      ].join("\n");
 
   const taskContext = taskExecutionContext(input, definitions);
   const admissionOptions = {
@@ -307,6 +400,7 @@ async function executeTaskAgent(
     toolPolicy: "full" as const,
     timeout: input.executionTimeoutMs,
     executionRoot: input.executionPaths.workspaceDir,
+    ...(restoredSessionMessages ? { initialMessages: restoredSessionMessages } : {}),
   };
   const definition = capturedAgentDefinition(definitions, attempt.role.agent);
   const dispatchAgent = () => definition
@@ -317,6 +411,9 @@ async function executeTaskAgent(
   let result: Awaited<ReturnType<typeof dispatchAgent>>;
   try {
     result = await dispatchAgent();
+    if (result.status === "done" && Array.isArray(result.messages) && result.messages.length > 0) {
+      saveTaskPiSession(descriptor.id, task.id, attempt.role.agent, result.messages);
+    }
   } finally {
     clearSoftDeadline();
     const cleanupPlan = await planCanonicalAgentResidueCleanup(residueGuard);
