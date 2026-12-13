@@ -35,6 +35,46 @@ function firstNonEmptyString(...values: unknown[]): string | null {
   return null;
 }
 
+function extractInputKeys(events: TaskAttempt["events"]): string[] {
+  const keys = new Set<string>();
+  const scan = (node: unknown, depth = 0): void => {
+    if (depth > 5 || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node.slice(-10)) scan(item, depth + 1);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    for (const k of ["inputKey", "idempotencyKey", "inputId"]) {
+      if (typeof rec[k] === "string" && rec[k].trim()) keys.add(rec[k].trim());
+    }
+    for (const k of ["event", "data", "request", "input"]) {
+      if (rec[k]) scan(rec[k], depth + 1);
+    }
+  };
+  scan(events.items);
+  scan(events.communication);
+  return [...keys].slice(-8);
+}
+
+function summarizeAttemptInput(events: TaskAttempt["events"]): string {
+  const summary = {
+    itemCount: events.items?.length ?? 0,
+    communicationCount: events.communication?.length ?? 0,
+    continuedInputCount: events.continuedInputs?.length ?? 0,
+    inputKeys: extractInputKeys(events),
+    recentItems: (events.items ?? []).slice(-3).map((item) => {
+      const rec = item as Record<string, unknown>;
+      const ev = (rec.event as Record<string, unknown> | undefined) ?? {};
+      return {
+        observedAt: rec.observedAt,
+        type: ev.type,
+        message: extractLatestUserInput({ items: [item] } as TaskAttempt["events"]),
+      };
+    }),
+  };
+  return JSON.stringify(summary, null, 2);
+}
+
 function extractLatestUserInput(events: TaskAttempt["events"]): string | null {
   const candidates: unknown[] = [
     ...(events.items ?? []).slice(-3).reverse(),
@@ -390,8 +430,13 @@ async function executeTaskAgent(
     });
     if (reconciliationEvents.items.length || reconciliationEvents.continuedInputs?.length || reconciliationEvents.communication?.length) {
       manifestSlices.push({
+        id: "attempt_input_summary",
+        summary: `Compact summary of ${reconciliationEvents.items.length} event(s) & inputKeys`,
+        content: summarizeAttemptInput(reconciliationEvents),
+      });
+      manifestSlices.push({
         id: "attempt_input",
-        summary: `${reconciliationEvents.items.length} event(s), ${reconciliationEvents.communication?.length ?? 0} communication(s)`,
+        summary: `Full raw JSON (${reconciliationEvents.items.length} event(s), ${reconciliationEvents.communication?.length ?? 0} communication(s))`,
         content: JSON.stringify(reconciliationEvents),
       });
     }
@@ -422,12 +467,14 @@ async function executeTaskAgent(
   }
 
   const latestUserInput = extractLatestUserInput(reconciliationEvents);
+  const pendingInputKeys = extractInputKeys(reconciliationEvents);
 
   const basePrompt = restoredSessionMessages
     ? [
         `## Incremental Task Wake (task=${task.id}, gen=${task.generation}, rv=${attempt.resourceVersion})`,
         "Continue this Task from the prior session context. Only new/changed state is shown below.",
         ...(latestUserInput ? ["", `Latest message: ${latestUserInput}`] : []),
+        ...(pendingInputKeys.length ? [`Pending inputKeys: ${JSON.stringify(pendingInputKeys)}`] : []),
         ...(attempt.waits?.length ? ["", "### Active Waits", "```json", JSON.stringify(attempt.waits), "```"] : []),
         ...(useManifestMode ? ["", renderContextManifest(manifestSlices)] : attemptInputSection),
       ].join("\n")
@@ -436,8 +483,9 @@ async function executeTaskAgent(
           `## Focus (app=${descriptor.id}, task=${task.id}, agent=${attempt.role.agent})`,
           ...(task.outcome ? [`Outcome: ${String(task.outcome).slice(0, 300)}`] : []),
           ...(latestUserInput ? [`Latest user input: ${latestUserInput}`] : []),
+          ...(pendingInputKeys.length ? [`Pending inputKeys: ${JSON.stringify(pendingInputKeys)}`] : []),
           "",
-          "Extract the user's intention first. If you can answer directly, call `finish()` immediately. Otherwise call `load_context({ ids: [...] })` to pull only the slices you need (one at a time or batched), explore/verify until fulfilled, or reach out to the human if blocked.",
+          "Extract the intention first. If you can answer directly, call `finish()` immediately. Otherwise call `load_context({ ids: [...] })` for context slices and `load_capability({ packs: [...] })` before using extra tools (`coding`, `query_db`, `tasks`, `agents`). Keep working until fulfilled or human input is required.",
           "",
           renderContextManifest(manifestSlices),
         ].join("\n")
