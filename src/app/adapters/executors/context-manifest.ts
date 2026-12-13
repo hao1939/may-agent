@@ -29,14 +29,19 @@ export function renderContextManifest(slices: readonly ContextSlice[]): string {
 
 export function createLoadContextTool(slices: readonly ContextSlice[]): AgentTool {
   const byId = new Map(slices.map((s) => [s.id, s]));
+  const availableIds = [...byId.keys()];
   return {
     name: "load_context",
     label: "Load Context Slices",
-    description:
-      "Load one or more pre-collected context slices by ID from the Context Manifest. Call with a single ID to stay focused, or multiple IDs to batch-load.",
+    description: `Load one or more pre-collected context slices by exact ID (${availableIds.join(", ")}). Call with 1 ID to stay focused or multiple IDs to batch-load.`,
     parameters: Type.Object(
       {
-        ids: Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 10 }),
+        ids: Type.Array(
+          availableIds.length > 0
+            ? Type.Union(availableIds.map((id) => Type.Literal(id)))
+            : Type.String({ minLength: 1 }),
+          { minItems: 1, maxItems: 10 },
+        ),
         maxCharsPerSlice: Type.Optional(Type.Integer({ minimum: 256, maximum: 32_000 })),
       },
       { additionalProperties: false },

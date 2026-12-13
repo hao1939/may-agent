@@ -35,6 +35,32 @@ function firstNonEmptyString(...values: unknown[]): string | null {
   return null;
 }
 
+function extractLatestUserInput(events: TaskAttempt["events"]): string | null {
+  const candidates: unknown[] = [
+    ...(events.items ?? []).slice(-3).reverse(),
+    ...(events.communication ?? []).slice(-2).reverse(),
+  ];
+  const findText = (node: unknown, depth = 0): string | null => {
+    if (depth > 4 || !node) return null;
+    if (typeof node === "string") return node.trim() || null;
+    if (typeof node !== "object") return null;
+    const rec = node as Record<string, unknown>;
+    for (const key of ["message", "text", "body", "prompt", "content", "summary"]) {
+      if (typeof rec[key] === "string" && rec[key].trim()) return rec[key].trim();
+    }
+    for (const key of ["data", "input", "payload", "event"]) {
+      const nested = findText(rec[key], depth + 1);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  for (const item of candidates) {
+    const found = findText(item);
+    if (found) return found.slice(0, 600);
+  }
+  return null;
+}
+
 function capturedAgentDefinition(
   definitions: ReadonlyMap<string, SubagentDefinition> | undefined,
   agent: string,
@@ -395,19 +421,7 @@ async function executeTaskAgent(
     }
   }
 
-  const latestUserInput = (() => {
-    const items = reconciliationEvents.items ?? [];
-    const last = items[items.length - 1] as Record<string, unknown> | undefined;
-    if (!last) return null;
-    const text = firstNonEmptyString(
-      last.text,
-      last.message,
-      (last.data as Record<string, unknown> | undefined)?.text,
-      (last.data as Record<string, unknown> | undefined)?.message,
-      (last.input as Record<string, unknown> | undefined)?.text,
-    );
-    return text ? text.slice(0, 600) : null;
-  })();
+  const latestUserInput = extractLatestUserInput(reconciliationEvents);
 
   const basePrompt = restoredSessionMessages
     ? [
@@ -488,7 +502,11 @@ async function executeTaskAgent(
 
   const agentOptions = {
     taskContext,
-    contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}`,
+    ...(useManifestMode
+      ? {}
+      : {
+          contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}`,
+        }),
     taskBinding: taskContext.taskBinding,
     signal: attempt.signal,
     sessionStarted: (sessionId: string) => {
