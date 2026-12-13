@@ -125,11 +125,26 @@ function formatAvailableWatchersLine(observers: ReadonlyArray<AppObserver | Reso
   return ` AvailableWatchers (\`conditions: [{ watch, resource }]\`): ${items.join("; ")}; or use \`afterSeconds\` fallback.`;
 }
 
+function compactJsonSchema(node: unknown, depth = 0): unknown {
+  if (Array.isArray(node)) return node.map((item) => compactJsonSchema(item, depth + 1));
+  if (!node || typeof node !== "object") return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === "description" && depth > 0) continue;
+    out[key] = compactJsonSchema(value, depth + 1);
+  }
+  return out;
+}
+
 function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
   const base = createFinishTool({ projectRoot: input.executionPaths.workspaceDir });
+  const compactMode = process.env.MAY_COMPACT_TOOL_SCHEMAS === "1";
+  const resultSchema = compactMode
+    ? (compactJsonSchema(structuredClone(appTaskAgentResultSchema)) as Record<string, unknown>)
+    : structuredClone(appTaskAgentResultSchema);
   const managedOutputSchema = Type.Union([
     Type.Unsafe({
-      ...structuredClone(appTaskAgentResultSchema),
+      ...resultSchema,
       description: "Required when status is done: the canonical Task attempt result.",
     }),
     Type.Unknown({
@@ -402,7 +417,7 @@ async function executeTaskAgent(
     trace,
     requireFinish: true,
     createFinish: () => finish,
-    toolBindings: [reconcile],
+    toolBindings: process.env.MAY_COMPACT_TOOL_SCHEMAS === "1" ? [] : [reconcile],
     toolPolicy: "full" as const,
     timeout: input.executionTimeoutMs,
     executionRoot: input.executionPaths.workspaceDir,
