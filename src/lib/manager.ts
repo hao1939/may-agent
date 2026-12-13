@@ -3,6 +3,7 @@ import { type TSchema } from "typebox";
 import { AppTaskResourceStore } from "../app/core/state/app-task-resource-store.js";
 import { assertCurrentTaskActor } from "../app/core/tasks/task-actor.js";
 import { resolvedExecutionRecipient } from "./execution-recipient.js";
+import { buildProgressiveTools } from "./progressive-tools.js";
 import { observeTaskFeedback, taskDetailRoot, type TaskExecutionContext } from "./task-execution-context.js";
 import { drainSessionBashProcessGroups } from "@may-agent/sdk/runtime";
 /**
@@ -488,11 +489,17 @@ export class SubagentManager {
 
       // Create the same prepared model/tool loop used by direct callers. The
       // durable manager only adds persistence and system-event adapters around it.
-      const tools = bindToolsToExecutionScope(prepared.tools, () => this._sessions.get(sessionId)?.executionScope);
+      const allTools = bindToolsToExecutionScope(prepared.tools, () => this._sessions.get(sessionId)?.executionScope);
+      let agentRef: AgentRun | undefined;
+      const tools =
+        process.env.MAY_PROGRESSIVE_TOOLS === "1" && allTools.length > 4
+          ? buildProgressiveTools(allTools, () => agentRef).initialTools
+          : allTools;
       const agent = this._agentRunFactory({
         ...prepared.runner,
         initialState: { ...prepared.runner.initialState, tools },
       });
+      agentRef = agent;
       if (opts?.initialMessages) restoreAgentMessages(agent, opts.initialMessages);
       const restoredMessages = new Set<unknown>(agent.state.messages as unknown[]);
       agent.subscribe(usage.observe);
