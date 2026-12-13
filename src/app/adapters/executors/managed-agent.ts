@@ -41,14 +41,14 @@ function extractLatestUserInput(events: TaskAttempt["events"]): string | null {
     ...(events.communication ?? []).slice(-2).reverse(),
   ];
   const findText = (node: unknown, depth = 0): string | null => {
-    if (depth > 4 || !node) return null;
+    if (depth > 8 || !node) return null;
     if (typeof node === "string") return node.trim() || null;
     if (typeof node !== "object") return null;
     const rec = node as Record<string, unknown>;
-    for (const key of ["message", "text", "body", "prompt", "content", "summary"]) {
+    for (const key of ["message", "text", "body", "prompt", "content"]) {
       if (typeof rec[key] === "string" && rec[key].trim()) return rec[key].trim();
     }
-    for (const key of ["data", "input", "payload", "event"]) {
+    for (const key of ["request", "data", "input", "payload", "event", "context"]) {
       const nested = findText(rec[key], depth + 1);
       if (nested) return nested;
     }
