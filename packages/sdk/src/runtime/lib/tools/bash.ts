@@ -205,6 +205,13 @@ export const DEFAULT_BASH_TIMEOUT = 120;
  * its bounded result; replaying a multi-megabyte build log through the daemon
  * would make execution volume control-plane work.
  */
+export function resolveBashMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = env.MAY_BASH_MAX_OUTPUT_BYTES?.trim();
+	if (!raw) return DEFAULT_MAX_BYTES;
+	const parsed = Number(raw);
+	return Number.isInteger(parsed) && parsed >= 1024 ? parsed : DEFAULT_MAX_BYTES;
+}
+
 export const BASH_CAPTURE_TAIL_BYTES = DEFAULT_MAX_BYTES * 2;
 export const BASH_PROGRESS_INTERVAL_MS = 1_000;
 
@@ -556,13 +563,14 @@ export function createBashTool(cwd: string, options?: BashToolOptions): AgentToo
 				let chunksBytes = 0;
 				let lastProgressAt = 0;
 				// Keep more than we need so we have enough for truncation
-				const maxChunksBytes = DEFAULT_MAX_BYTES * 2;
+				const bashMaxBytes = resolveBashMaxBytes();
+				const maxChunksBytes = bashMaxBytes * 2;
 
 				const handleData = (data: Buffer) => {
 					totalBytes += data.length;
 
 					// Start writing to temp file once we exceed the threshold
-					if (!ops.retainsFullOutput && totalBytes > DEFAULT_MAX_BYTES && !tempFilePath) {
+					if (!ops.retainsFullOutput && totalBytes > bashMaxBytes && !tempFilePath) {
 						tempFilePath = getTempFilePath();
 						tempFileStream = createWriteStream(tempFilePath);
 						// Write all buffered chunks to the file
@@ -636,7 +644,7 @@ export function createBashTool(cwd: string, options?: BashToolOptions): AgentToo
 						const fullOutput = fullBuffer.toString("utf-8");
 
 						// Apply tail truncation
-						const truncation = truncateTail(fullOutput);
+						const truncation = truncateTail(fullOutput, { maxBytes: bashMaxBytes });
 						let outputText = truncation.content || "(no output)";
 						const sourceTotalBytes = totalOutputBytes ?? totalBytes;
 						const sourceBounded = sourceTotalBytes > totalBytes;
@@ -667,7 +675,7 @@ export function createBashTool(cwd: string, options?: BashToolOptions): AgentToo
 							} else if (truncation.truncatedBy === "lines") {
 								outputText += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. Full output: ${tempFilePath}]`;
 							} else {
-								outputText += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Full output: ${tempFilePath}]`;
+								outputText += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(bashMaxBytes)} limit). Full output: ${tempFilePath}]`;
 							}
 						}
 
