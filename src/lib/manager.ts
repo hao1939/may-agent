@@ -1257,22 +1257,35 @@ export class SubagentManager {
         }
         if (session.status === "interrupted") throw new Error("Session interrupted");
         if (session.requireFinish && !recoveredThrownFailure) {
-          const sendMessages = currentSendMessages();
-          const missingFinish = !extractFinishParams(sendMessages as any[]);
-          const terminalError =
-            extractLastAssistantError(sendMessages) ?? classifyTerminalAssistantFailure(sendMessages);
-          if (missingFinish && shouldAttemptWorkflowFinishRecovery(terminalError)) {
-            if (isRetryableEmptyAssistantFailure(terminalError) && sendMessages.length > 0) {
-              this.trimAndPersistTerminalEmptyAssistant(session);
+          for (let recoveryAttempt = 0; recoveryAttempt < 3; recoveryAttempt++) {
+            if (session.status === "interrupted") throw new Error("Session interrupted");
+            const sendMessages = currentSendMessages();
+            const missingFinish = !extractFinishParams(sendMessages as any[]);
+            if (!missingFinish) break;
+            const terminalError =
+              extractLastAssistantError(sendMessages) ?? classifyTerminalAssistantFailure(sendMessages);
+            if (shouldAttemptWorkflowFinishRecovery(terminalError)) {
+              const isEmpty = isRetryableEmptyAssistantFailure(terminalError);
+              if (isEmpty && sendMessages.length > 0) {
+                this.trimAndPersistTerminalEmptyAssistant(session);
+              }
+              const recoveryMsg =
+                isEmpty && recoveryAttempt > 0
+                  ? 'Your previous turn produced no visible tool call. Call finish({ "state": "converged", "summary": "<concise summary of what you completed>" }) directly now.'
+                  : workflowFinishRecoveryPrompt(session.outputSchema, terminalError);
+              await agent.prompt(recoveryMsg);
+              await agent.waitForIdle();
+              if (!isEmpty) break;
+            } else if (!terminalError) {
+              await agent.prompt(
+                "This invocation has not returned its structured output. Call finish() now with all required fields" +
+                  (session.outputSchema ? ", including the schema-validated output payload." : "."),
+              );
+              await agent.waitForIdle();
+              break;
+            } else {
+              break;
             }
-            await agent.prompt(workflowFinishRecoveryPrompt(session.outputSchema, terminalError));
-            await agent.waitForIdle();
-          } else if (missingFinish && !terminalError) {
-            await agent.prompt(
-              "This invocation has not returned its structured output. Call finish() now with all required fields" +
-                (session.outputSchema ? ", including the schema-validated output payload." : "."),
-            );
-            await agent.waitForIdle();
           }
         }
       });
