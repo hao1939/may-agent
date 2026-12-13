@@ -28,6 +28,7 @@ import {
 } from "./agent-workspace.js";
 import { taskExecutionContext } from "./task-context.js";
 import { routeTaskWithDecisionModel } from "./decision-router.js";
+import { createLoadContextTool, renderContextManifest, type ContextSlice } from "./context-manifest.js";
 
 function firstNonEmptyString(...values: unknown[]): string | null {
   for (const v of values) if (typeof v === "string" && v.trim()) return v.trim();
@@ -326,16 +327,93 @@ async function executeTaskAgent(
   const trace = childEventTrace(event);
   const dependencyCatalog = input.dependencies;
   const restoredSessionMessages = loadTaskPiSession(descriptor.id, task.id, attempt.role.agent);
+  const useManifestMode = process.env.MAY_CONTEXT_MANIFEST === "1";
   const attemptInputSection = formatAttemptInputSection(reconciliationEvents, descriptor.id, task.id);
+
+  // Step 0 ($0 deterministic Host pre-collection): build named slices for pull-on-demand loading
+  const manifestSlices: ContextSlice[] = [];
+  if (useManifestMode) {
+    const fullTaskDetails = JSON.stringify({
+      appId: descriptor.id,
+      taskId: task.id,
+      generation: task.generation,
+      resourceVersion: attempt.resourceVersion,
+      agent: attempt.role.agent,
+      outcome: task.outcome,
+      acceptance: task.acceptance,
+      input: task.input ?? {},
+      children: projectAppTaskChildPromptContext(input.childContext),
+      waits: attempt.waits,
+      paths: input.executionPaths,
+      declaredOutputs: attempt.declaredOutputPaths,
+      ...(attempt.previousAttempt ? { previousAttempt: attempt.previousAttempt } : {}),
+    });
+    manifestSlices.push({
+      id: "task_details",
+      summary: `Full task spec, acceptance, paths, waits (gen=${task.generation}, rv=${attempt.resourceVersion})`,
+      content: fullTaskDetails,
+    });
+    if (reconciliationEvents.items.length || reconciliationEvents.continuedInputs?.length || reconciliationEvents.communication?.length) {
+      manifestSlices.push({
+        id: "attempt_input",
+        summary: `${reconciliationEvents.items.length} event(s), ${reconciliationEvents.communication?.length ?? 0} communication(s)`,
+        content: JSON.stringify(reconciliationEvents),
+      });
+    }
+    if (dependencyCatalog.length) {
+      manifestSlices.push({
+        id: "installed_apps",
+        summary: `${dependencyCatalog.length} installed App target(s)`,
+        content: formatCompactDependencyCatalog(dependencyCatalog).join("\n").trim(),
+      });
+    }
+    for (const [id, relPath, summary] of [
+      ["playbook:common-sense", "shared/knowledge/common-sense-reference.md", "Full shared rules, Git/PR rules & DB schema footguns"],
+      ["playbook:may", "projects/may.app/agents/may/knowledge/operating-playbook.md", "May deputy authority, PR ownership, hygiene & Telegram cards"],
+      ["playbook:task-execution", "projects/alex.app/docs/2b-manual/task-execution-guide/SKILL.md", "Task Conditions, escalations, recovery & repair feedback"],
+    ] as const) {
+      const absPath = join(process.env.PROJECT_ROOT || "/app", relPath);
+      if (existsSync(absPath)) {
+        try {
+          manifestSlices.push({ id, summary, content: readFileSync(absPath, "utf8") });
+        } catch {}
+      }
+    }
+  }
+
+  const latestUserInput = (() => {
+    const items = reconciliationEvents.items ?? [];
+    const last = items[items.length - 1] as Record<string, unknown> | undefined;
+    if (!last) return null;
+    const text = firstNonEmptyString(
+      last.text,
+      last.message,
+      (last.data as Record<string, unknown> | undefined)?.text,
+      (last.data as Record<string, unknown> | undefined)?.message,
+      (last.input as Record<string, unknown> | undefined)?.text,
+    );
+    return text ? text.slice(0, 600) : null;
+  })();
 
   const basePrompt = restoredSessionMessages
     ? [
         `## Incremental Task Wake (task=${task.id}, gen=${task.generation}, rv=${attempt.resourceVersion})`,
         "Continue this Task from the prior session context. Only new/changed state is shown below.",
+        ...(latestUserInput ? ["", `Latest message: ${latestUserInput}`] : []),
         ...(attempt.waits?.length ? ["", "### Active Waits", "```json", JSON.stringify(attempt.waits), "```"] : []),
-        ...attemptInputSection,
+        ...(useManifestMode ? ["", renderContextManifest(manifestSlices)] : attemptInputSection),
       ].join("\n")
-    : [
+    : useManifestMode
+      ? [
+          `## Focus (app=${descriptor.id}, task=${task.id}, agent=${attempt.role.agent})`,
+          ...(task.outcome ? [`Outcome: ${String(task.outcome).slice(0, 300)}`] : []),
+          ...(latestUserInput ? [`Latest user input: ${latestUserInput}`] : []),
+          "",
+          "Extract the user's intention first. If you can answer directly, call `finish()` immediately. Otherwise call `load_context({ ids: [...] })` to pull only the slices you need (one at a time or batched), explore/verify until fulfilled, or reach out to the human if blocked.",
+          "",
+          renderContextManifest(manifestSlices),
+        ].join("\n")
+      : [
         ...(attempt.events.communication?.length
           ? [
               "This Task handles communication through saved input context. Use communication changes in finish() to publish a message, accept/refine an ask, or record its disposition. Select inputId from events.inputs; infra retains the recipient and delivery route. Keep the original human promise when requesting a contribution from another Task. A message does not imply fulfillment or convergence: use ordinary waiting/continue/requests/Conditions while work remains. Request records alone do not schedule execution. Keep background work quiet unless a useful message is owed. Read every assigned Request in events.communication before working. Close a Request only with its own explanation and evidence. An open Request requires continuing work or a real wait, and prevents convergence. Use requests plus request Conditions to commission independent work and receive its result; the original human promise stays here.",
@@ -417,7 +495,10 @@ async function executeTaskAgent(
     trace,
     requireFinish: true,
     createFinish: () => finish,
-    toolBindings: process.env.MAY_COMPACT_TOOL_SCHEMAS === "1" ? [] : [reconcile],
+    toolBindings: [
+      ...(process.env.MAY_COMPACT_TOOL_SCHEMAS === "1" ? [] : [reconcile]),
+      ...(useManifestMode && manifestSlices.length > 0 ? [createLoadContextTool(manifestSlices)] : []),
+    ],
     toolPolicy: "full" as const,
     timeout: input.executionTimeoutMs,
     executionRoot: input.executionPaths.workspaceDir,
