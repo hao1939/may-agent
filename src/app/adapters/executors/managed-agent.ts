@@ -200,8 +200,12 @@ function createThinFinishParameters() {
       }),
       summary: Type.String({ minLength: 1, description: "Short factual summary of what was done or decided." }),
       response: Type.Optional(Type.String({ description: "Plain-language reply to the human (only when replying to human)." })),
-      facts: Type.Optional(Type.Unknown()),
-      result: Type.Optional(Type.Unknown()),
+      facts: Type.Optional(Type.Array(Type.String())),
+      result: Type.Optional(
+        Type.Record(Type.String(), Type.Unknown(), {
+          description: "Optional structured JSON object (must be an object like { ... }, never a string; omit if unused).",
+        }),
+      ),
       requests: Type.Optional(Type.Array(Type.Unknown())),
       conditions: Type.Optional(Type.Array(Type.Unknown())),
     },
@@ -244,10 +248,19 @@ function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
       : `${base.description} Done output must satisfy the Task result contract; blocked output remains domain checkpoint data.`,
     parameters,
     execute: async (toolCallId, params, signal, onUpdate) => {
-      const raw = (params && typeof params === "object" && !Array.isArray(params) ? params : {}) as Record<
+      const raw = (params && typeof params === "object" && !Array.isArray(params) ? { ...params } : {}) as Record<
         string,
         unknown
       >;
+      // Tolerate minor scalar coercion from smaller/local models so finish() never loops on trivial type nits
+      if (compactMode) {
+        if (typeof raw.result === "string") {
+          raw.result = raw.result.trim() ? { text: raw.result.trim() } : undefined;
+        }
+        if (typeof raw.facts === "string") {
+          raw.facts = raw.facts.trim() ? [raw.facts.trim()] : undefined;
+        }
+      }
       const isFlatTaskResult =
         raw.status === undefined &&
         typeof raw.state === "string" &&
