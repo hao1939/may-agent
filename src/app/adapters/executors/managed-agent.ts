@@ -126,26 +126,29 @@ function formatAvailableWatchersLine(observers: ReadonlyArray<AppObserver | Reso
   return ` AvailableWatchers (\`conditions: [{ watch, resource }]\`): ${items.join("; ")}; or use \`afterSeconds\` fallback.`;
 }
 
-function compactJsonSchema(node: unknown, depth = 0): unknown {
-  if (Array.isArray(node)) return node.map((item) => compactJsonSchema(item, depth + 1));
-  if (!node || typeof node !== "object") return node;
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (key === "description" && depth > 0) continue;
-    out[key] = compactJsonSchema(value, depth + 1);
-  }
-  return out;
+function createThinFinishParameters() {
+  return Type.Object(
+    {
+      state: Type.Union([Type.Literal("converged"), Type.Literal("waiting"), Type.Literal("incomplete")], {
+        description: "converged=done/answered, waiting=awaiting requests/conditions, incomplete=partial/blocked",
+      }),
+      summary: Type.String({ minLength: 1, description: "Short factual summary of what was done or decided." }),
+      response: Type.Optional(Type.String({ description: "Plain-language reply to the human (only when replying to human)." })),
+      facts: Type.Optional(Type.Unknown()),
+      result: Type.Optional(Type.Unknown()),
+      requests: Type.Optional(Type.Array(Type.Unknown())),
+      conditions: Type.Optional(Type.Array(Type.Unknown())),
+    },
+    { additionalProperties: true },
+  );
 }
 
 function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
   const base = createFinishTool({ projectRoot: input.executionPaths.workspaceDir });
   const compactMode = process.env.MAY_COMPACT_TOOL_SCHEMAS === "1";
-  const resultSchema = compactMode
-    ? (compactJsonSchema(structuredClone(appTaskAgentResultSchema)) as Record<string, unknown>)
-    : structuredClone(appTaskAgentResultSchema);
   const managedOutputSchema = Type.Union([
     Type.Unsafe({
-      ...resultSchema,
+      ...structuredClone(appTaskAgentResultSchema),
       description: "Required when status is done: the canonical Task attempt result.",
     }),
     Type.Unknown({
@@ -155,21 +158,24 @@ function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
     description:
       "For status=done, return the canonical Task attempt result. For status=blocked, any domain checkpoint output is allowed.",
   });
-  const parameters = Type.Object(
-    {
-      status: Type.Union([Type.Literal("done"), Type.Literal("blocked")], {
-        description: "done requires canonical Task output; blocked retains unrestricted checkpoint output.",
-      }),
-      summary: Type.String({ pattern: "\\S" }),
-      output: Type.Optional(managedOutputSchema),
-      facts: Type.Optional(Type.Unknown()),
-    },
-    { additionalProperties: false },
-  );
+  const parameters = compactMode
+    ? createThinFinishParameters()
+    : Type.Object(
+        {
+          status: Type.Union([Type.Literal("done"), Type.Literal("blocked")], {
+            description: "done requires canonical Task output; blocked retains unrestricted checkpoint output.",
+          }),
+          summary: Type.String({ pattern: "\\S" }),
+          output: Type.Optional(managedOutputSchema),
+          facts: Type.Optional(Type.Unknown()),
+        },
+        { additionalProperties: false },
+      );
   return {
     ...base,
-    description:
-      `${base.description} Done output must satisfy the Task result contract; blocked output remains domain checkpoint data.`,
+    description: compactMode
+      ? "End this turn and submit your Task result. Pass { state, summary, response? } (extra contract fields allowed; validation feedback will guide fixes if needed)."
+      : `${base.description} Done output must satisfy the Task result contract; blocked output remains domain checkpoint data.`,
     parameters,
     execute: async (toolCallId, params, signal, onUpdate) => {
       const raw = (params && typeof params === "object" && !Array.isArray(params) ? params : {}) as Record<
@@ -187,13 +193,16 @@ function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
             output: raw,
           }
         : (raw as { status?: unknown; output?: unknown });
+      const hintSuffix = compactMode
+        ? '\nHint: Use { "state": "converged", "summary": "...", "response": "..." } to reply/complete, or { "state": "waiting", "summary": "...", "requests": [...], "conditions": [...] } to wait. Call load_context({ ids: ["schema:finish"] }) for the full schema.'
+        : "";
       if (report.status === "done") {
         const schemaAdmission = admitTaskResultForSchema(appTaskAgentResultSchema, report.output);
         if (!schemaAdmission?.ok) {
           return {
             content: [{
               type: "text" as const,
-              text: `finish() error: ${schemaAdmission?.error ?? "Done output must satisfy the Task result contract"}`,
+              text: `finish() error: ${schemaAdmission?.error ?? "Done output must satisfy the Task result contract"}${hintSuffix}`,
             }],
             details: undefined,
           };
@@ -210,7 +219,7 @@ function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
           ? admitted.summary
           : (input.validateResult?.(admitted as import("@may-agent/sdk/app").TaskReconcileResult) ?? null);
         if (problem) {
-          return { content: [{ type: "text" as const, text: `finish() error: ${problem}` }], details: undefined };
+          return { content: [{ type: "text" as const, text: `finish() error: ${problem}${hintSuffix}` }], details: undefined };
         }
       }
       return base.execute(toolCallId, report, signal, onUpdate);
@@ -367,6 +376,11 @@ async function executeTaskAgent(
         content: formatCompactDependencyCatalog(dependencyCatalog).join("\n").trim(),
       });
     }
+    manifestSlices.push({
+      id: "schema:finish",
+      summary: "Full TaskReconcileResult JSON schema (load only if finish() validation needs advanced fields)",
+      content: JSON.stringify(appTaskAgentResultSchema, null, 2),
+    });
     for (const [id, relPath, summary] of [
       ["playbook:common-sense", "shared/knowledge/common-sense-reference.md", "Full shared rules, Git/PR rules & DB schema footguns"],
       ["playbook:may", "projects/may.app/agents/may/knowledge/operating-playbook.md", "May deputy authority, PR ownership, hygiene & Telegram cards"],
