@@ -77,6 +77,8 @@ export type CreateModelRegistryOptions = {
   config?: ModelsJsonConfig;
   /** Initial caller-supplied models merged before the overlay so `enabled: false` removes matching entries. */
   baseModels?: Record<string, ModelWithApiKey>;
+  /** Caller-supplied model overrides applied after overlays and before logical role resolution. */
+  overrideModels?: Record<string, ModelWithApiKey>;
 };
 
 const UNPRICED_COST = {
@@ -306,7 +308,16 @@ export function createModelRegistry(
     source.fallbackModel = target;
   }
 
+  if (options?.overrideModels) {
+    for (const [id, model] of Object.entries(options.overrideModels)) {
+      registry[id] = { ...model } as ModelWithFallback;
+    }
+  }
+
   for (const [role, targetId] of pendingRoles.entries()) {
+    if (Object.prototype.hasOwnProperty.call(registry, role)) {
+      throw new Error(`Role '${role}' in ${overlayLabel} conflicts with existing concrete model ID '${role}'`);
+    }
     const target = registry[targetId];
     if (!target) {
       throw new Error(`Role '${role}' in ${overlayLabel} references unknown target model '${targetId}'`);

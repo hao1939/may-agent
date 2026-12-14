@@ -421,6 +421,62 @@ describe("model registry", () => {
     ).toThrow("Role 'strong'");
   });
 
+  it("rejects logical roles that collide with an existing concrete model ID", () => {
+    expect(() =>
+      createModelRegistry(
+        {},
+        {
+          config: {
+            roles: {
+              "gpt-6.2-sol": "claude-opus-5",
+            },
+          },
+        },
+      ),
+    ).toThrow("conflicts with existing concrete model ID");
+  });
+
+  it("applies overrideModels before role resolution so roles follow caller-only and overridden concrete models", () => {
+    const customModel = {
+      id: "caller-only-model",
+      name: "Caller Only",
+      api: "openai-completions" as const,
+      provider: "custom-caller" as never,
+      reasoning: false,
+      input: ["text"] as Array<"text" | "image">,
+      contextWindow: 32_768,
+      maxTokens: 4_096,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      baseUrl: "http://127.0.0.1:9999/v1",
+      apiKey: "caller-key",
+    };
+    const overriddenSol = {
+      ...customModel,
+      id: "gpt-6.1-sol",
+      name: "Overridden Sol",
+      baseUrl: "http://127.0.0.1:9998/v1",
+    };
+    const registry = createModelRegistry(
+      {},
+      {
+        config: {
+          roles: {
+            custom: "caller-only-model",
+            coding: "gpt-6.1-sol",
+          },
+        },
+        overrideModels: {
+          "caller-only-model": customModel,
+          "gpt-6.1-sol": overriddenSol,
+        },
+      },
+    );
+    expect(registry["custom"]?.id).toBe("caller-only-model");
+    expect(registry["custom"]?.baseUrl).toBe("http://127.0.0.1:9999/v1");
+    expect(registry["coding"]?.id).toBe("gpt-6.1-sol");
+    expect(registry["coding"]?.baseUrl).toBe("http://127.0.0.1:9998/v1");
+  });
+
   it.each([
     [{ id: "bad-zero-win", contextWindow: 0 }, "gpt-provider/bad-zero-win"],
     [{ id: "bad-neg-win", contextWindow: -100 }, "gpt-provider/bad-neg-win"],
