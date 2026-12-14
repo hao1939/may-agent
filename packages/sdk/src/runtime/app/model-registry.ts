@@ -310,7 +310,7 @@ export function createModelRegistry(
 
   if (options?.overrideModels) {
     for (const [id, model] of Object.entries(options.overrideModels)) {
-      registry[id] = { ...model } as ModelWithFallback;
+      registry[id] = model as ModelWithFallback;
     }
   }
 
