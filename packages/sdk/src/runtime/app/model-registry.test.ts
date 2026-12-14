@@ -95,10 +95,7 @@ describe("model registry", () => {
   it("loads the declarative default-models.json baseline when shared/models.json is absent, and allows enabled:false removal", () => {
     const emptyShared = mkdtempSync(join(tmpdir(), "may-empty-models-"));
     try {
-      const baseline = createModelRegistry(
-        { MAY_MODELS_FILE: join(emptyShared, "conflicting-external-models.json") },
-        { sharedRoot: emptyShared },
-      );
+      const baseline = createModelRegistry({}, { sharedRoot: emptyShared });
       expect(baseline["gemini-4-neon"]?.id).toBe("gemini-4-neon");
       expect(baseline["gpt-6.1-sol"]?.id).toBe("gpt-6.1-sol");
       expect(baseline["claude-opus-5"]?.id).toBe("claude-opus-5");
@@ -352,6 +349,76 @@ describe("model registry", () => {
     } finally {
       rmSync(sharedRoot, { recursive: true, force: true });
     }
+  });
+
+  it("overlays env.MAY_MODELS_FILE over sharedRoot/models.json and resolves logical roles to concrete provider/id models", () => {
+    const dir = mkdtempSync(join(tmpdir(), "may-roles-"));
+    try {
+      const envFile = join(dir, "local-models.json");
+      writeFileSync(
+        join(dir, "local-models.json"),
+        JSON.stringify({
+          providers: {
+            "local-llama": {
+              baseUrl: "http://127.0.0.1:8081/v1",
+              api: "openai-completions",
+              models: [
+                { id: "inkling-2-mini", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+              ],
+            },
+          },
+          roles: {
+            strong: "inkling-2-mini",
+            coding: "inkling-2-mini",
+            fast: "gpt-6.1-sol",
+          },
+        }),
+      );
+
+      // sharedRoot has a models.json mapping strong -> gpt-6.2-sol; MAY_MODELS_FILE must take precedence.
+      const sharedDir = mkdtempSync(join(tmpdir(), "may-shared-roles-"));
+      try {
+        writeFileSync(
+          join(sharedDir, "models.json"),
+          JSON.stringify({
+            roles: {
+              strong: "gpt-6.2-sol",
+            },
+          }),
+        );
+        const registry = createModelRegistry(
+          { MAY_MODELS_FILE: envFile },
+          { sharedRoot: sharedDir },
+        );
+        // Logical role resolves to the exact concrete ModelWithFallback (preserving true provider & id for telemetry).
+        expect(registry["strong"]).toBe(registry["inkling-2-mini"]);
+        expect(registry["strong"]?.provider).toBe("local-llama");
+        expect(registry["strong"]?.id).toBe("inkling-2-mini");
+        expect(registry["coding"]?.id).toBe("inkling-2-mini");
+        expect(registry["fast"]?.id).toBe("gpt-6.1-sol");
+        // Direct concrete model ID lookup remains backward compatible.
+        expect(registry["gpt-6.2-sol"]?.id).toBe("gpt-6.2-sol");
+      } finally {
+        rmSync(sharedDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects logical roles pointing to an unknown target model ID", () => {
+    expect(() =>
+      createModelRegistry(
+        {},
+        {
+          config: {
+            roles: {
+              strong: "does-not-exist",
+            },
+          },
+        },
+      ),
+    ).toThrow("Role 'strong'");
   });
 
   it.each([
