@@ -613,11 +613,13 @@ test("Host intent translation maps continue/wait/done and spills oversized Assig
           expect((waitSec as any).terminate).toBe(true);
           const done = await finish.execute("d1", { status: "done", summary: "All done", response: "Hi!" }, undefined, undefined);
           expect((done as any).terminate).toBe(true);
-          // Simulate real callAgent where compact finish({ status: "done", summary, response }) has no raw `output` field:
+          // Simulate real callAgent when model passes both status="done" and state="converged":
+          // raw structuredResult contains `status`, so executeTaskAgent must prefer acceptedFinishOutput.
           return {
             status: "done",
             sessionId: "trim-test",
             lastAssistantText: "All done",
+            structuredResult: { status: "done", state: "converged", summary: "All done" },
             messages: [],
             duration: "0s",
             outputDir: root,

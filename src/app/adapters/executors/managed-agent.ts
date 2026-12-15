@@ -306,7 +306,7 @@ function createManagedTaskFinish(
       result: Type.Optional(Type.Unknown({ description: "Verified structured result payload." })),
       waitUntil: Type.Optional(Type.Union([Type.String(), Type.Number()], { description: "ISO-8601 or epoch-ms wake time (when status=wait)." })),
       afterSeconds: Type.Optional(Type.Number({ description: "Relative wake delay in seconds (when status=wait)." })),
-      facts: Type.Optional(Type.Unknown()),
+      facts: Type.Optional(Type.Array(Type.String(), { description: "Short verified fact strings." })),
       requests: Type.Optional(Type.Array(Type.Unknown())),
       conditions: Type.Optional(Type.Array(Type.Unknown())),
       communication: Type.Optional(Type.Unknown()),
@@ -489,9 +489,15 @@ async function executeTaskAgent(
       runId: result.sessionId || null,
     });
   }
+  const resolvedStructuredResult = done
+    ? result.structuredResult !== undefined &&
+      admitTaskResultForSchema(appTaskAgentResultSchema, result.structuredResult)?.ok
+      ? result.structuredResult
+      : (acceptedFinishOutput ?? result.structuredResult)
+    : undefined;
   const handlerResult = rejectConvergedDirectAgentResidue(
     normalizeTaskHandlerResult(
-      done ? (result.structuredResult ?? acceptedFinishOutput) : undefined,
+      resolvedStructuredResult,
       {
         type: done ? "done" : "blocked",
         summary:
