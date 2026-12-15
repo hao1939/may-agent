@@ -1435,4 +1435,83 @@ describe("optional tool discovery & workflow direct injection", () => {
     expect(prepared.tools.map((t) => t.name)).toEqual(["read", "bash", "finish"]);
     expect(prepared.systemPrompt).not.toContain("Optional tools");
   });
+
+  test("toolDiscovery=auto with custom directTools always keeps finish and reconcile direct", () => {
+    const def = {
+      name: "custom-core",
+      description: "custom",
+      domain: "test",
+      model: { api: "openai-responses", provider: "fixture", id: "model-a" } as any,
+      tools: [
+        makeTool("read", "Read"),
+        makeTool("bash", "Bash"),
+        makeTool("edit", "Edit"),
+        makeTool("query_db", "SQL"),
+        makeTool("task_inspect", "Inspect"),
+        makeTool("reconcile", "Reconcile"),
+        createFinishTool({ projectRoot: "/tmp" }),
+      ],
+    };
+    const prepared = prepareAgentExecution({
+      definition: def,
+      projectRoot: "/tmp",
+      sessionId: "custom-core",
+      task: "Ping",
+      toolDiscovery: "auto",
+      directTools: ["bash"],
+    });
+    const names = prepared.tools.map((t) => t.name);
+    expect(names).toContain("finish");
+    expect(names).toContain("reconcile");
+    expect(names).toContain("find_tools");
+    expect(names).toContain("call_tool");
+  });
+
+  test("directTools without read/bash does not offload large tool output to unreadable files", async () => {
+    const bigText = "line-content-".repeat(2000);
+    const def = {
+      name: "no-reader-wf",
+      description: "wf",
+      domain: "test",
+      model: { api: "openai-responses", provider: "fixture", id: "model-a" } as any,
+      tools: [
+        makeTool("read", "Read"),
+        makeTool("query_db", "SQL", () => bigText),
+        createFinishTool({ projectRoot: "/tmp" }),
+      ],
+    };
+    const prepared = prepareAgentExecution({
+      definition: def,
+      projectRoot: "/tmp",
+      sessionId: "no-offload-wf",
+      task: "Query",
+      directTools: ["query_db"],
+    });
+    const q = prepared.tools.find((t) => t.name === "query_db")!;
+    const out = await q.execute("q1", { value: "SELECT 1" }, undefined, undefined);
+    expect((out.content[0] as any).text).toBe(bigText);
+  });
+
+  test("extractFinishParams preserves Host-normalized canonicalOutput for compact wait and done+result intents", async () => {
+    const { extractFinishParams } = await import("@may-agent/sdk/runtime");
+    const waitMsgs = [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call-w", name: "finish", arguments: { status: "wait", summary: "Paused", afterSeconds: 300, result: { step: 1 } } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call-w",
+        isError: false,
+        content: [{ type: "text", text: "✅ **DONE**: Paused" }],
+        details: { canonicalOutput: { state: "waiting", summary: "Paused", afterSeconds: 300, result: { step: 1 }, facts: [] } },
+      },
+    ];
+    const extracted = extractFinishParams(waitMsgs);
+    expect(extracted).toEqual({
+      status: "done",
+      summary: "Paused",
+      output: { state: "waiting", summary: "Paused", afterSeconds: 300, result: { step: 1 }, facts: [] },
+    });
+  });
 });

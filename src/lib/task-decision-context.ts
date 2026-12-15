@@ -146,16 +146,28 @@ function isEmptySectionValue(value: unknown): boolean {
 
 function compactInstalledAppsPreview(dependencies: unknown): unknown {
   if (!Array.isArray(dependencies) || dependencies.length === 0) return undefined;
-  return dependencies.map((entry) => {
+  let stripped = false;
+  const previewItems = dependencies.map((entry) => {
     if (!entry || typeof entry !== "object") return entry;
     const rec = entry as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.some((k) => k !== "id" && k !== "appId" && k !== "name" && k !== "description" && k !== "responsibility" && k !== "summary")) {
+      stripped = true;
+    }
     const id = String(rec.id ?? rec.appId ?? rec.name ?? "unknown");
-    const desc = String(rec.description ?? rec.responsibility ?? rec.summary ?? "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 120);
+    const rawDesc = String(rec.description ?? rec.responsibility ?? rec.summary ?? "").replace(/\s+/g, " ").trim();
+    if (rawDesc.length > 120) stripped = true;
+    const desc = rawDesc.slice(0, 120);
     return desc ? { id, description: desc } : { id };
   });
+  return stripped
+    ? {
+        omitted: true,
+        pointer: "/related/installedAppsAtAttemptStart",
+        preview: previewItems,
+        totalItems: dependencies.length,
+      }
+    : previewItems;
 }
 
 /** Shared facts for model presentation; the Task remains the only state authority. */

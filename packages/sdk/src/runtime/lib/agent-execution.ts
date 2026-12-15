@@ -693,6 +693,17 @@ function normalizedFinishFacts(args: Record<string, unknown>, historical: boolea
   return Object.keys(facts).length > 0 ? facts : undefined;
 }
 
+function findToolResultDetails(messages: any[], toolCallId: unknown): Record<string, unknown> | undefined {
+  if (typeof toolCallId !== "string" || !toolCallId) return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role === "toolResult" && msg.toolCallId === toolCallId && msg.details && typeof msg.details === "object") {
+      return msg.details as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
 export function extractFinishParams(messages: any[]): FinishParams | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
@@ -700,9 +711,27 @@ export function extractFinishParams(messages: any[]): FinishParams | null {
     for (const block of message.content) {
       const rawArgs = block?.arguments ?? block?.args;
       if (block?.type !== "toolCall" || (block.name !== "finish" && block.name !== "reconcile") || !rawArgs) continue;
-      if (!finishToolCallSucceeded(messages, block.id ?? block.toolCallId)) continue;
+      const callId = block.id ?? block.toolCallId;
+      if (!finishToolCallSucceeded(messages, callId)) continue;
       try {
         const args = (typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs) as Record<string, unknown>;
+        const details = findToolResultDetails(messages, callId);
+        if (details && details.canonicalOutput && typeof details.canonicalOutput === "object" && !Array.isArray(details.canonicalOutput)) {
+          const canonical = details.canonicalOutput as Record<string, unknown>;
+          const summary =
+            typeof args.summary === "string" && args.summary.trim()
+              ? args.summary
+              : typeof canonical.summary === "string" && canonical.summary.trim()
+                ? canonical.summary
+                : "";
+          if (!summary) return null;
+          return {
+            status: "done",
+            summary,
+            output: canonical,
+            ...(hasOwn(args, "facts") ? { facts: args.facts } : {}),
+          };
+        }
         if (typeof args.state === "string" && ["converged", "waiting", "incomplete"].includes(args.state)) {
           const summary = typeof args.summary === "string" ? args.summary.trim() : "";
           if (!summary) return null;
@@ -1480,6 +1509,12 @@ function applyToolDiscovery(
   if (options.requireFinish) {
     directSet.add("finish");
   }
+  // In auto discovery mode, never defer terminal tools behind call_tool so finish hooks
+  // and extractFinishParams always observe their exact tool names and batch fences.
+  if (mode === "auto") {
+    directSet.add("finish");
+    directSet.add("reconcile");
+  }
 
   const direct: AgentTool[] = [];
   const deferred: AgentTool[] = [];
@@ -1725,8 +1760,16 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
   const requireFinish =
     options.requireFinish === true || outputSchema !== undefined || options.validateOutput !== undefined;
   const normalizedOptions = { ...options, outputSchema };
+  let resolved = resolveTools(normalizedOptions, requireFinish);
+  // Apply directTools-only filtering before offload wrapping so workflows without
+  // read/bash do not receive unreadable offloaded file references.
+  if ((options.toolDiscovery ?? "off") === "off" && Array.isArray(options.directTools)) {
+    const allowed = new Set<string>(options.directTools);
+    if (requireFinish) allowed.add("finish");
+    resolved = resolved.filter((tool) => allowed.has(tool.name));
+  }
   const boundTools = bindToolsToSession(
-    wrapToolsWithOffload(resolveTools(normalizedOptions, requireFinish), options.sessionId),
+    wrapToolsWithOffload(resolved, options.sessionId),
     options.definition.name,
     options.sessionId,
   );

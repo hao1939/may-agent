@@ -6,7 +6,8 @@ import {
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import { createFinishTool } from "@may-agent/sdk/runtime";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { resolvedExecutionRecipient } from "../../../lib/execution-recipient.js";
@@ -146,17 +147,38 @@ function compactDependencyCatalogLines(dependencies: TaskAgentInput["dependencie
   });
 }
 
-function formatAssignedAttemptInputSection(input: TaskAgentInput): string[] {
+function ensurePrivateSpillDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const info = lstatSync(dirPath);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new Error(`Attempt input spill directory ${dirPath} must be a non-symlink directory`);
+  }
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (currentUid !== undefined && info.uid !== currentUid) {
+    throw new Error(`Attempt input spill directory ${dirPath} is not owned by the current user`);
+  }
+  chmodSync(dirPath, 0o700);
+}
+
+function formatAssignedAttemptInputSection(
+  input: TaskAgentInput,
+  canInspectFiles: boolean,
+): { lines: string[]; spilledFilePath: string | null } {
   const events = input.attempt.events;
-  if (!events.items.length && !events.continuedInputs?.length) return [];
+  if (!events.items.length && !events.continuedInputs?.length) return { lines: [], spilledFilePath: null };
   const compactJson = JSON.stringify(events);
-  const spillDir = join(tmpdir(), "may-agent-attempt-inputs");
-  if (compactJson.length > ASSIGNED_INPUT_SPILL_THRESHOLD_BYTES) {
+  const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  const spillDir = join(tmpdir(), `may-agent-attempt-inputs${uidSuffix}`);
+  if (canInspectFiles && compactJson.length > ASSIGNED_INPUT_SPILL_THRESHOLD_BYTES) {
     try {
-      mkdirSync(spillDir, { recursive: true });
-      const safeTaskId = input.attempt.task.id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
-      const filePath = join(spillDir, `${safeTaskId}-rv${input.attempt.resourceVersion}.json`);
-      writeFileSync(filePath, JSON.stringify(events, null, 2) + "\n", "utf8");
+      ensurePrivateSpillDir(spillDir);
+      const safeApp = input.descriptor.id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32);
+      const safeTaskId = input.attempt.task.id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32);
+      const attemptToken = (input.attempt as { attemptId?: string }).attemptId
+        ? String((input.attempt as { attemptId?: string }).attemptId).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48)
+        : randomUUID();
+      const filePath = join(spillDir, `${safeApp}-${safeTaskId}-${attemptToken}-${randomUUID().slice(0, 8)}.json`);
+      writeFileSync(filePath, JSON.stringify(events, null, 2) + "\n", { encoding: "utf8", flag: "wx", mode: 0o600 });
       const inputIds = (events.inputs ?? [])
         .map((entry) => (entry && typeof entry === "object" ? (entry as Record<string, unknown>).inputId : undefined))
         .filter((id): id is string => typeof id === "string" && id.length > 0);
@@ -168,18 +190,21 @@ function formatAssignedAttemptInputSection(input: TaskAgentInput): string[] {
         ...(inputIds.length ? { inputIds } : {}),
         ...(events.communication?.length ? { communication: events.communication.length } : {}),
       };
-      return [
-        "",
-        "## Assigned Attempt Input (spilled to file — use read/rg for details)",
-        "```json",
-        JSON.stringify(summary),
-        "```",
-      ];
+      return {
+        lines: [
+          "",
+          "## Assigned Attempt Input (spilled to file — use read/rg for details)",
+          "```json",
+          JSON.stringify(summary),
+          "```",
+        ],
+        spilledFilePath: filePath,
+      };
     } catch {
-      // Fall back to inline JSON if attemptDir is not writable.
+      // Fall back to inline JSON if spillDir is not writable or fails ownership check.
     }
   }
-  return ["", "## Assigned Attempt Input", "```json", compactJson, "```"];
+  return { lines: ["", "## Assigned Attempt Input", "```json", compactJson, "```"], spilledFilePath: null };
 }
 
 function extractAttemptInputKeys(input: TaskAgentInput): string[] {
@@ -253,6 +278,8 @@ function normalizeManagedFinishPayload(
             ? [summary]
             : raw.facts ?? [],
       ...(raw.requests !== undefined ? { requests: raw.requests } : {}),
+      ...(raw.actions !== undefined ? { actions: raw.actions } : {}),
+      ...(raw.report !== undefined ? { report: raw.report } : {}),
       ...(state === "waiting"
         ? { conditions: raw.conditions ?? [] }
         : raw.conditions !== undefined
@@ -262,7 +289,7 @@ function normalizeManagedFinishPayload(
       ...(raw.continue !== undefined ? { continue: raw.continue } : {}),
       ...(raw.inputKeys !== undefined
         ? { inputKeys: raw.inputKeys }
-        : state === "converged" && defaultInputKeys.length > 0
+        : state === "converged" && defaultInputKeys.length > 0 && defaultInputKeys.length <= 64
           ? { inputKeys: defaultInputKeys }
           : {}),
     };
@@ -277,10 +304,10 @@ function formatFinishErrorHint(error: string): string {
     hints.push('conditions item: { id, type, subject, owner, expected } or watcher { watch, resource }');
   }
   if (/request/i.test(error)) {
-    hints.push('requests item: { appId, action?, input: { kind, data }, idempotencyKey? }');
+    hints.push('requests item: { id, appId, taskId?, input: { kind, data } }');
   }
   if (/communication/i.test(error)) {
-    hints.push('communication item: { requestId, action: "reply" | "update", text }');
+    hints.push('communication item: { id, inputId, message?, replyId?, requestUpdates?, topic? }');
   }
   if (/continue|reviewAt|afterSeconds|waiting/i.test(error)) {
     hints.push('wait/continue: finish({ status: "wait", summary, afterSeconds: 300 }) or finish({ status: "continue", summary, facts: ["..."] })');
@@ -306,7 +333,12 @@ function createManagedTaskFinish(
       result: Type.Optional(Type.Unknown({ description: "Verified structured result payload." })),
       waitUntil: Type.Optional(Type.Union([Type.String(), Type.Number()], { description: "ISO-8601 or epoch-ms wake time (when status=wait)." })),
       afterSeconds: Type.Optional(Type.Number({ description: "Relative wake delay in seconds (when status=wait)." })),
-      facts: Type.Optional(Type.Array(Type.String(), { description: "Short verified fact strings." })),
+      facts: Type.Optional(
+        Type.Union(
+          [Type.Array(Type.String()), Type.Record(Type.String(), Type.Unknown())],
+          { description: "Short verified fact strings (or structured evidence on status='blocked')." },
+        ),
+      ),
       requests: Type.Optional(Type.Array(Type.Unknown())),
       conditions: Type.Optional(Type.Array(Type.Unknown())),
       communication: Type.Optional(Type.Unknown()),
@@ -355,6 +387,8 @@ function createManagedTaskFinish(
           };
         }
         onAcceptedOutput?.(schemaAdmission.result);
+        const finished = await base.execute(toolCallId, report, signal, onUpdate);
+        return { ...finished, details: { canonicalOutput: schemaAdmission.result } };
       }
       return base.execute(toolCallId, report, signal, onUpdate);
     },
@@ -386,6 +420,11 @@ async function executeTaskAgent(
     ...(!isEmptyPromptValue(attempt.declaredOutputPaths) ? { declaredOutputs: attempt.declaredOutputPaths } : {}),
     ...(attempt.previousAttempt ? { previousAttempt: attempt.previousAttempt } : {}),
   };
+  const resolvedDefinition =
+    capturedAgentDefinition(definitions, attempt.role.agent) ??
+    (typeof manager.getAgentDefinition === "function" ? manager.getAgentDefinition(attempt.role.agent) : undefined);
+  const canInspectFiles = Boolean(resolvedDefinition?.tools?.some((t) => t.name === "read" || t.name === "bash"));
+  const assignedInputSection = formatAssignedAttemptInputSection(input, canInspectFiles);
   const prompt = [
     ...(attempt.events.communication?.length
       ? [
@@ -399,7 +438,7 @@ async function executeTaskAgent(
     ...(dependencyCatalog.length
       ? ["", "## Installed Apps", ...compactDependencyCatalogLines(dependencyCatalog)]
       : []),
-    ...formatAssignedAttemptInputSection(input),
+    ...assignedInputSection.lines,
   ].join("\n");
 
   const taskContext = taskExecutionContext(input, definitions);
@@ -474,6 +513,9 @@ async function executeTaskAgent(
     result = await dispatchAgent();
   } finally {
     clearSoftDeadline();
+    if (assignedInputSection.spilledFilePath) {
+      rmSync(assignedInputSection.spilledFilePath, { force: true });
+    }
     const cleanupPlan = await planCanonicalAgentResidueCleanup(residueGuard);
     restoredAgentResidue = await applyCanonicalAgentResidueCleanup(cleanupPlan);
   }

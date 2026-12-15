@@ -583,15 +583,23 @@ test("flags modelRateLimited only for LLM AssistantMessage.errorMessage rate-lim
   }
 });
 
-test("Host intent translation maps continue/wait/done and spills oversized Assigned Attempt Input to file", async () => {
+test("Host intent translation maps continue/wait/done, forwards actions/report, caps auto inputKeys at 64, and spills+cleans oversized input only when agent can read", async () => {
   const root = mkdtempSync(join(tmpdir(), "may-task-trim-"));
-  let spilledPath: string | null = null;
   try {
     let capturedPrompt = "";
+    let spilledDuringRun: string | null = null;
+    let spilledContentDuringRun = "";
+    const fakeReadTool = { name: "read", label: "read", description: "read", parameters: Type.Object({}), execute: async () => ({ content: [], details: undefined }) };
     const runner = createTaskAgentRunner({
       manager: {
+        getAgentDefinition: () => ({ name: "worker", tools: [fakeReadTool] }),
         callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
           capturedPrompt = text;
+          const m = text.match(/"spilledTo":"([^"]+)"/);
+          if (m) {
+            spilledDuringRun = m[1];
+            spilledContentDuringRun = readFileSync(spilledDuringRun, "utf8");
+          }
           const prepared = prepareAgentExecution({
             ...options,
             task: text,
@@ -601,19 +609,22 @@ test("Host intent translation maps continue/wait/done and spills oversized Assig
               name: "worker",
               description: "fixture",
               domain: "test",
-              tools: [],
+              tools: [fakeReadTool],
               model: { api: "openai-responses", provider: "fixture", id: "model-a" } as SubagentDefinition["model"],
             },
           });
           const finish = prepared.tools.find((tool) => tool.name === "finish")!;
           const cont = await finish.execute("c1", { status: "continue", summary: "More steps left" }, undefined, undefined);
           expect((cont as any).terminate).toBe(true);
-          const waitSec = await finish.execute("w1", { status: "wait", summary: "Recheck soon", afterSeconds: 120 }, undefined, undefined);
+          expect((cont.details as any)?.canonicalOutput).toMatchObject({ state: "waiting", continue: true });
+          const waitSec = await finish.execute("w1", { status: "wait", summary: "Recheck soon", afterSeconds: 120, report: true, facts: ["step 1"] }, undefined, undefined);
           expect((waitSec as any).terminate).toBe(true);
-          const done = await finish.execute("d1", { status: "done", summary: "All done", response: "Hi!" }, undefined, undefined);
+          expect((waitSec.details as any)?.canonicalOutput).toMatchObject({ state: "waiting", afterSeconds: 120, report: true });
+          // Verify blocked checkpoint still accepts structured object facts.
+          const blocked = await finish.execute("b1", { status: "blocked", summary: "Need token", facts: { missing: "token" } }, undefined, undefined);
+          expect((blocked as any).terminate).toBe(true);
+          const done = await finish.execute("d1", { status: "done", summary: "All done", response: "Hi!", result: { ok: true } }, undefined, undefined);
           expect((done as any).terminate).toBe(true);
-          // Simulate real callAgent when model passes both status="done" and state="converged":
-          // raw structuredResult contains `status`, so executeTaskAgent must prefer acceptedFinishOutput.
           return {
             status: "done",
             sessionId: "trim-test",
@@ -630,6 +641,7 @@ test("Host intent translation maps continue/wait/done and spills oversized Assig
     const input = {
       descriptor: { id: "sample", app: {} },
       attempt: {
+        attemptId: "att-unique-1",
         resourceVersion: 7,
         read: { tasks: {} },
         task: { id: "trim-task", generation: 1, outcome: "Check trim", acceptance: [] },
@@ -646,17 +658,54 @@ test("Host intent translation maps continue/wait/done and spills oversized Assig
       dependencies: [{ id: "alex", description: "Owns engineering work" }],
     } as unknown as TaskAgentInput;
     const result = await runner.execute(input);
-    expect(result.handlerResult).toMatchObject({ state: "converged", summary: "All done", response: "Hi!" });
+    expect(result.handlerResult).toMatchObject({ state: "converged", summary: "All done", response: "Hi!", result: { ok: true }, inputKeys: ["msg-42"] });
     expect(capturedPrompt).toContain("- alex: Owns engineering work");
     expect(capturedPrompt).toContain("## Assigned Attempt Input (spilled to file");
     expect(capturedPrompt).not.toContain(bigPayload);
-    const match = capturedPrompt.match(/"spilledTo":"([^"]+)"/);
-    expect(match).not.toBeNull();
-    spilledPath = match![1];
-    expect(existsSync(spilledPath)).toBe(true);
-    expect(readFileSync(spilledPath, "utf8")).toContain(bigPayload);
+    expect(spilledDuringRun).not.toBeNull();
+    expect(spilledDuringRun!).toContain("att-unique-1");
+    expect(spilledContentDuringRun).toContain(bigPayload);
+    // Attempt-owned cleanup removes the spilled file after execution finishes.
+    expect(existsSync(spilledDuringRun!)).toBe(false);
+
+    // Without read/bash, oversized payloads stay inline instead of spilling.
+    let inlinePrompt = "";
+    const noReaderRunner = createTaskAgentRunner({
+      manager: {
+        getAgentDefinition: () => ({ name: "worker", tools: [] }),
+        callAgent: async (_agent: string, text: string) => {
+          inlinePrompt = text;
+          return { status: "done", sessionId: "no-reader", lastAssistantText: "ok", structuredResult: { state: "converged", summary: "ok", facts: [] }, messages: [], duration: "0s", outputDir: root };
+        },
+      } as unknown as SubagentManager,
+    });
+    await noReaderRunner.execute(input);
+    expect(inlinePrompt).toContain(bigPayload);
+    expect(inlinePrompt).not.toContain("spilled to file");
+
+    // >64 inputs omit auto-generated inputKeys so canonical 64-item cap is never violated.
+    const manyInputs = Array.from({ length: 70 }, (_, i) => ({ inputKey: `k-${i}`, inputId: `i-${i}` }));
+    const bigInputRunner = createTaskAgentRunner({
+      manager: {
+        callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
+          const prepared = prepareAgentExecution({
+            ...options, task: text, projectRoot: root, sessionId: "many-in",
+            definition: { name: "worker", description: "f", domain: "t", tools: [], model: { api: "openai-responses", provider: "f", id: "m" } as any },
+          });
+          const finish = prepared.tools.find((t) => t.name === "finish")!;
+          const res = await finish.execute("m1", { status: "done", summary: "Handled all" }, undefined, undefined);
+          expect((res as any).terminate).toBe(true);
+          expect((res.details as any)?.canonicalOutput?.inputKeys).toBeUndefined();
+          return { status: "done", sessionId: "many-in", lastAssistantText: "Handled all", messages: [], duration: "0s", outputDir: root };
+        },
+      } as unknown as SubagentManager,
+    });
+    const bigRes = await bigInputRunner.execute({
+      ...input,
+      attempt: { ...input.attempt, events: { items: [], inputs: manyInputs, truncated: false } },
+    } as unknown as TaskAgentInput);
+    expect(bigRes.handlerResult.state).toBe("converged");
   } finally {
-    if (spilledPath) rmSync(spilledPath, { force: true });
     rmSync(root, { recursive: true, force: true });
   }
 });

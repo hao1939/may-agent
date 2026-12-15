@@ -877,7 +877,12 @@ test("omits empty sections and compacts installedApps inline while preserving fu
     expect(p.input).toBeUndefined();
     expect(p.waitsAtAttemptStart).toBeUndefined();
     expect(p.environment.declaredOutputs).toBeUndefined();
-    expect(p.related.installedAppsAtAttemptStart).toEqual([{ id: "alex", description: "Owns engineering" }]);
+    expect(p.related.installedAppsAtAttemptStart).toEqual({
+      omitted: true,
+      pointer: "/related/installedAppsAtAttemptStart",
+      preview: [{ id: "alex", description: "Owns engineering" }],
+      totalItems: 1,
+    });
     const savedDetail = JSON.parse(readFileSync(p.coverage.detail, "utf8"));
     expect(savedDetail.related.installedAppsAtAttemptStart[0].actions).toHaveLength(1);
   } finally {
