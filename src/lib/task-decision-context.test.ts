@@ -855,3 +855,33 @@ test("taskDetailRoot hashes identity tuples so traversal characters cannot escap
   expect(resolved).not.toContain("..");
 });
 
+test("omits empty sections and compacts installedApps inline while preserving full raw detail on disk", async () => {
+  const root = mkdtempSync(join(tmpdir(), "decision-context-compact-"));
+  try {
+    const f = fixture(root);
+    f.setCurrent({
+      ...f.task,
+      acceptance: [],
+      input: {},
+      result: undefined,
+      facts: [],
+      conditions: [],
+    });
+    (f.context.reconciliation as any).waits = {};
+    (f.context.details as any).dependencies = [
+      { id: "alex", description: "Owns engineering", actions: [{ name: "run", description: "Verbose action" }] },
+    ];
+    const msg = await createTaskDecisionContext(f.context)();
+    const p = packet(msg);
+    expect(p.conditions).toBeUndefined();
+    expect(p.input).toBeUndefined();
+    expect(p.waitsAtAttemptStart).toBeUndefined();
+    expect(p.environment.declaredOutputs).toBeUndefined();
+    expect(p.related.installedAppsAtAttemptStart).toEqual([{ id: "alex", description: "Owns engineering" }]);
+    const savedDetail = JSON.parse(readFileSync(p.coverage.detail, "utf8"));
+    expect(savedDetail.related.installedAppsAtAttemptStart[0].actions).toHaveLength(1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
