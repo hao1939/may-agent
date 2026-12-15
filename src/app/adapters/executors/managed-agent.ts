@@ -6,7 +6,8 @@ import {
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import { createFinishTool } from "@may-agent/sdk/runtime";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { resolvedExecutionRecipient } from "../../../lib/execution-recipient.js";
 import type { SubagentManager } from "../../../lib/manager.js";
@@ -124,52 +125,189 @@ function formatAvailableWatchersLine(observers: ReadonlyArray<AppObserver | Reso
   return ` AvailableWatchers (\`conditions: [{ watch, resource }]\`): ${items.join("; ")}; or use \`afterSeconds\` fallback.`;
 }
 
-function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
-  const base = createFinishTool({ projectRoot: input.executionPaths.workspaceDir });
-  const managedOutputSchema = Type.Union([
-    Type.Unsafe({
-      ...structuredClone(appTaskAgentResultSchema),
-      description: "Required when status is done: the canonical Task attempt result.",
-    }),
-    Type.Unknown({
-      description: "When status is blocked, unrestricted domain checkpoint output; it is not a Task decision.",
-    }),
-  ], {
-    description:
-      "For status=done, return the canonical Task attempt result. For status=blocked, any domain checkpoint output is allowed.",
+const ASSIGNED_INPUT_SPILL_THRESHOLD_BYTES = 3072;
+
+function isEmptyPromptValue(value: unknown): boolean {
+  if (value === null || value === undefined || value === "") return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length === 0;
+  return false;
+}
+
+function compactDependencyCatalogLines(dependencies: TaskAgentInput["dependencies"]): string[] {
+  return dependencies.map((dep) => {
+    const rec = dep as Record<string, unknown>;
+    const id = String(rec.id ?? rec.appId ?? "unknown");
+    const desc = String(rec.description ?? rec.responsibility ?? rec.summary ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    return desc ? `- ${id}: ${desc}` : `- ${id}`;
   });
+}
+
+function formatAssignedAttemptInputSection(input: TaskAgentInput): string[] {
+  const events = input.attempt.events;
+  if (!events.items.length && !events.continuedInputs?.length) return [];
+  const compactJson = JSON.stringify(events);
+  const spillDir = join(tmpdir(), "may-agent-attempt-inputs");
+  if (compactJson.length > ASSIGNED_INPUT_SPILL_THRESHOLD_BYTES) {
+    try {
+      mkdirSync(spillDir, { recursive: true });
+      const safeTaskId = input.attempt.task.id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
+      const filePath = join(spillDir, `${safeTaskId}-rv${input.attempt.resourceVersion}.json`);
+      writeFileSync(filePath, JSON.stringify(events, null, 2) + "\n", "utf8");
+      const inputIds = (events.inputs ?? [])
+        .map((entry) => (entry && typeof entry === "object" ? (entry as Record<string, unknown>).inputId : undefined))
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+      const summary = {
+        spilledTo: filePath,
+        bytes: compactJson.length,
+        items: events.items.length,
+        ...(events.continuedInputs?.length ? { continuedInputs: events.continuedInputs.length } : {}),
+        ...(inputIds.length ? { inputIds } : {}),
+        ...(events.communication?.length ? { communication: events.communication.length } : {}),
+      };
+      return [
+        "",
+        "## Assigned Attempt Input (spilled to file — use read/rg for details)",
+        "```json",
+        JSON.stringify(summary),
+        "```",
+      ];
+    } catch {
+      // Fall back to inline JSON if attemptDir is not writable.
+    }
+  }
+  return ["", "## Assigned Attempt Input", "```json", compactJson, "```"];
+}
+
+function extractAttemptInputKeys(input: TaskAgentInput): string[] {
+  const rawInputs = input.attempt.events.inputs;
+  if (!Array.isArray(rawInputs)) return [];
+  return rawInputs
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return "";
+      const rec = entry as Record<string, unknown>;
+      return String(rec.inputKey ?? rec.key ?? rec.inputId ?? "").trim();
+    })
+    .filter(Boolean);
+}
+
+function parseReviewAtMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * Translate a simple agent intent (status: done | wait | continue) into the canonical
+ * Task reconciliation payload so the agent does not need to understand or maintain
+ * the full 16 KB taskReconcileResultSchema. Existing canonical `{ status: "done", output }`
+ * and flat `{ state: "converged" | "waiting" | "incomplete" }` calls pass through unchanged.
+ */
+function normalizeManagedFinishPayload(
+  raw: Record<string, unknown>,
+  input: TaskAgentInput,
+): { status?: unknown; summary?: unknown; output?: unknown; facts?: unknown } {
+  const isFlatCanonical =
+    raw.status === undefined &&
+    typeof raw.state === "string" &&
+    ["waiting", "converged", "incomplete"].includes(raw.state);
+  if (isFlatCanonical) {
+    return {
+      status: "done",
+      summary: typeof raw.summary === "string" ? raw.summary : "",
+      output: raw,
+    };
+  }
+  if (raw.status === "blocked") {
+    return raw as { status?: unknown; summary?: unknown; output?: unknown; facts?: unknown };
+  }
+  // When an explicit `output` is provided on `status: "done"` (even if malformed), validate it directly
+  // rather than silently replacing it with a translated default.
+  if (raw.status === "done" && raw.output !== undefined) {
+    return raw as { status?: unknown; summary?: unknown; output?: unknown; facts?: unknown };
+  }
+  // Host-managed intent translation: done | wait | continue -> canonical Task result.
+  if (raw.status === "done" || raw.status === "wait" || raw.status === "continue") {
+    const summary = typeof raw.summary === "string" ? raw.summary : "";
+    const state = raw.status === "done" ? "converged" : "waiting";
+    const defaultInputKeys = extractAttemptInputKeys(input);
+    const reviewAtMs = parseReviewAtMs(raw.reviewAt ?? raw.waitUntil);
+    const canonical: Record<string, unknown> = {
+      state,
+      summary,
+      ...(raw.status === "continue" ? { continue: true } : {}),
+      ...(reviewAtMs !== undefined ? { reviewAt: reviewAtMs } : {}),
+      ...(raw.afterSeconds !== undefined ? { afterSeconds: raw.afterSeconds } : {}),
+      ...(raw.response !== undefined ? { response: raw.response } : {}),
+      ...(raw.result !== undefined ? { result: raw.result } : {}),
+      facts:
+        Array.isArray(raw.facts) && raw.facts.length > 0
+          ? raw.facts
+          : raw.status === "continue" && summary
+            ? [summary]
+            : raw.facts ?? [],
+      ...(raw.requests !== undefined ? { requests: raw.requests } : {}),
+      ...(state === "waiting"
+        ? { conditions: raw.conditions ?? [] }
+        : raw.conditions !== undefined
+          ? { conditions: raw.conditions }
+          : {}),
+      ...(raw.communication !== undefined ? { communication: raw.communication } : {}),
+      ...(raw.continue !== undefined ? { continue: raw.continue } : {}),
+      ...(raw.inputKeys !== undefined
+        ? { inputKeys: raw.inputKeys }
+        : state === "converged" && defaultInputKeys.length > 0
+          ? { inputKeys: defaultInputKeys }
+          : {}),
+    };
+    return { status: "done", summary, output: canonical, ...(raw.facts !== undefined ? { facts: raw.facts } : {}) };
+  }
+  return raw as { status?: unknown; summary?: unknown; output?: unknown; facts?: unknown };
+}
+
+function createManagedTaskFinish(
+  input: TaskAgentInput,
+  onAcceptedOutput?: (output: unknown) => void,
+): AgentTool {
+  const base = createFinishTool({ projectRoot: input.executionPaths.workspaceDir });
+  // Compact intent-first schema (~900 chars vs 16.7 KB raw taskReconcileResultSchema).
+  // Host translates simple intents (done/wait/continue) and validates strictly at runtime.
   const parameters = Type.Object(
     {
-      status: Type.Union([Type.Literal("done"), Type.Literal("blocked")], {
-        description: "done requires canonical Task output; blocked retains unrestricted checkpoint output.",
-      }),
-      summary: Type.String({ pattern: "\\S" }),
-      output: Type.Optional(managedOutputSchema),
+      status: Type.Union(
+        [Type.Literal("done"), Type.Literal("wait"), Type.Literal("continue"), Type.Literal("blocked")],
+        { description: "done=converged, wait=park until condition/waitUntil, continue=next attempt, blocked=checkpoint" },
+      ),
+      summary: Type.String({ pattern: "\\S", description: "Concise verified summary of this turn." }),
+      response: Type.Optional(Type.String({ description: "User-facing reply if owed." })),
+      result: Type.Optional(Type.Unknown({ description: "Verified structured result payload." })),
+      waitUntil: Type.Optional(Type.Union([Type.String(), Type.Number()], { description: "ISO-8601 or epoch-ms wake time (when status=wait)." })),
+      afterSeconds: Type.Optional(Type.Number({ description: "Relative wake delay in seconds (when status=wait)." })),
       facts: Type.Optional(Type.Unknown()),
+      requests: Type.Optional(Type.Array(Type.Unknown())),
+      conditions: Type.Optional(Type.Array(Type.Unknown())),
+      communication: Type.Optional(Type.Unknown()),
+      output: Type.Optional(Type.Unknown()),
     },
-    { additionalProperties: false },
+    { additionalProperties: true },
   );
   return {
     ...base,
     description:
-      `${base.description} Done output must satisfy the Task result contract; blocked output remains domain checkpoint data.`,
+      "End this Task turn. Use status='done' when fulfilled, 'wait' when waiting on time/conditions/human, 'continue' to resume next attempt, or 'blocked' for a domain checkpoint. The Host manages Task protocol fields.",
     parameters,
     execute: async (toolCallId, params, signal, onUpdate) => {
       const raw = (params && typeof params === "object" && !Array.isArray(params) ? params : {}) as Record<
         string,
         unknown
       >;
-      const isFlatTaskResult =
-        raw.status === undefined &&
-        typeof raw.state === "string" &&
-        ["waiting", "converged", "incomplete"].includes(raw.state);
-      const report = isFlatTaskResult
-        ? {
-            status: "done" as const,
-            summary: typeof raw.summary === "string" ? raw.summary : "",
-            output: raw,
-          }
-        : (raw as { status?: unknown; output?: unknown });
+      const report = normalizeManagedFinishPayload(raw, input);
       if (report.status === "done") {
         const schemaAdmission = admitTaskResultForSchema(appTaskAgentResultSchema, report.output);
         if (!schemaAdmission?.ok) {
@@ -195,6 +333,7 @@ function createManagedTaskFinish(input: TaskAgentInput): AgentTool {
         if (problem) {
           return { content: [{ type: "text" as const, text: `finish() error: ${problem}` }], details: undefined };
         }
+        onAcceptedOutput?.(schemaAdmission.result);
       }
       return base.execute(toolCallId, report, signal, onUpdate);
     },
@@ -211,47 +350,36 @@ async function executeTaskAgent(
   const reconciliationEvents = attempt.events;
   const trace = childEventTrace(event);
   const dependencyCatalog = input.dependencies;
+  const childContext = projectAppTaskChildPromptContext(input.childContext);
+  const taskPayload: Record<string, unknown> = {
+    appId: descriptor.id,
+    taskId: task.id,
+    generation: task.generation,
+    resourceVersion: attempt.resourceVersion,
+    agent: attempt.role.agent,
+    outcome: task.outcome,
+    ...(!isEmptyPromptValue(task.acceptance) ? { acceptance: task.acceptance } : {}),
+    ...(!isEmptyPromptValue(task.input) ? { input: task.input } : {}),
+    ...(!isEmptyPromptValue(childContext) ? { children: childContext } : {}),
+    ...(!isEmptyPromptValue(attempt.waits) ? { waits: attempt.waits } : {}),
+    paths: input.executionPaths,
+    ...(!isEmptyPromptValue(attempt.declaredOutputPaths) ? { declaredOutputs: attempt.declaredOutputPaths } : {}),
+    ...(attempt.previousAttempt ? { previousAttempt: attempt.previousAttempt } : {}),
+  };
   const prompt = [
     ...(attempt.events.communication?.length
       ? [
-          "This Task handles communication through saved input context. Use communication changes in finish() to publish a message, accept/refine an ask, or record its disposition. Select inputId from events.inputs; infra retains the recipient and delivery route. Keep the original human promise when requesting a contribution from another Task. A message does not imply fulfillment or convergence: use ordinary waiting/continue/requests/Conditions while work remains. Request records alone do not schedule execution. Keep background work quiet unless a useful message is owed. Read every assigned Request in events.communication before working. Close a Request only with its own explanation and evidence. An open Request requires continuing work or a real wait, and prevents convergence. Use requests plus request Conditions to commission independent work and receive its result; the original human promise stays here.",
+          "Communication Task: read assigned requests in events.communication, use communication in finish() only when publishing/updating a message, and keep background work quiet unless a reply is owed.",
         ]
       : []),
     "## Reconciliation Task",
     "```json",
-    JSON.stringify(
-      {
-        appId: descriptor.id,
-        taskId: task.id,
-        generation: task.generation,
-        resourceVersion: attempt.resourceVersion,
-        agent: attempt.role.agent,
-        outcome: task.outcome,
-        acceptance: task.acceptance,
-        input: task.input ?? {},
-        children: projectAppTaskChildPromptContext(input.childContext),
-        waits: attempt.waits,
-        paths: input.executionPaths,
-        declaredOutputs: attempt.declaredOutputPaths,
-        ...(attempt.previousAttempt ? { previousAttempt: attempt.previousAttempt } : {}),
-      },
-      null,
-      2,
-    ),
+    JSON.stringify(taskPayload),
     "```",
     ...(dependencyCatalog.length
-      ? [
-          "",
-          "## Installed Apps",
-          "Choose the accountable App by responsibility. These are the currently installed App request targets:",
-          "```json",
-          JSON.stringify(dependencyCatalog, null, 2),
-          "```",
-        ]
+      ? ["", "## Installed Apps", ...compactDependencyCatalogLines(dependencyCatalog)]
       : []),
-    ...(reconciliationEvents.items.length || reconciliationEvents.continuedInputs?.length
-      ? ["", "## Assigned Attempt Input", "```json", JSON.stringify(reconciliationEvents, null, 2), "```"]
-      : []),
+    ...formatAssignedAttemptInputSection(input),
   ].join("\n");
 
   const taskContext = taskExecutionContext(input, definitions);
@@ -259,16 +387,22 @@ async function executeTaskAgent(
     validateAction: input.descriptor.app.tasks?.validateAction,
     validateCondition: input.descriptor.app.tasks?.validateCondition,
   };
-  const finish = createManagedTaskFinish(input);
+  let acceptedFinishOutput: unknown;
+  const finish = createManagedTaskFinish(input, (output) => {
+    acceptedFinishOutput = output;
+  });
   const reconcile: AgentTool = {
     ...finish,
     name: "reconcile",
     label: "Reconcile Turn",
-    description: "Return this owning Task attempt's reconciliation decision and end the current turn.",
-    parameters: Type.Unsafe({
-      ...structuredClone(appTaskAgentResultSchema),
-      description: "Flat Task attempt reconciliation result, validated by the owning Task adapter.",
-    }),
+    description: "Alias of finish() accepting a flat Task result ({ state, summary, ... }).",
+    parameters: Type.Object(
+      {
+        state: Type.Union([Type.Literal("converged"), Type.Literal("waiting"), Type.Literal("incomplete")]),
+        summary: Type.String({ pattern: "\\S" }),
+      },
+      { additionalProperties: true },
+    ),
   };
   const softDeadline = computeSoftDeadlineTiming(input.executionTimeoutMs);
   let softDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
@@ -335,7 +469,7 @@ async function executeTaskAgent(
   }
   const handlerResult = rejectConvergedDirectAgentResidue(
     normalizeTaskHandlerResult(
-      done ? result.structuredResult : undefined,
+      done ? (result.structuredResult ?? acceptedFinishOutput) : undefined,
       {
         type: done ? "done" : "blocked",
         summary:

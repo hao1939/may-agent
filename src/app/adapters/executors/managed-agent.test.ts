@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { defineApp } from "@may-agent/sdk/app";
 import { createAgentRun } from "@may-agent/sdk/runtime";
@@ -448,13 +448,20 @@ test.each(["event", "continued-input"])("generic agent execution carries %s fact
               model: { api: "openai-responses", provider: "fixture", id: "model-a" } as SubagentDefinition["model"] },
           });
           const finish = prepared.tools.find((tool) => tool.name === "finish")!;
+          const reconcile = prepared.tools.find((tool) => tool.name === "reconcile")!;
           const parameters = finish.parameters as any;
           expect(parameters.type).toBe("object");
-          expect(parameters.properties.output.anyOf[0].properties.state).toBeDefined();
-          expect(parameters.properties.output.description).toContain("canonical Task attempt result");
-          expect(parameters.properties.output.description).toContain("blocked");
-          const missingDoneOutput = await finish.execute("missing-done", { status: "done", summary: "Missing output" }, undefined, undefined);
-          expect(missingDoneOutput.content).toEqual([{ type: "text", text: expect.stringContaining("expected an object") }]);
+          // Compact Host-managed intent schema: finish + reconcile combined stays under 2 KB (down from ~24.7 KB).
+          expect(JSON.stringify(finish.parameters).length + JSON.stringify(reconcile.parameters).length).toBeLessThan(2000);
+          // Simple intent call without nested `output` is translated by Host into canonical `converged`.
+          const simpleDone = await finish.execute("simple-done", { status: "done", summary: "Verified cleanly" }, undefined, undefined);
+          expect((simpleDone as any).terminate).toBe(true);
+          // Invalid explicit `output` (non-object) is still rejected at runtime.
+          const invalidExplicitOutput = await finish.execute("bad-output", { status: "done", summary: "Bad", output: "not-an-object" }, undefined, undefined);
+          expect(invalidExplicitOutput.content).toEqual([{ type: "text", text: expect.stringContaining("expected an object") }]);
+          // Simple wait intent translates waitUntil -> reviewAt.
+          const simpleWait = await finish.execute("simple-wait", { status: "wait", summary: "Waiting", waitUntil: "2026-12-16T00:00:00Z" }, undefined, undefined);
+          expect((simpleWait as any).terminate).toBe(true);
           const invalidReport = {
             state: "waiting", summary: "Pending", facts: [], conditions: [{
               id: "sample", type: "sample.state", subject: "sample:1", owner: "app:example", expected: {},
@@ -572,6 +579,82 @@ test("flags modelRateLimited only for LLM AssistantMessage.errorMessage rate-lim
       expect((await runner.execute(input)).modelRateLimited).toBe(true);
     }
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Host intent translation maps continue/wait/done and spills oversized Assigned Attempt Input to file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-task-trim-"));
+  let spilledPath: string | null = null;
+  try {
+    let capturedPrompt = "";
+    const runner = createTaskAgentRunner({
+      manager: {
+        callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
+          capturedPrompt = text;
+          const prepared = prepareAgentExecution({
+            ...options,
+            task: text,
+            projectRoot: root,
+            sessionId: "trim-test",
+            definition: {
+              name: "worker",
+              description: "fixture",
+              domain: "test",
+              tools: [],
+              model: { api: "openai-responses", provider: "fixture", id: "model-a" } as SubagentDefinition["model"],
+            },
+          });
+          const finish = prepared.tools.find((tool) => tool.name === "finish")!;
+          const cont = await finish.execute("c1", { status: "continue", summary: "More steps left" }, undefined, undefined);
+          expect((cont as any).terminate).toBe(true);
+          const waitSec = await finish.execute("w1", { status: "wait", summary: "Recheck soon", afterSeconds: 120 }, undefined, undefined);
+          expect((waitSec as any).terminate).toBe(true);
+          const done = await finish.execute("d1", { status: "done", summary: "All done", response: "Hi!" }, undefined, undefined);
+          expect((done as any).terminate).toBe(true);
+          // Simulate real callAgent where compact finish({ status: "done", summary, response }) has no raw `output` field:
+          return {
+            status: "done",
+            sessionId: "trim-test",
+            lastAssistantText: "All done",
+            messages: [],
+            duration: "0s",
+            outputDir: root,
+          };
+        },
+      } as unknown as SubagentManager,
+    });
+    const bigPayload = "x".repeat(4500);
+    const input = {
+      descriptor: { id: "sample", app: {} },
+      attempt: {
+        resourceVersion: 7,
+        read: { tasks: {} },
+        task: { id: "trim-task", generation: 1, outcome: "Check trim", acceptance: [] },
+        role: { agent: "worker", instructions: "Check" },
+        events: {
+          items: [{ id: "evt-1", type: "app.event", data: { body: bigPayload } }],
+          inputs: [{ inputKey: "msg-42", inputId: "in-42" }],
+          truncated: false,
+        },
+        waits: {},
+      },
+      executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
+      childContext: { live: [], completed: [] },
+      dependencies: [{ id: "alex", description: "Owns engineering work" }],
+    } as unknown as TaskAgentInput;
+    const result = await runner.execute(input);
+    expect(result.handlerResult).toMatchObject({ state: "converged", summary: "All done", response: "Hi!" });
+    expect(capturedPrompt).toContain("- alex: Owns engineering work");
+    expect(capturedPrompt).toContain("## Assigned Attempt Input (spilled to file");
+    expect(capturedPrompt).not.toContain(bigPayload);
+    const match = capturedPrompt.match(/"spilledTo":"([^"]+)"/);
+    expect(match).not.toBeNull();
+    spilledPath = match![1];
+    expect(existsSync(spilledPath)).toBe(true);
+    expect(readFileSync(spilledPath, "utf8")).toContain(bigPayload);
+  } finally {
+    if (spilledPath) rmSync(spilledPath, { force: true });
     rmSync(root, { recursive: true, force: true });
   }
 });
