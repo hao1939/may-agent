@@ -55,6 +55,7 @@ export type DaemonHttpServices = {
   getAppConversation(appId: string, conversationId: string, options?: { limit?: number }): AppConversationResource;
   listApps(appId?: string): unknown[];
   listAppDirMap?(): ReadonlyMap<string, string>;
+  getModels?(): Readonly<Record<string, { id: string; provider: string; api: string; baseUrl: string; contextWindow: number; maxTokens: number; reasoning: boolean }>>;
   listTasks(options?: Record<string, unknown>): HumanTaskPage;
   getTask(input: Record<string, unknown>): HumanTaskView | null;
 };
@@ -474,6 +475,14 @@ export function startWebUI(opts: WebUIOptions): { port: number; stop(closeActive
     }
   }
 
+  function getModelsSafe() {
+    try {
+      return services.getModels?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   const { handleAgents, handleAgentAbout } = createAgentRouteHandlers({
     stateDir: STATE_DIR,
     agentsRoot: AGENTS_ROOT,
@@ -482,6 +491,7 @@ export function startWebUI(opts: WebUIOptions): { port: number; stop(closeActive
     getDb: _db,
     listLoadedApps: listLoadedAppsSafe,
     listAppDirMap: listAppDirMapSafe,
+    getModels: getModelsSafe,
     json,
     readProjects,
   });

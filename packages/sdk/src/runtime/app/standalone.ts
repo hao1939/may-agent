@@ -2329,9 +2329,10 @@ export async function run<TInput = unknown>(
   const agentsRoot = resolve(options.agentsRoot ?? globalAgentsRoot);
 
   const sharedRoot = resolve(options.sharedRoot ?? join(projectRoot, "shared"));
-  const models = options.models
-    ? { ...createModelRegistry(process.env, { sharedRoot }), ...options.models }
-    : createModelRegistry(process.env, { sharedRoot });
+  const models = createModelRegistry(process.env, {
+    sharedRoot,
+    ...(options.models ? { overrideModels: options.models } : {}),
+  });
   const ownsTempOutputRoot = !options.outputRoot && !stateDir;
   const outputRoot = options.outputRoot
     ? resolve(options.outputRoot)

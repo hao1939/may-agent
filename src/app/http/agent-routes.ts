@@ -30,6 +30,7 @@ export function createAgentRouteHandlers(options: {
   getDb: () => SqliteDb;
   listLoadedApps?: () => ReadonlyArray<Record<string, unknown>> | null;
   listAppDirMap?: () => ReadonlyMap<string, string> | null;
+  getModels?: () => Readonly<Record<string, { id: string; provider: string; api: string; baseUrl: string; contextWindow: number; maxTokens: number; reasoning: boolean }>> | null;
   json: (data: unknown, status?: number) => Response;
   readProjects: () => Array<{ project: { owner: string; field: (key: string) => string | null | undefined } }>;
 }) {
@@ -80,6 +81,7 @@ export function createAgentRouteHandlers(options: {
       }
 
       const appDirMap = options.listAppDirMap?.() ?? null;
+      const activeModels = options.getModels?.() ?? null;
       // 1. Discover agents from agents/ filesystem AND project-local agents (source of truth: agent.json).
       const agents: Array<Record<string, unknown>> = [];
       const seenAgentNames = new Set<string>();
@@ -97,11 +99,29 @@ export function createAgentRouteHandlers(options: {
         seenAgentNames.add(name);
         const localApp = detectRegistrationApp(entry.dir, appDirMap);
         const ownedApps = (ownedAppsByAgent.get(name) ?? []).sort();
+        const configuredModel = cfg.model || "";
+        const resolved =
+          configuredModel && activeModels && Object.prototype.hasOwnProperty.call(activeModels, configuredModel)
+            ? activeModels[configuredModel]
+            : undefined;
         agents.push({
           name,
           description: cfg.description || "",
           domain: cfg.domain || "",
-          model: cfg.model || "",
+          model: configuredModel,
+          ...(resolved
+            ? {
+                resolvedModel: {
+                  id: resolved.id,
+                  provider: resolved.provider,
+                  api: resolved.api,
+                  baseUrl: resolved.baseUrl,
+                  contextWindow: resolved.contextWindow,
+                  maxTokens: resolved.maxTokens,
+                  reasoning: resolved.reasoning,
+                },
+              }
+            : {}),
           toolCount: Array.isArray(cfg.tools) ? cfg.tools.length : 0,
           registrationScope: localApp ? "app-local" : "global",
           localApp,
