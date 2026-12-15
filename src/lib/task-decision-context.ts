@@ -320,7 +320,10 @@ export function createTaskDecisionContext(context: TaskExecutionContext): () => 
     });
     // Independent assignments change without changing the owner's large input.
     const createdDetail = saveDetail("created-assignments", { binding: context.taskBinding, createdAssignments });
-    const sections = previewTaskDecisionSections({ ...full, related: compactRelated, createdAssignments });
+    // Use compactRelated only when it fits within the 800-byte related budget;
+    // otherwise preview full.related directly so every emitted JSON pointer resolves against coverage.detail.
+    const relatedForBrief = bytes(compactRelated) <= 800 ? compactRelated : full.related;
+    const sections = previewTaskDecisionSections({ ...full, related: relatedForBrief, createdAssignments });
     const packet = {
       binding: context.taskBinding,
       observed: {

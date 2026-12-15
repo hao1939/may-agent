@@ -658,7 +658,9 @@ test("Host intent translation maps continue/wait/done, forwards actions/report, 
       dependencies: [{ id: "alex", description: "Owns engineering work" }],
     } as unknown as TaskAgentInput;
     const result = await runner.execute(input);
-    expect(result.handlerResult).toMatchObject({ state: "converged", summary: "All done", response: "Hi!", result: { ok: true }, inputKeys: ["msg-42"] });
+    expect(result.handlerResult).toMatchObject({ state: "converged", summary: "All done", response: "Hi!", result: { ok: true } });
+    // Omitting inputKeys in compact finish preserves omission so Host resultInputKeys() includes live-acknowledged inputs.
+    expect(result.handlerResult.inputKeys).toBeUndefined();
     expect(capturedPrompt).toContain("- alex: Owns engineering work");
     expect(capturedPrompt).toContain("## Assigned Attempt Input (spilled to file");
     expect(capturedPrompt).not.toContain(bigPayload);

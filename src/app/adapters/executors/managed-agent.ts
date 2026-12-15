@@ -207,18 +207,6 @@ function formatAssignedAttemptInputSection(
   return { lines: ["", "## Assigned Attempt Input", "```json", compactJson, "```"], spilledFilePath: null };
 }
 
-function extractAttemptInputKeys(input: TaskAgentInput): string[] {
-  const rawInputs = input.attempt.events.inputs;
-  if (!Array.isArray(rawInputs)) return [];
-  return rawInputs
-    .map((entry) => {
-      if (!entry || typeof entry !== "object") return "";
-      const rec = entry as Record<string, unknown>;
-      return String(rec.inputKey ?? rec.key ?? rec.inputId ?? "").trim();
-    })
-    .filter(Boolean);
-}
-
 function parseReviewAtMs(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string" && value.trim()) {
@@ -236,7 +224,6 @@ function parseReviewAtMs(value: unknown): number | undefined {
  */
 function normalizeManagedFinishPayload(
   raw: Record<string, unknown>,
-  input: TaskAgentInput,
 ): { status?: unknown; summary?: unknown; output?: unknown; facts?: unknown } {
   const isFlatCanonical =
     raw.status === undefined &&
@@ -261,7 +248,6 @@ function normalizeManagedFinishPayload(
   if (raw.status === "done" || raw.status === "wait" || raw.status === "continue") {
     const summary = typeof raw.summary === "string" ? raw.summary : "";
     const state = raw.status === "done" ? "converged" : "waiting";
-    const defaultInputKeys = extractAttemptInputKeys(input);
     const reviewAtMs = parseReviewAtMs(raw.reviewAt ?? raw.waitUntil);
     const canonical: Record<string, unknown> = {
       state,
@@ -287,11 +273,9 @@ function normalizeManagedFinishPayload(
           : {}),
       ...(raw.communication !== undefined ? { communication: raw.communication } : {}),
       ...(raw.continue !== undefined ? { continue: raw.continue } : {}),
-      ...(raw.inputKeys !== undefined
-        ? { inputKeys: raw.inputKeys }
-        : state === "converged" && defaultInputKeys.length > 0 && defaultInputKeys.length <= 64
-          ? { inputKeys: defaultInputKeys }
-          : {}),
+      // Preserve omission when inputKeys is unspecified so Host resultInputKeys()
+      // includes both attempt-start and live-acknowledged inputs.
+      ...(raw.inputKeys !== undefined ? { inputKeys: raw.inputKeys } : {}),
     };
     return { status: "done", summary, output: canonical, ...(raw.facts !== undefined ? { facts: raw.facts } : {}) };
   }
@@ -356,7 +340,7 @@ function createManagedTaskFinish(
         string,
         unknown
       >;
-      const report = normalizeManagedFinishPayload(raw, input);
+      const report = normalizeManagedFinishPayload(raw);
       if (report.status === "done") {
         const schemaAdmission = admitTaskResultForSchema(appTaskAgentResultSchema, report.output);
         if (!schemaAdmission?.ok) {
