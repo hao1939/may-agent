@@ -135,6 +135,10 @@ export interface RunOptions {
   toolBindings?: readonly AgentTool[];
   /** Restrict the supplied capabilities for this session. */
   toolPolicy?: ToolPolicy;
+  /** Optional tool discovery mode ("auto" defers non-core tools behind find_tools + call_tool). */
+  toolDiscovery?: import("./agent-execution.js").ToolDiscoveryMode;
+  /** Explicit allowlist of directly injected tools for workflows or custom core sets. */
+  directTools?: readonly string[];
   /** Effective filesystem root supplied by an enclosing workflow/task. */
   executionRoot?: string;
   /** Optional prior turn messages for multi-turn in-attempt workflow agent sessions. */
@@ -164,6 +168,8 @@ export type CallAgentOptions = Pick<
   | "createFinish"
   | "toolBindings"
   | "toolPolicy"
+  | "toolDiscovery"
+  | "directTools"
   | "executionRoot"
   | "initialMessages"
   | "deadlineAt"
@@ -449,6 +455,8 @@ export class SubagentManager {
         outputSchema: opts?.outputSchema,
         validateOutput: opts?.validateOutput,
         toolPolicy,
+        toolDiscovery: opts?.toolDiscovery,
+        directTools: opts?.directTools,
         executionRoot: opts?.executionRoot,
         promptTimestamp: this._promptTimestamp,
         createFinish:
@@ -822,6 +830,8 @@ export class SubagentManager {
       createFinish: opts?.createFinish,
       toolBindings: opts?.toolBindings,
       toolPolicy: opts?.toolPolicy,
+      toolDiscovery: opts?.toolDiscovery,
+      directTools: opts?.directTools,
       executionRoot: opts?.executionRoot,
       initialMessages: opts?.initialMessages,
     });

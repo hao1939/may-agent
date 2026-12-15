@@ -855,3 +855,61 @@ test("taskDetailRoot hashes identity tuples so traversal characters cannot escap
   expect(resolved).not.toContain("..");
 });
 
+test("omits empty sections and compacts installedApps inline while preserving full raw detail on disk", async () => {
+  const root = mkdtempSync(join(tmpdir(), "decision-context-compact-"));
+  try {
+    const f = fixture(root);
+    f.setCurrent({
+      ...f.task,
+      acceptance: [],
+      input: {},
+      result: undefined,
+      facts: [],
+      conditions: [],
+    });
+    (f.context.reconciliation as any).waits = {};
+    (f.context.details as any).dependencies = [
+      { id: "alex", description: "Owns engineering", actions: [{ name: "run", description: "Verbose action" }] },
+    ];
+    const msg = await createTaskDecisionContext(f.context)();
+    const p = packet(msg);
+    expect(p.conditions).toBeUndefined();
+    expect(p.input).toBeUndefined();
+    expect(p.waitsAtAttemptStart).toBeUndefined();
+    expect(p.environment.declaredOutputs).toBeUndefined();
+    expect(p.related.installedAppsAtAttemptStart).toEqual({
+      omitted: true,
+      pointer: "/related/installedAppsAtAttemptStart",
+      preview: [{ id: "alex", description: "Owns engineering" }],
+      totalItems: 1,
+    });
+    const savedDetail = JSON.parse(readFileSync(p.coverage.detail, "utf8"));
+    expect(savedDetail.related.installedAppsAtAttemptStart[0].actions).toHaveLength(1);
+
+    // Large App catalog (>800 bytes) falls back to previewing full.related so every JSON pointer resolves against coverage.detail.
+    (f.context.details as any).dependencies = Array.from({ length: 18 }, (_, i) => ({
+      id: `app-${i}`,
+      description: `Handles domain ${i} workflows and status notifications`,
+      actions: [{ name: "run", description: "Execute workflow" }],
+    }));
+    const largePacket = packet(await createTaskDecisionContext(f.context)());
+    const largeDetail = JSON.parse(readFileSync(largePacket.coverage.detail, "utf8"));
+    const resolvePointer = (obj: any, ptr: string) =>
+      ptr.split("/").slice(1).map((k) => k.replaceAll("~1", "/").replaceAll("~0", "~")).reduce((v, k) => v?.[k], obj);
+    const collectPointers = (node: unknown, out: string[] = []): string[] => {
+      if (node && typeof node === "object") {
+        if (typeof (node as any).pointer === "string") out.push((node as any).pointer);
+        for (const v of Object.values(node as Record<string, unknown>)) collectPointers(v, out);
+      }
+      return out;
+    };
+    const relatedPointers = collectPointers(largePacket.related);
+    expect(relatedPointers.length).toBeGreaterThan(0);
+    for (const ptr of relatedPointers) {
+      expect(resolvePointer(largeDetail, ptr)).toBeDefined();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

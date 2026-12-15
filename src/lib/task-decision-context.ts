@@ -137,27 +137,63 @@ function previewTaskInputs(value: unknown): unknown {
   );
 }
 
+function isEmptySectionValue(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length === 0;
+  return false;
+}
+
+function compactInstalledAppsPreview(dependencies: unknown): unknown {
+  if (!Array.isArray(dependencies) || dependencies.length === 0) return undefined;
+  let stripped = false;
+  const previewItems = dependencies.map((entry) => {
+    if (!entry || typeof entry !== "object") return entry;
+    const rec = entry as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.some((k) => k !== "id" && k !== "appId" && k !== "name" && k !== "description" && k !== "responsibility" && k !== "summary")) {
+      stripped = true;
+    }
+    const id = String(rec.id ?? rec.appId ?? rec.name ?? "unknown");
+    const rawDesc = String(rec.description ?? rec.responsibility ?? rec.summary ?? "").replace(/\s+/g, " ").trim();
+    if (rawDesc.length > 120) stripped = true;
+    const desc = rawDesc.slice(0, 120);
+    return desc ? { id, description: desc } : { id };
+  });
+  return stripped
+    ? {
+        omitted: true,
+        pointer: "/related/installedAppsAtAttemptStart",
+        preview: previewItems,
+        totalItems: dependencies.length,
+      }
+    : previewItems;
+}
+
 /** Shared facts for model presentation; the Task remains the only state authority. */
 export function taskDecisionState(task: TaskDetail, events: TaskReconciliationEvents, workload?: TaskAttempt["workload"]) {
+  const current: Record<string, unknown> = {
+    ...(task.summary !== undefined && task.summary !== null ? { summary: task.summary } : {}),
+    ...(task.result !== undefined && task.result !== null ? { result: task.result } : {}),
+    ...(Array.isArray(task.facts) && task.facts.length > 0 ? { facts: task.facts } : {}),
+    ...(task.response !== undefined && task.response !== null ? { response: task.response } : {}),
+    ...(task.acceptedAttempt !== undefined && task.acceptedAttempt !== null
+      ? { acceptedAttempt: task.acceptedAttempt }
+      : {}),
+  };
   return {
     assignment: {
       agent: task.agent,
       creator: task.creator,
       outcome: task.outcome,
-      acceptance: task.acceptance,
+      ...(Array.isArray(task.acceptance) && task.acceptance.length > 0 ? { acceptance: task.acceptance } : {}),
     },
-    current: {
-      summary: task.summary,
-      result: task.result,
-      facts: task.facts,
-      response: task.response,
-      acceptedAttempt: task.acceptedAttempt,
-    },
-    conditions: task.conditions,
-    obligations: task.currentObligations,
-    evidence: task.acceptedEvidence,
+    ...(Object.keys(current).length > 0 ? { current } : {}),
+    ...(!isEmptySectionValue(task.conditions) ? { conditions: task.conditions } : {}),
+    ...(!isEmptySectionValue(task.currentObligations) ? { obligations: task.currentObligations } : {}),
+    ...(!isEmptySectionValue(task.acceptedEvidence) ? { evidence: task.acceptedEvidence } : {}),
     events: { attemptInput: events, pendingInput: task.pendingEvents },
-    input: task.input,
+    ...(!isEmptySectionValue(task.input) ? { input: task.input } : {}),
     ...(workload ? { workloadAtAttemptStart: workload } : {}),
   };
 }
@@ -243,13 +279,28 @@ export function createTaskDecisionContext(context: TaskExecutionContext): () => 
         createdAssignments = { available: false, reason: String(error).slice(0, 300) };
       }
     }
+    const environment = {
+      paths: context.executionPaths,
+      ...(context.details?.declaredOutputs?.length ? { declaredOutputs: context.details.declaredOutputs } : {}),
+    };
     const full = {
       ...taskDecisionState(known, rec.events, rec.workload),
       work,
-      environment: { paths: context.executionPaths, declaredOutputs: context.details?.declaredOutputs },
-      related: { childrenAtAttemptStart: rec.children, installedAppsAtAttemptStart: context.details?.dependencies },
-      previousAttempt: rec.previousAttempt,
-      waitsAtAttemptStart: rec.waits,
+      environment,
+      related: {
+        childrenAtAttemptStart: rec.children,
+        ...(context.details?.dependencies?.length
+          ? { installedAppsAtAttemptStart: context.details.dependencies }
+          : {}),
+      },
+      ...(rec.previousAttempt !== undefined ? { previousAttempt: rec.previousAttempt } : {}),
+      ...(!isEmptySectionValue(rec.waits) ? { waitsAtAttemptStart: rec.waits } : {}),
+    };
+    const compactRelated = {
+      childrenAtAttemptStart: rec.children,
+      ...(context.details?.dependencies?.length
+        ? { installedAppsAtAttemptStart: compactInstalledAppsPreview(context.details.dependencies) }
+        : {}),
     };
     const detailRoot = context.detailRoot;
     const saveDetail = (directory: string, value: Record<string, unknown>) => {
@@ -269,7 +320,10 @@ export function createTaskDecisionContext(context: TaskExecutionContext): () => 
     });
     // Independent assignments change without changing the owner's large input.
     const createdDetail = saveDetail("created-assignments", { binding: context.taskBinding, createdAssignments });
-    const sections = previewTaskDecisionSections({ ...full, createdAssignments });
+    // Use compactRelated only when it fits within the 800-byte related budget;
+    // otherwise preview full.related directly so every emitted JSON pointer resolves against coverage.detail.
+    const relatedForBrief = bytes(compactRelated) <= 800 ? compactRelated : full.related;
+    const sections = previewTaskDecisionSections({ ...full, related: relatedForBrief, createdAssignments });
     const packet = {
       binding: context.taskBinding,
       observed: {
@@ -285,7 +339,7 @@ export function createTaskDecisionContext(context: TaskExecutionContext): () => 
         detailError: detail.error,
         createdAssignmentsDetail: createdDetail.path,
         createdAssignmentsDetailError: createdDetail.error,
-        note: "Omitted /createdAssignments previews link by JSON pointer into createdAssignmentsDetail; all other omitted previews link into detail. An unavailable detail requires scoped reads. attemptInput is assigned to this attempt; pendingInput is not yet claimed. Either may be bounded, and this is not complete history.",
+        note: "Omitted /createdAssignments link into createdAssignmentsDetail; others link into detail (fallback: scoped reads). attemptInput is assigned to this attempt; pendingInput is not yet claimed.",
       },
     };
     return {
@@ -295,18 +349,16 @@ export function createTaskDecisionContext(context: TaskExecutionContext): () => 
         {
           type: "text",
           text: [
-            "Task decision brief (source data). Your call request defines your contribution; shared facts do not expand authority.",
+            "Task decision brief (source data). Your call request defines your contribution and authority.",
             taskWorkGuidance(work),
             ...(rec.workload ? [taskWorkloadGuidance(rec.workload)] : []),
-            "Judge new input alongside accepted understanding. Progress, failures and waits coexist. Reading input is not fulfillment.",
             ...(createdAssignments.available &&
             Array.isArray(createdAssignments.items) &&
             createdAssignments.items.length
               ? [
-                  "createdAssignments is a bounded current observation of open assignments recorded under this Task as creator, independently of grouping children. When consuming a returned result, inspect its exact Task, accepted evidence and remaining obligations and judge its disposition within your call's authority. Use the existing guarded close for fulfilled finite work; preserve unfinished and standing responsibilities. Finishing the original assignment does not end those assignments, and their presence does not itself prevent your original result.",
+                  "createdAssignments lists open assignments created by this Task (separate from children); inspect exact Task evidence before closing finite work and preserve standing responsibilities.",
                 ]
               : []),
-            "When coverage is incomplete, read the linked detail before the action needing that evidence. A refresh failure leaves known facts usable within their snapshot scope; diagnose with ordinary reads. Verify current authority for actions that require it.",
             JSON.stringify(packet),
           ].join("\n"),
         },
