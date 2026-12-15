@@ -6,6 +6,7 @@ import type { AgentContextPreparer } from "@may-agent/sdk/app";
 import { importRuntimeModule } from "../../lib/runtime-import.js";
 import { discoverAgentSkills, type SkillCatalog } from "../../lib/skills.js";
 import type { ModelWithApiKey, SubagentDefinition, ToolFactory } from "../../lib/manager-utils.js";
+import { getModelRegistryBindings, resolveAgentModel } from "../model-registry.js";
 /**
  * Tool preset registry.
  *
@@ -32,7 +33,8 @@ export interface AgentConfig {
   name: string;
   description: string;
   domain: string;
-  model: string; // key into models map
+  /** Optional model key; omitted when bound directly in deployment-local models.json (`agents` / `defaultModel`). */
+  model?: string;
   tools: string[]; // preset names: "coding", "agents", "finish", etc.
   /** Enable automatic context compaction for long-running sessions. */
   compaction?: boolean;
@@ -48,12 +50,13 @@ export interface ValidationError {
   message: string;
 }
 
-const REQUIRED_FIELDS: (keyof AgentConfig)[] = ["name", "description", "domain", "model", "tools"];
+const REQUIRED_FIELDS: (keyof AgentConfig)[] = ["name", "description", "domain", "tools"];
 
 export function validateAgentConfig(
   config: AgentConfig,
   models: Record<string, ModelWithApiKey>,
   _agentsRoot: string,
+  appId?: string,
 ): ValidationError[] {
   const errors: ValidationError[] = [];
   const name = config.name || "<unnamed>";
@@ -79,8 +82,18 @@ export function validateAgentConfig(
     }
   }
 
-  if (config.model && !models[config.model]) {
+  const bindings = getModelRegistryBindings(models);
+  const hasRuntimeAgentBinding = Boolean(
+    bindings && ((appId && bindings.agents[`${appId}/${config.name}`]) || bindings.agents[config.name]),
+  );
+  if (config.model && !hasRuntimeAgentBinding && !models[config.model]) {
     errors.push({ agent: name, field: "model", message: `Unknown model "${config.model}"` });
+  } else if (!resolveAgentModel(models, { name: config.name, appId, configModel: config.model })) {
+    errors.push({
+      agent: name,
+      field: "model",
+      message: `Missing required field "model" (bind "${config.name}" in models.json agents/defaultModel or set agent.json model)`,
+    });
   }
 
   if (config.tools) {

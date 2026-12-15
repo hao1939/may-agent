@@ -408,6 +408,57 @@ describe("model registry", () => {
     }
   });
 
+  it("resolves direct runtime defaultModel and agents bindings with app-scoped precedence and allows omitting agent.json model", async () => {
+    const { resolveAgentModel } = await import("./model-registry.js");
+    const { validateAgentConfig } = await import("./loader/agent-config.js");
+    const registry = createModelRegistry(
+      {},
+      {
+        config: {
+          providers: {
+            "local-llama": {
+              baseUrl: "http://127.0.0.1:8081/v1",
+              api: "openai-completions",
+              models: [
+                { id: "m-default", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+                { id: "m-bob", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+                { id: "m-eval", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+              ],
+            },
+          },
+          defaultModel: "m-default",
+          agents: {
+            bob: "m-bob",
+            "alex/evaluator": "m-eval",
+          },
+        },
+      },
+    );
+
+    // Precedence: app-scoped agents["alex/evaluator"] > agents["bob"] > configModel > defaultModel.
+    expect(resolveAgentModel(registry, { name: "evaluator", appId: "alex" })?.model.id).toBe("m-eval");
+    expect(resolveAgentModel(registry, { name: "evaluator", appId: "other" })?.model.id).toBe("m-default");
+    expect(resolveAgentModel(registry, { name: "bob", appId: "alex", configModel: "m-default" })?.model.id).toBe("m-bob");
+    expect(resolveAgentModel(registry, { name: "may" })?.model.id).toBe("m-default");
+
+    // Agent config omitting `model` validates cleanly when defaultModel or agents binding exists.
+    expect(
+      validateAgentConfig(
+        { name: "may", description: "deputy", domain: "ops", tools: ["finish"] },
+        registry,
+        "/tmp",
+        "may",
+      ),
+    ).toEqual([]);
+
+    // Rejects unknown defaultModel, unknown agent binding target, and prototype keys.
+    expect(() => createModelRegistry({}, { config: { defaultModel: "missing-model" } })).toThrow(/defaultModel/);
+    expect(() => createModelRegistry({}, { config: { agents: { bob: "missing-model" } } })).toThrow(/Agent binding 'bob'/);
+    expect(() =>
+      createModelRegistry({}, { config: { agents: JSON.parse('{"__proto__":"m-default"}') } }),
+    ).toThrow(/Agent binding/);
+  });
+
   it("rejects logical roles pointing to an unknown target, inherited prototype name, or another role", () => {
     for (const roles of [
       { strong: "does-not-exist" },

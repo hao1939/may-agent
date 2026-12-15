@@ -77,7 +77,7 @@ import {
   type AgentDirectory,
 } from "./loader/agent-config.js";
 import { importRuntimeModule } from "../lib/runtime-import.js";
-import { createModelRegistry } from "./model-registry.js";
+import { createModelRegistry, resolveAgentModel } from "./model-registry.js";
 
 export type ToolDenial = {
   name: string;
@@ -362,7 +362,7 @@ export async function prepareDirectAgentExecution(options: DirectAgentRunOptions
   const source = resolveAgentSource(options);
   const config = options.agentConfig ? structuredClone(options.agentConfig) : readAgentConfigFile(source.dir);
   if (!config) throw new Error(`Agent "${options.agentName}" is disabled or has no agent.json`);
-  const configErrors = validateAgentConfig(config, options.models, options.agentsRoot);
+  const configErrors = validateAgentConfig(config, options.models, options.agentsRoot, source.projectId);
   if (configErrors.length > 0) {
     throw new Error(
       `Invalid agent ${options.agentName}: ${configErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`,
@@ -371,8 +371,15 @@ export async function prepareDirectAgentExecution(options: DirectAgentRunOptions
   if (config.name !== options.agentName) {
     throw new Error(`Agent directory ${source.dir} declares ${config.name}, not ${options.agentName}`);
   }
-  const model = options.models[config.model];
-  if (!model) throw new Error(`Agent ${config.name} uses unknown model ${config.model}`);
+  const resolved = resolveAgentModel(options.models, {
+    name: config.name,
+    appId: source.projectId,
+    configModel: config.model,
+  });
+  if (!resolved) {
+    throw new Error(`Agent ${config.name} uses unknown model ${config.model ?? "<unbound>"}`);
+  }
+  const model = resolved.model;
   const sessionId = options.sessionId ?? generateId("direct");
   const sessionPath = resolve(options.outputRoot, "sessions", sessionId);
   let executionManifest = resolveDirectToolPolicy(config.name, config.tools, options.toolDenials);
@@ -434,7 +441,7 @@ export async function prepareDirectAgentExecution(options: DirectAgentRunOptions
       prepared,
       sessionId,
       sessionPath,
-      model: config.model,
+      model: resolved.modelId,
       executionManifest,
       cleanup: () => cleanupDirectToolResourcesSync(resources),
       cleanupAsync: () => cleanupDirectToolResources(resources),
