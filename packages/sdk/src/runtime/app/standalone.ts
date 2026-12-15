@@ -360,7 +360,7 @@ async function buildDirectTools(
 export async function prepareDirectAgentExecution(options: DirectAgentRunOptions): Promise<DirectAgentPreparation> {
   validateOperationAllowance(options.operationAllowance);
   const source = resolveAgentSource(options);
-  const inferredAppFolder = basename(dirname(resolve(options.agentsRoot)));
+  const inferredAppFolder = basename(dirname(resolve(source.agentsRoot ?? dirname(source.dir))));
   const effectiveAppId =
     source.projectId ?? (inferredAppFolder.endsWith(".app") ? inferredAppFolder.slice(0, -4) : undefined);
   const config = options.agentConfig ? structuredClone(options.agentConfig) : readAgentConfigFile(source.dir);
