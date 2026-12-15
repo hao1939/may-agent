@@ -271,6 +271,23 @@ function normalizeManagedFinishPayload(
   return raw as { status?: unknown; summary?: unknown; output?: unknown; facts?: unknown };
 }
 
+function formatFinishErrorHint(error: string): string {
+  const hints: string[] = [];
+  if (/condition/i.test(error)) {
+    hints.push('conditions item: { id, type, subject, owner, expected } or watcher { watch, resource }');
+  }
+  if (/request/i.test(error)) {
+    hints.push('requests item: { appId, action?, input: { kind, data }, idempotencyKey? }');
+  }
+  if (/communication/i.test(error)) {
+    hints.push('communication item: { requestId, action: "reply" | "update", text }');
+  }
+  if (/continue|reviewAt|afterSeconds|waiting/i.test(error)) {
+    hints.push('wait/continue: finish({ status: "wait", summary, afterSeconds: 300 }) or finish({ status: "continue", summary, facts: ["..."] })');
+  }
+  return hints.length > 0 ? ` Hint: ${hints.join(" | ")}` : "";
+}
+
 function createManagedTaskFinish(
   input: TaskAgentInput,
   onAcceptedOutput?: (output: unknown) => void,
@@ -311,10 +328,11 @@ function createManagedTaskFinish(
       if (report.status === "done") {
         const schemaAdmission = admitTaskResultForSchema(appTaskAgentResultSchema, report.output);
         if (!schemaAdmission?.ok) {
+          const err = schemaAdmission?.error ?? "Done output must satisfy the Task result contract";
           return {
             content: [{
               type: "text" as const,
-              text: `finish() error: ${schemaAdmission?.error ?? "Done output must satisfy the Task result contract"}`,
+              text: `finish() error: ${err}${formatFinishErrorHint(err)}`,
             }],
             details: undefined,
           };
@@ -331,7 +349,10 @@ function createManagedTaskFinish(
           ? admitted.summary
           : (input.validateResult?.(admitted as import("@may-agent/sdk/app").TaskReconcileResult) ?? null);
         if (problem) {
-          return { content: [{ type: "text" as const, text: `finish() error: ${problem}` }], details: undefined };
+          return {
+            content: [{ type: "text" as const, text: `finish() error: ${problem}${formatFinishErrorHint(problem)}` }],
+            details: undefined,
+          };
         }
         onAcceptedOutput?.(schemaAdmission.result);
       }
