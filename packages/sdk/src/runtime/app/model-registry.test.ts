@@ -351,7 +351,7 @@ describe("model registry", () => {
     }
   });
 
-  it("loads a single deployment-local models.json (MAY_MODELS_FILE or <stateDir>/models.json) standalone with zero cloud-default leakage and resolves logical roles", () => {
+  it("loads a single deployment-local models.json (MAY_MODELS_FILE) standalone with zero cloud-default leakage and resolves logical roles", () => {
     const dir = mkdtempSync(join(tmpdir(), "may-roles-"));
     try {
       const envFile = join(dir, "local-models.json");
@@ -375,14 +375,13 @@ describe("model registry", () => {
       writeFileSync(envFile, JSON.stringify(localConfig));
 
       const sharedDir = mkdtempSync(join(tmpdir(), "may-shared-roles-"));
-      const stateDir = mkdtempSync(join(tmpdir(), "may-state-roles-"));
       try {
         writeFileSync(
           join(sharedDir, "models.json"),
           JSON.stringify({ roles: { strong: "gpt-6.2-sol" } }),
         );
-        // 1. MAY_MODELS_FILE loads standalone (no cloud defaults or sharedRoot models leak in).
-        const envRegistry = createModelRegistry({ MAY_MODELS_FILE: envFile }, { stateDir, sharedRoot: sharedDir });
+        // MAY_MODELS_FILE loads standalone (no cloud defaults or sharedRoot models leak in).
+        const envRegistry = createModelRegistry({ MAY_MODELS_FILE: envFile }, { sharedRoot: sharedDir });
         expect(envRegistry["strong"]).toBe(envRegistry["qwen3-coder-30b"]);
         expect(envRegistry["strong"]?.provider).toBe("local-llama");
         expect(envRegistry["strong"]?.id).toBe("qwen3-coder-30b");
@@ -390,33 +389,34 @@ describe("model registry", () => {
         expect(envRegistry["gpt-6.2-sol"]).toBeUndefined();
         expect(envRegistry["claude-opus-5"]).toBeUndefined();
 
-        // 2. <stateDir>/models.json loads standalone when MAY_MODELS_FILE is unset.
-        writeFileSync(join(stateDir, "models.json"), JSON.stringify(localConfig));
-        const stateRegistry = createModelRegistry({}, { stateDir, sharedRoot: sharedDir });
-        expect(stateRegistry["coding"]).toBe(stateRegistry["qwen3-coder-30b"]);
-        expect(stateRegistry["gpt-6.2-sol"]).toBeUndefined();
+        // Round-tripping the returned registry through overrideModels or baseModels ignores role aliases without collision.
+        const roundTripOverride = createModelRegistry(
+          { MAY_MODELS_FILE: envFile },
+          { sharedRoot: sharedDir, overrideModels: envRegistry },
+        );
+        expect(roundTripOverride["strong"]?.id).toBe("qwen3-coder-30b");
+        const roundTripBase = createModelRegistry(
+          {},
+          { baseModels: envRegistry, config: { roles: { strong: "qwen3-coder-30b" } } },
+        );
+        expect(roundTripBase["strong"]?.id).toBe("qwen3-coder-30b");
       } finally {
         rmSync(sharedDir, { recursive: true, force: true });
-        rmSync(stateDir, { recursive: true, force: true });
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("rejects logical roles pointing to an unknown target model ID", () => {
-    expect(() =>
-      createModelRegistry(
-        {},
-        {
-          config: {
-            roles: {
-              strong: "does-not-exist",
-            },
-          },
-        },
-      ),
-    ).toThrow("Role 'strong'");
+  it("rejects logical roles pointing to an unknown target, inherited prototype name, or another role", () => {
+    for (const roles of [
+      { strong: "does-not-exist" },
+      { strong: "toString" },
+      { strong: "constructor" },
+      { first: "gpt-6.1-sol", second: "first" },
+    ]) {
+      expect(() => createModelRegistry({}, { config: { roles } })).toThrow("unknown target model");
+    }
   });
 
   it("rejects logical roles that collide with an existing concrete model ID", () => {
@@ -434,7 +434,7 @@ describe("model registry", () => {
     ).toThrow("conflicts with existing concrete model ID");
   });
 
-  it("applies overrideModels before role resolution so roles follow caller-only and overridden concrete models", () => {
+  it("applies overrideModels before fallback linking and role resolution", () => {
     const customModel = {
       id: "caller-only-model",
       name: "Caller Only",
@@ -445,19 +445,23 @@ describe("model registry", () => {
       contextWindow: 32_768,
       maxTokens: 4_096,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      baseUrl: "http://127.0.0.1:9999/v1",
-      apiKey: "caller-key",
+      baseUrl: "http://localhost:4000",
+      apiKey: "not-needed",
     };
-    const overriddenSol = {
+    const overriddenFallback = {
       ...customModel,
-      id: "gpt-6.1-sol",
-      name: "Overridden Sol",
-      baseUrl: "http://127.0.0.1:9998/v1",
+      id: "claude-opus-5",
+      name: "Overridden Fallback",
     };
     const registry = createModelRegistry(
       {},
       {
         config: {
+          providers: {
+            "github-copilot": {
+              models: [{ id: "gpt-6.1-sol", fallback: "claude-opus-5" }],
+            },
+          },
           roles: {
             custom: "caller-only-model",
             coding: "gpt-6.1-sol",
@@ -465,14 +469,12 @@ describe("model registry", () => {
         },
         overrideModels: {
           "caller-only-model": customModel,
-          "gpt-6.1-sol": overriddenSol,
+          "claude-opus-5": overriddenFallback,
         },
       },
     );
-    expect(registry["custom"]?.id).toBe("caller-only-model");
-    expect(registry["custom"]?.baseUrl).toBe("http://127.0.0.1:9999/v1");
-    expect(registry["coding"]?.id).toBe("gpt-6.1-sol");
-    expect(registry["coding"]?.baseUrl).toBe("http://127.0.0.1:9998/v1");
+    expect(registry["custom"]).toBe(customModel);
+    expect(registry["coding"]?.fallbackModel).toBe(overriddenFallback);
   });
 
   it.each([

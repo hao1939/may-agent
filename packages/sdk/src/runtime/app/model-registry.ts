@@ -71,15 +71,13 @@ export type ModelsJsonConfig = {
 export type CreateModelRegistryOptions = {
   /** Explicit path to a single deployment-local models.json file (loaded standalone, no overlay). */
   modelsFile?: string;
-  /** Deployment state directory containing optional `<stateDir>/models.json` (loaded standalone, no overlay). */
-  stateDir?: string;
   /** Legacy shared definition root containing optional `models.json` (used only when no deployment-local models.json is configured). */
   sharedRoot?: string;
   /** Inline pi-style config (useful for isolated tests without temporary files). */
   config?: ModelsJsonConfig;
   /** Initial caller-supplied models merged before legacy/inline overlays so `enabled: false` removes matching entries. */
   baseModels?: Record<string, ModelWithApiKey>;
-  /** Caller-supplied model overrides applied after file loading and before logical role resolution. */
+  /** Caller-supplied model overrides applied after file loading and before fallback linking and role resolution. */
   overrideModels?: Record<string, ModelWithApiKey>;
 };
 
@@ -243,10 +241,10 @@ export function applyModelsJsonConfig(
 
 /**
  * Build the active model registry from a single deployment-local `models.json` file
- * (`options.modelsFile`, `env.MAY_MODELS_FILE`, or `<options.stateDir>/models.json`)
- * with zero multi-file overlaying. Falls back to the SDK's `default-models.json`
- * (optionally with legacy `options.sharedRoot/models.json` or inline `options.config`)
- * only when no deployment-local `models.json` is configured.
+ * (`options.modelsFile` or `env.MAY_MODELS_FILE`) with zero multi-file overlaying.
+ * Falls back to the SDK's `default-models.json` (optionally with legacy
+ * `options.sharedRoot/models.json` or inline `options.config`) only when no
+ * deployment-local `models.json` is configured.
  */
 export function createModelRegistry(
   env: NodeJS.ProcessEnv = process.env,
@@ -258,11 +256,7 @@ export function createModelRegistry(
 
   const explicitFile = options?.modelsFile?.trim();
   const envFile = env.MAY_MODELS_FILE?.trim();
-  const stateFile =
-    options?.stateDir && existsSync(join(options.stateDir, "models.json"))
-      ? join(options.stateDir, "models.json")
-      : undefined;
-  const localFile = options?.config ? undefined : (explicitFile || envFile || stateFile);
+  const localFile = options?.config ? undefined : (explicitFile || envFile);
 
   let sourceLabel = "default-models.json";
   if (localFile) {
@@ -274,14 +268,16 @@ export function createModelRegistry(
     applyModelsJsonConfig(registry, defaultModels as unknown as ModelsJsonConfig, env, pendingFallbacks, pendingRoles);
 
     if (options?.baseModels) {
-      for (const [id, model] of Object.entries(options.baseModels)) {
-        pendingFallbacks.delete(id);
+      for (const [key, model] of Object.entries(options.baseModels)) {
+        // Ignore previously resolved role aliases when a registry is round-tripped.
+        if (model.id !== key && options.baseModels[model.id] === model) continue;
+        pendingFallbacks.delete(key);
         const copy = { ...model } as ModelWithFallback;
         if (copy.fallbackModel?.id) {
-          pendingFallbacks.set(id, copy.fallbackModel.id);
+          pendingFallbacks.set(key, copy.fallbackModel.id);
           delete copy.fallbackModel;
         }
-        registry[id] = copy;
+        registry[key] = copy;
       }
     }
 
@@ -298,13 +294,25 @@ export function createModelRegistry(
     }
   }
 
+  // Apply caller overrides before fallback linking and role resolution so both
+  // fallbacks and roles see caller-only models and overridden concrete endpoints.
+  if (options?.overrideModels) {
+    for (const [key, model] of Object.entries(options.overrideModels)) {
+      if (model.id !== key && options.overrideModels[model.id] === model) continue;
+      pendingFallbacks.delete(key);
+      registry[key] = model as ModelWithFallback;
+    }
+  }
+
+  const concreteIds = new Set(Object.keys(registry));
+
   for (const [modelId, fallbackId] of pendingFallbacks.entries()) {
-    const source = registry[modelId];
-    if (!source) continue;
-    const target = registry[fallbackId];
-    if (!target) {
+    if (!concreteIds.has(modelId)) continue;
+    const source = registry[modelId]!;
+    if (!concreteIds.has(fallbackId)) {
       throw new Error(`Model '${modelId}' in ${sourceLabel} references unknown fallback '${fallbackId}'`);
     }
+    const target = registry[fallbackId]!;
     if (target.baseUrl !== source.baseUrl || target.apiKey !== source.apiKey) {
       throw new Error(
         `Model '${modelId}' in ${sourceLabel} cannot use fallback '${fallbackId}' across different baseUrl or apiKey credentials`,
@@ -313,23 +321,16 @@ export function createModelRegistry(
     source.fallbackModel = target;
   }
 
-  if (options?.overrideModels) {
-    for (const [id, model] of Object.entries(options.overrideModels)) {
-      registry[id] = model as ModelWithFallback;
-    }
-  }
-
   for (const [role, targetId] of pendingRoles.entries()) {
-    if (Object.prototype.hasOwnProperty.call(registry, role)) {
+    if (concreteIds.has(role)) {
       throw new Error(`Role '${role}' in ${sourceLabel} conflicts with existing concrete model ID '${role}'`);
     }
-    const target = registry[targetId];
-    if (!target) {
+    if (!concreteIds.has(targetId)) {
       throw new Error(`Role '${role}' in ${sourceLabel} references unknown target model '${targetId}'`);
     }
     // Map the logical role directly to the concrete ModelWithFallback so runtime
     // context, transcripts, and execution_usage always record the true provider/id.
-    registry[role] = target;
+    registry[role] = registry[targetId]!;
   }
   return registry;
 }

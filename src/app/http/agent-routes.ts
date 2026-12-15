@@ -8,7 +8,7 @@ import {
   resolveObservabilityCatalog,
 } from "../adapters/reporting/observability-summary.js";
 import { taskViewPhaseSql } from "../core/state/task-view-phase.js";
-import { createModelRegistry, listRuntimeAgentDirectories, resolveRuntimeAgentDirectory } from "@may-agent/sdk/runtime";
+import { listRuntimeAgentDirectories, resolveRuntimeAgentDirectory } from "@may-agent/sdk/runtime";
 import type { SqliteDb } from "./read-model/state-db.js";
 
 function isMetricAlertsDisabled(rawConfig: string | null | undefined): boolean {
@@ -30,6 +30,7 @@ export function createAgentRouteHandlers(options: {
   getDb: () => SqliteDb;
   listLoadedApps?: () => ReadonlyArray<Record<string, unknown>> | null;
   listAppDirMap?: () => ReadonlyMap<string, string> | null;
+  getModels?: () => Readonly<Record<string, { id: string; provider: string; api: string; baseUrl: string; contextWindow: number; maxTokens: number; reasoning: boolean }>> | null;
   json: (data: unknown, status?: number) => Response;
   readProjects: () => Array<{ project: { owner: string; field: (key: string) => string | null | undefined } }>;
 }) {
@@ -80,12 +81,7 @@ export function createAgentRouteHandlers(options: {
       }
 
       const appDirMap = options.listAppDirMap?.() ?? null;
-      let activeModels: ReturnType<typeof createModelRegistry> = {};
-      try {
-        activeModels = createModelRegistry(process.env, { stateDir: STATE_DIR, sharedRoot: SHARED_ROOT });
-      } catch {
-        // Keep /api/agents readable even if deployment models.json is misconfigured.
-      }
+      const activeModels = options.getModels?.() ?? null;
       // 1. Discover agents from agents/ filesystem AND project-local agents (source of truth: agent.json).
       const agents: Array<Record<string, unknown>> = [];
       const seenAgentNames = new Set<string>();
@@ -104,7 +100,10 @@ export function createAgentRouteHandlers(options: {
         const localApp = detectRegistrationApp(entry.dir, appDirMap);
         const ownedApps = (ownedAppsByAgent.get(name) ?? []).sort();
         const configuredModel = cfg.model || "";
-        const resolved = configuredModel ? activeModels[configuredModel] : undefined;
+        const resolved =
+          configuredModel && activeModels && Object.prototype.hasOwnProperty.call(activeModels, configuredModel)
+            ? activeModels[configuredModel]
+            : undefined;
         agents.push({
           name,
           description: cfg.description || "",
