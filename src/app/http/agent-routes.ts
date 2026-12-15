@@ -8,7 +8,7 @@ import {
   resolveObservabilityCatalog,
 } from "../adapters/reporting/observability-summary.js";
 import { taskViewPhaseSql } from "../core/state/task-view-phase.js";
-import { listRuntimeAgentDirectories, resolveRuntimeAgentDirectory } from "@may-agent/sdk/runtime";
+import { createModelRegistry, listRuntimeAgentDirectories, resolveRuntimeAgentDirectory } from "@may-agent/sdk/runtime";
 import type { SqliteDb } from "./read-model/state-db.js";
 
 function isMetricAlertsDisabled(rawConfig: string | null | undefined): boolean {
@@ -80,6 +80,12 @@ export function createAgentRouteHandlers(options: {
       }
 
       const appDirMap = options.listAppDirMap?.() ?? null;
+      let activeModels: ReturnType<typeof createModelRegistry> = {};
+      try {
+        activeModels = createModelRegistry(process.env, { stateDir: STATE_DIR, sharedRoot: SHARED_ROOT });
+      } catch {
+        // Keep /api/agents readable even if deployment models.json is misconfigured.
+      }
       // 1. Discover agents from agents/ filesystem AND project-local agents (source of truth: agent.json).
       const agents: Array<Record<string, unknown>> = [];
       const seenAgentNames = new Set<string>();
@@ -97,11 +103,26 @@ export function createAgentRouteHandlers(options: {
         seenAgentNames.add(name);
         const localApp = detectRegistrationApp(entry.dir, appDirMap);
         const ownedApps = (ownedAppsByAgent.get(name) ?? []).sort();
+        const configuredModel = cfg.model || "";
+        const resolved = configuredModel ? activeModels[configuredModel] : undefined;
         agents.push({
           name,
           description: cfg.description || "",
           domain: cfg.domain || "",
-          model: cfg.model || "",
+          model: configuredModel,
+          ...(resolved
+            ? {
+                resolvedModel: {
+                  id: resolved.id,
+                  provider: resolved.provider,
+                  api: resolved.api,
+                  baseUrl: resolved.baseUrl,
+                  contextWindow: resolved.contextWindow,
+                  maxTokens: resolved.maxTokens,
+                  reasoning: resolved.reasoning,
+                },
+              }
+            : {}),
           toolCount: Array.isArray(cfg.tools) ? cfg.tools.length : 0,
           registrationScope: localApp ? "app-local" : "global",
           localApp,

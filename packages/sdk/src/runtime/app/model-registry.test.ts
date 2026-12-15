@@ -351,55 +351,53 @@ describe("model registry", () => {
     }
   });
 
-  it("overlays env.MAY_MODELS_FILE over sharedRoot/models.json and resolves logical roles to concrete provider/id models", () => {
+  it("loads a single deployment-local models.json (MAY_MODELS_FILE or <stateDir>/models.json) standalone with zero cloud-default leakage and resolves logical roles", () => {
     const dir = mkdtempSync(join(tmpdir(), "may-roles-"));
     try {
       const envFile = join(dir, "local-models.json");
-      writeFileSync(
-        join(dir, "local-models.json"),
-        JSON.stringify({
-          providers: {
-            "local-llama": {
-              baseUrl: "http://127.0.0.1:8081/v1",
-              api: "openai-completions",
-              models: [
-                { id: "inkling-2-mini", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
-              ],
-            },
+      const localConfig = {
+        providers: {
+          "local-llama": {
+            baseUrl: "http://127.0.0.1:8081/v1",
+            api: "openai-completions",
+            models: [
+              { id: "qwen3-coder-30b", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+              { id: "qwen3-8b", contextWindow: 32_768, maxTokens: 4_096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+            ],
           },
-          roles: {
-            strong: "inkling-2-mini",
-            coding: "inkling-2-mini",
-            fast: "gpt-6.1-sol",
-          },
-        }),
-      );
+        },
+        roles: {
+          strong: "qwen3-coder-30b",
+          coding: "qwen3-coder-30b",
+          fast: "qwen3-8b",
+        },
+      };
+      writeFileSync(envFile, JSON.stringify(localConfig));
 
-      // sharedRoot has a models.json mapping strong -> gpt-6.2-sol; MAY_MODELS_FILE must take precedence.
       const sharedDir = mkdtempSync(join(tmpdir(), "may-shared-roles-"));
+      const stateDir = mkdtempSync(join(tmpdir(), "may-state-roles-"));
       try {
         writeFileSync(
           join(sharedDir, "models.json"),
-          JSON.stringify({
-            roles: {
-              strong: "gpt-6.2-sol",
-            },
-          }),
+          JSON.stringify({ roles: { strong: "gpt-6.2-sol" } }),
         );
-        const registry = createModelRegistry(
-          { MAY_MODELS_FILE: envFile },
-          { sharedRoot: sharedDir },
-        );
-        // Logical role resolves to the exact concrete ModelWithFallback (preserving true provider & id for telemetry).
-        expect(registry["strong"]).toBe(registry["inkling-2-mini"]);
-        expect(registry["strong"]?.provider).toBe("local-llama");
-        expect(registry["strong"]?.id).toBe("inkling-2-mini");
-        expect(registry["coding"]?.id).toBe("inkling-2-mini");
-        expect(registry["fast"]?.id).toBe("gpt-6.1-sol");
-        // Direct concrete model ID lookup remains backward compatible.
-        expect(registry["gpt-6.2-sol"]?.id).toBe("gpt-6.2-sol");
+        // 1. MAY_MODELS_FILE loads standalone (no cloud defaults or sharedRoot models leak in).
+        const envRegistry = createModelRegistry({ MAY_MODELS_FILE: envFile }, { stateDir, sharedRoot: sharedDir });
+        expect(envRegistry["strong"]).toBe(envRegistry["qwen3-coder-30b"]);
+        expect(envRegistry["strong"]?.provider).toBe("local-llama");
+        expect(envRegistry["strong"]?.id).toBe("qwen3-coder-30b");
+        expect(envRegistry["fast"]?.id).toBe("qwen3-8b");
+        expect(envRegistry["gpt-6.2-sol"]).toBeUndefined();
+        expect(envRegistry["claude-opus-5"]).toBeUndefined();
+
+        // 2. <stateDir>/models.json loads standalone when MAY_MODELS_FILE is unset.
+        writeFileSync(join(stateDir, "models.json"), JSON.stringify(localConfig));
+        const stateRegistry = createModelRegistry({}, { stateDir, sharedRoot: sharedDir });
+        expect(stateRegistry["coding"]).toBe(stateRegistry["qwen3-coder-30b"]);
+        expect(stateRegistry["gpt-6.2-sol"]).toBeUndefined();
       } finally {
         rmSync(sharedDir, { recursive: true, force: true });
+        rmSync(stateDir, { recursive: true, force: true });
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -122,7 +122,11 @@ export async function prepareAgents(
   try {
     models =
       hasReleaseModelsFile || !hasCustomBaseModels
-        ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
+        ? createModelRegistry(process.env, {
+            stateDir: resolve(projectRoot, ".state"),
+            sharedRoot: effectiveSharedRoot,
+            baseModels,
+          })
         : { ...baseModels };
   } catch (error) {
     allErrors.push({
