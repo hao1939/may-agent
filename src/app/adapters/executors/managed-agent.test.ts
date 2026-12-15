@@ -398,8 +398,9 @@ test.each([false, true])("managed Task passes policy scope through real preparat
       callAgentDefinition: async (selected: SubagentDefinition, task: string, options: CallAgentOptions) => {
         const prepared = prepareAgentExecution({ ...options, definition: selected, task,
           projectRoot: root, sessionId: "fixture", createFinish: () => createFinishTool({ projectRoot: root }) });
-        const write = prepared.tools.find(tool => tool.name === "write")!;
-        const result = await write.execute("probe", { path: "agents/worker/agent.json", content: "{}" });
+        const callTool = prepared.tools.find(tool => tool.name === "call_tool")!;
+        expect(callTool).toBeDefined();
+        const result = await callTool.execute("probe", { name: "write", arguments: { path: "agents/worker/agent.json", content: "{}" } });
         expect(result.content).toMatchObject([{ type: "text", text: expect.stringContaining("WRITE BLOCKED") }]);
         preparedCount++;
         return { status: "done", sessionId: "fixture", structuredResult: { state: "converged", summary: "Scope checked", facts: [] } };

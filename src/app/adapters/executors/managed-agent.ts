@@ -439,6 +439,7 @@ async function executeTaskAgent(
     createFinish: () => finish,
     toolBindings: [reconcile],
     toolPolicy: "full" as const,
+    toolDiscovery: "auto" as const,
     timeout: input.executionTimeoutMs,
     executionRoot: input.executionPaths.workspaceDir,
   };

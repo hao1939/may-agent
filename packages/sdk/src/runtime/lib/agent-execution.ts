@@ -1252,6 +1252,10 @@ export type PreparedAgentExecution = {
   runner: AgentRunnerConfig;
 };
 
+export type ToolDiscoveryMode = "off" | "auto";
+
+export const DEFAULT_DIRECT_TOOL_NAMES = ["bash", "read", "finish", "reconcile"] as const;
+
 export type AgentPreparationOptions = {
   /** Passive evidence; failures in this observer cannot change execution. */
   onPreparation?: (measurement: PreparationMeasurement) => void;
@@ -1279,6 +1283,10 @@ export type AgentPreparationOptions = {
   /** Pure caller admission check; rejection keeps this invocation open for correction. */
   validateOutput?: (result: unknown) => string | null;
   toolPolicy?: ToolPolicy;
+  /** Optional tool discovery mode: "auto" keeps core tools direct and defers remaining tools behind find_tools + call_tool. */
+  toolDiscovery?: ToolDiscoveryMode;
+  /** Explicit allowlist of directly injected tools (workflows inject exact step tools; with toolDiscovery="auto", defines the direct core set). */
+  directTools?: readonly string[];
   /** Trusted bindings for this invocation; applied after rebasing, before policy and finish validation. */
   toolBindings?: readonly AgentTool[];
   /** Override the registered agent's filesystem tools for this execution only. */
@@ -1451,6 +1459,137 @@ function resolveTools(options: AgentPreparationOptions, requireFinish: boolean):
   return applyToolExecutionPolicy(finalTools);
 }
 
+function applyToolDiscovery(
+  resolvedTools: AgentTool[],
+  options: {
+    toolDiscovery?: ToolDiscoveryMode;
+    directTools?: readonly string[];
+    requireFinish: boolean;
+  },
+): { tools: AgentTool[]; optionalToolIndex: string | null } {
+  const mode = options.toolDiscovery ?? "off";
+  const hasExplicitDirect = Array.isArray(options.directTools);
+
+  if (mode === "off" && !hasExplicitDirect) {
+    return { tools: resolvedTools, optionalToolIndex: null };
+  }
+
+  const directSet = new Set<string>(
+    hasExplicitDirect ? options.directTools! : DEFAULT_DIRECT_TOOL_NAMES,
+  );
+  if (options.requireFinish) {
+    directSet.add("finish");
+  }
+
+  const direct: AgentTool[] = [];
+  const deferred: AgentTool[] = [];
+  for (const tool of resolvedTools) {
+    if (directSet.has(tool.name)) {
+      direct.push(tool);
+    } else {
+      deferred.push(tool);
+    }
+  }
+
+  // Workflow direct injection (mode === "off" with explicit directTools): expose only the requested tools.
+  if (mode === "off" || deferred.length === 0) {
+    return { tools: direct, optionalToolIndex: null };
+  }
+
+  const deferredByName = new Map(deferred.map((tool) => [tool.name, tool]));
+  const anyDeferredSequential = deferred.some(
+    (tool) => (tool as { executionMode?: string }).executionMode === "sequential" || SEQUENTIAL_TOOL_NAMES.has(tool.name),
+  );
+
+  const findToolsTool: AgentTool = {
+    name: "find_tools",
+    label: "Find Tools",
+    description: "Inspect optional tools and their JSON parameter schemas before calling them via call_tool.",
+    parameters: Type.Object({
+      query: Type.Optional(Type.String({ description: "Optional tool name or keyword filter." })),
+    }),
+    execute: async (_id, params) => {
+      const q = typeof (params as { query?: unknown })?.query === "string"
+        ? (params as { query: string }).query.trim().toLowerCase()
+        : "";
+      const matches = q
+        ? deferred.filter(
+            (tool) =>
+              tool.name.toLowerCase().includes(q) ||
+              (tool.description ?? "").toLowerCase().includes(q),
+          )
+        : deferred;
+      const payload = matches.map((tool) =>
+        q
+          ? { name: tool.name, description: tool.description, parameters: tool.parameters }
+          : { name: tool.name, description: (tool.description ?? "").split("\n")[0]?.slice(0, 140) ?? "" },
+      );
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+        details: { count: payload.length },
+      };
+    },
+  };
+
+  const callToolTool: AgentTool = {
+    name: "call_tool",
+    label: "Call Optional Tool",
+    description: "Invoke an optional tool by exact name with validated arguments (use find_tools first if unsure of schema).",
+    ...(anyDeferredSequential ? { executionMode: "sequential" as const } : {}),
+    parameters: Type.Object({
+      name: Type.String({ pattern: "\\S", description: "Exact optional tool name." }),
+      arguments: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Tool arguments object." })),
+    }),
+    execute: async (toolCallId, params, signal, onUpdate) => {
+      const rec = (params && typeof params === "object" ? params : {}) as {
+        name?: unknown;
+        arguments?: unknown;
+      };
+      const name = typeof rec.name === "string" ? rec.name.trim() : "";
+      const target = deferredByName.get(name);
+      if (!target) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `call_tool error: unknown optional tool "${name}". Available: ${deferred.map((t) => t.name).join(", ")}`,
+          }],
+          details: undefined,
+        };
+      }
+      const rawArgs = rec.arguments && typeof rec.arguments === "object" && !Array.isArray(rec.arguments)
+        ? (rec.arguments as Record<string, unknown>)
+        : {};
+      try {
+        const preparedArgs = target.prepareArguments
+          ? (target.prepareArguments(rawArgs) as Record<string, unknown>)
+          : rawArgs;
+        const validated = validateToolArguments(target, {
+          type: "toolCall",
+          id: toolCallId,
+          name: target.name,
+          arguments: preparedArgs as ToolCall["arguments"],
+        });
+        return await target.execute(toolCallId, validated, signal, onUpdate);
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : String(cause);
+        return {
+          content: [{
+            type: "text" as const,
+            text: `call_tool(${target.name}) error: ${msg}. Call find_tools({ query: "${target.name}" }) to inspect its schema.`,
+          }],
+          details: undefined,
+        };
+      }
+    },
+  };
+
+  const optionalToolIndex = `Optional tools (discover schema via find_tools, run via call_tool): ${deferred.map((t) => t.name).join(", ")}`;
+  return {
+    tools: [...direct, findToolsTool, callToolTool],
+    optionalToolIndex,
+  };
+}
+
 function applyToolExecutionPolicy(tools: AgentTool[]): AgentTool[] {
   return tools.map((tool) => (SEQUENTIAL_TOOL_NAMES.has(tool.name) ? { ...tool, executionMode: "sequential" } : tool));
 }
@@ -1582,11 +1721,16 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
   const requireFinish =
     options.requireFinish === true || outputSchema !== undefined || options.validateOutput !== undefined;
   const normalizedOptions = { ...options, outputSchema };
-  const tools = bindToolsToSession(
+  const boundTools = bindToolsToSession(
     wrapToolsWithOffload(resolveTools(normalizedOptions, requireFinish), options.sessionId),
     options.definition.name,
     options.sessionId,
   );
+  const { tools, optionalToolIndex } = applyToolDiscovery(boundTools, {
+    toolDiscovery: options.toolDiscovery,
+    directTools: options.directTools,
+    requireFinish,
+  });
   // finish is sequential. Once accepted, later calls in that same batch have
   // no authority to add effects. A later invocation has a different message.
   let finishedTurn: PiBeforeToolCallContext["assistantMessage"] | undefined;
@@ -1619,6 +1763,7 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
       : undefined;
   const systemPrompt =
     resolveSystemPrompt(normalizedOptions, tools, requireFinish) +
+    (optionalToolIndex ? `\n\n${optionalToolIndex}` : "") +
     (activation
       ? `\n\nSelected skill reference: ${JSON.stringify(activation.skill.canonicalPath)}. Read it again if its instructions were compacted.`
       : "") +

@@ -1314,3 +1314,125 @@ test.each(["app", "project-checkout", "unknown-cwd"])("file policy retains insta
     expect(prepared.definition.fileWritePolicy?.execution).toBeUndefined();
   }
 });
+
+describe("optional tool discovery & workflow direct injection", () => {
+  const makeTool = (name: string, description: string, onCall?: (args: Record<string, unknown>) => string): AgentTool => ({
+    name,
+    label: name,
+    description,
+    parameters: Type.Object({ value: Type.String({ description: "Required string arg" }) }),
+    execute: async (_id, params) => ({
+      content: [{ type: "text", text: onCall ? onCall(params as Record<string, unknown>) : `${name}:${(params as any).value}` }],
+      details: undefined,
+    }),
+  });
+
+  test("workflow directTools injects only the exact requested tools (plus required finish) and respects readonly policy", () => {
+    const def = {
+      name: "wf-step",
+      description: "workflow step",
+      domain: "test",
+      model: { api: "openai-responses", provider: "fixture", id: "model-a" } as any,
+      tools: [
+        makeTool("read", "Read files"),
+        makeTool("bash", "Run shell"),
+        makeTool("edit", "Edit files"),
+        makeTool("query_db", "Query SQLite"),
+        makeTool("run_cli_agent", "Delegate CLI"),
+        createFinishTool({ projectRoot: "/tmp" }),
+      ],
+    };
+    const direct = prepareAgentExecution({
+      definition: def,
+      projectRoot: "/tmp",
+      sessionId: "wf-direct",
+      task: "Run step",
+      requireFinish: true,
+      directTools: ["read", "query_db"],
+    });
+    expect(direct.tools.map((t) => t.name)).toEqual(["read", "query_db", "finish"]);
+
+    // Readonly policy still blocks bash/edit even if requested in directTools.
+    const readonlyDirect = prepareAgentExecution({
+      definition: def,
+      projectRoot: "/tmp",
+      sessionId: "wf-ro",
+      task: "Run readonly step",
+      toolPolicy: "readonly",
+      directTools: ["read", "bash", "edit", "query_db"],
+    });
+    expect(readonlyDirect.tools.map((t) => t.name)).toEqual(["read", "query_db"]);
+  });
+
+  test("toolDiscovery=auto keeps core tools direct, indexes optional tools, and validates/executes via find_tools + call_tool", async () => {
+    const def = {
+      name: "free-agent",
+      description: "free-form agent",
+      domain: "test",
+      model: { api: "openai-responses", provider: "fixture", id: "model-a" } as any,
+      tools: [
+        makeTool("read", "Read files"),
+        makeTool("bash", "Run shell"),
+        makeTool("edit", "Edit source files"),
+        makeTool("query_db", "Read-only SQL queries"),
+        makeTool("run_cli_agent", "Run external CLI agent"),
+        createFinishTool({ projectRoot: "/tmp" }),
+      ],
+    };
+    const prepared = prepareAgentExecution({
+      definition: def,
+      projectRoot: "/tmp",
+      sessionId: "disc-1",
+      task: "Investigate",
+      toolDiscovery: "auto",
+    });
+
+    expect(prepared.tools.map((t) => t.name)).toEqual(["read", "bash", "finish", "find_tools", "call_tool"]);
+    expect(prepared.systemPrompt).toContain("Optional tools (discover schema via find_tools, run via call_tool): edit, query_db, run_cli_agent");
+
+    const findTools = prepared.tools.find((t) => t.name === "find_tools")!;
+    const callTool = prepared.tools.find((t) => t.name === "call_tool")!;
+
+    // 1. Listing without query returns 1-line summaries (no schema dump).
+    const allRes = await findTools.execute("f1", {}, undefined, undefined);
+    const allList = JSON.parse((allRes.content[0] as any).text);
+    expect(allList.map((entry: any) => entry.name)).toEqual(["edit", "query_db", "run_cli_agent"]);
+    expect(allList[0].parameters).toBeUndefined();
+
+    // 2. Querying by keyword returns full parameter schema.
+    const qRes = await findTools.execute("f2", { query: "sql" }, undefined, undefined);
+    const qList = JSON.parse((qRes.content[0] as any).text);
+    expect(qList).toHaveLength(1);
+    expect(qList[0].name).toBe("query_db");
+    expect(qList[0].parameters.properties.value).toBeDefined();
+
+    // 3. call_tool validates arguments and executes real tool.
+    const badCall = await callTool.execute("c1", { name: "query_db", arguments: {} }, undefined, undefined);
+    expect((badCall.content[0] as any).text).toContain("call_tool(query_db) error");
+    const okCall = await callTool.execute("c2", { name: "query_db", arguments: { value: "SELECT 1" } }, undefined, undefined);
+    expect((okCall.content[0] as any).text).toBe("query_db:SELECT 1");
+
+    // 4. Unknown tool fails cleanly with available list.
+    const unknownCall = await callTool.execute("c3", { name: "nonexistent", arguments: {} }, undefined, undefined);
+    expect((unknownCall.content[0] as any).text).toContain('unknown optional tool "nonexistent"');
+  });
+
+  test("toolDiscovery=auto adds zero proxy overhead when all tools are already direct", () => {
+    const def = {
+      name: "minimal",
+      description: "minimal",
+      domain: "test",
+      model: { api: "openai-responses", provider: "fixture", id: "model-a" } as any,
+      tools: [makeTool("read", "Read"), makeTool("bash", "Bash"), createFinishTool({ projectRoot: "/tmp" })],
+    };
+    const prepared = prepareAgentExecution({
+      definition: def,
+      projectRoot: "/tmp",
+      sessionId: "disc-none",
+      task: "Ping",
+      toolDiscovery: "auto",
+    });
+    expect(prepared.tools.map((t) => t.name)).toEqual(["read", "bash", "finish"]);
+    expect(prepared.systemPrompt).not.toContain("Optional tools");
+  });
+});
