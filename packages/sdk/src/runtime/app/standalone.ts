@@ -10,7 +10,7 @@ import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { Type, type TSchema } from "typebox";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
   AgentCallOptions,
   AppRead,
@@ -360,9 +360,12 @@ async function buildDirectTools(
 export async function prepareDirectAgentExecution(options: DirectAgentRunOptions): Promise<DirectAgentPreparation> {
   validateOperationAllowance(options.operationAllowance);
   const source = resolveAgentSource(options);
+  const inferredAppFolder = basename(dirname(resolve(options.agentsRoot)));
+  const effectiveAppId =
+    source.projectId ?? (inferredAppFolder.endsWith(".app") ? inferredAppFolder.slice(0, -4) : undefined);
   const config = options.agentConfig ? structuredClone(options.agentConfig) : readAgentConfigFile(source.dir);
   if (!config) throw new Error(`Agent "${options.agentName}" is disabled or has no agent.json`);
-  const configErrors = validateAgentConfig(config, options.models, options.agentsRoot, source.projectId);
+  const configErrors = validateAgentConfig(config, options.models, options.agentsRoot, effectiveAppId);
   if (configErrors.length > 0) {
     throw new Error(
       `Invalid agent ${options.agentName}: ${configErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`,
@@ -373,7 +376,7 @@ export async function prepareDirectAgentExecution(options: DirectAgentRunOptions
   }
   const resolved = resolveAgentModel(options.models, {
     name: config.name,
-    appId: source.projectId,
+    appId: effectiveAppId,
     configModel: config.model,
   });
   if (!resolved) {

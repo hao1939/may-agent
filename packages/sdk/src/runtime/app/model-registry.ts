@@ -394,9 +394,14 @@ export function createModelRegistry(
     }
   }
 
-  // Apply caller overrides before fallback linking and role resolution so both
-  // fallbacks and roles see caller-only models and overridden concrete endpoints.
+  // Apply caller overrides before fallback linking and role/binding resolution so both
+  // fallbacks and bindings see caller-only models and overridden concrete endpoints.
   if (options?.overrideModels) {
+    const overrideBindings = getModelRegistryBindings(options.overrideModels);
+    if (overrideBindings?.defaultModel) pendingBindings.defaultModel = overrideBindings.defaultModel;
+    if (overrideBindings?.agents) {
+      for (const [k, v] of Object.entries(overrideBindings.agents)) pendingBindings.agents.set(k, v);
+    }
     for (const [key, model] of Object.entries(options.overrideModels)) {
       if (model.id !== key && options.overrideModels[model.id] === model) continue;
       pendingFallbacks.delete(key);

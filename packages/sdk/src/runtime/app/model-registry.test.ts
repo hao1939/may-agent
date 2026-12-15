@@ -451,6 +451,11 @@ describe("model registry", () => {
       ),
     ).toEqual([]);
 
+    // Round-tripping through overrideModels preserves defaultModel and agents bindings.
+    const roundTripped = createModelRegistry({}, { overrideModels: registry });
+    expect(resolveAgentModel(roundTripped, { name: "evaluator", appId: "alex" })?.model.id).toBe("m-eval");
+    expect(resolveAgentModel(roundTripped, { name: "may" })?.model.id).toBe("m-default");
+
     // Rejects unknown defaultModel, unknown agent binding target, and prototype keys.
     expect(() => createModelRegistry({}, { config: { defaultModel: "missing-model" } })).toThrow(/defaultModel/);
     expect(() => createModelRegistry({}, { config: { agents: { bob: "missing-model" } } })).toThrow(/Agent binding 'bob'/);

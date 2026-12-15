@@ -123,10 +123,12 @@ export async function prepareAgents(
   const allErrors: ValidationError[] = [];
   let models: Record<string, ModelWithApiKey>;
   try {
-    models =
-      hasReleaseModelsFile || !hasCustomBaseModels
-        ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
-        : { ...baseModels };
+    if (hasReleaseModelsFile || !hasCustomBaseModels) {
+      models = createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels });
+    } else {
+      models = { ...baseModels };
+      copyModelRegistryBindings(models, baseModels);
+    }
   } catch (error) {
     allErrors.push({
       agent: "shared/models.json",
