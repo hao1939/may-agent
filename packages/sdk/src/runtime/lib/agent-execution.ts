@@ -1492,8 +1492,12 @@ function applyToolDiscovery(
   }
 
   // Workflow direct injection (mode === "off" with explicit directTools): expose only the requested tools.
-  if (mode === "off" || deferred.length === 0) {
+  if (mode === "off") {
     return { tools: direct, optionalToolIndex: null };
+  }
+  // Never replace 1–2 optional tools with 2 discovery proxy tools; defer only when >= 3 tools are deferred.
+  if (deferred.length < 3) {
+    return { tools: resolvedTools, optionalToolIndex: null };
   }
 
   const deferredByName = new Map(deferred.map((tool) => [tool.name, tool]));
