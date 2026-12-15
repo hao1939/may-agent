@@ -368,7 +368,6 @@ async function executeTaskAgent(
 ): Promise<TaskCapabilityRun> {
   const { descriptor, attempt, event } = input;
   const task = attempt.task;
-  const reconciliationEvents = attempt.events;
   const trace = childEventTrace(event);
   const dependencyCatalog = input.dependencies;
   const childContext = projectAppTaskChildPromptContext(input.childContext);
