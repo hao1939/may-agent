@@ -11,7 +11,7 @@ import {
   type EventSelector,
   type ResourceCreator,
 } from "@may-agent/sdk/app";
-import { isAdmissionReview } from "../state/terminal-delivery.js";
+import { DUE_DELIVERY_REVIEWS, isAdmissionReview } from "../state/terminal-delivery.js";
 import { createHash } from "node:crypto";
 import { Check } from "typebox/value";
 import type { SqliteDb } from "../../../lib/db.js";
@@ -620,8 +620,7 @@ export class AppInboxHost {
           AND json_extract(recovery_json, '$."input-admission".reportedAt') IS NULL
           AND (review_at IS NULL OR review_at <= ?)
         UNION ALL
-        SELECT id FROM app_inbox_items INDEXED BY idx_app_inbox_undelivered WHERE json_extract(handling, '$.phase') = 'undelivered'
-          AND review_at <= ?)
+        ${DUE_DELIVERY_REVIEWS})
         WHERE 1 = 1
         ${this.#admissionCursor ? "AND id > ?" : ""}
       ORDER BY id LIMIT 64`,

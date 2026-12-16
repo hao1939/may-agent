@@ -51,6 +51,9 @@ export function retainTerminalDelivery(db: SqliteDb, item: AppInboxItem, closure
   return true;
 }
 
+export const DUE_DELIVERY_REVIEWS = `SELECT id FROM app_inbox_items INDEXED BY idx_app_inbox_undelivered_due
+  WHERE json_extract(handling, '$.phase') = 'undelivered' AND review_at IS NOT NULL AND review_at <= ?`;
+
 /** Notification is advisory. The receipt remains discoverable even without a viable review route. */
 export function listDeliveryReviews(db: SqliteDb, appId: string, after = "", limit = 20) {
   return db.prepare(`SELECT id, result, input_kind FROM app_inbox_items WHERE app_id = ? AND id > ?

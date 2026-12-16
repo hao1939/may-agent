@@ -139,7 +139,12 @@ export function runDbMaintenancePass(
          )
          AND NOT EXISTS (
            SELECT 1 FROM app_inbox_items i
-           WHERE i.origin_event_id = events.id AND i.status != 'done'
+           WHERE i.origin_event_id = events.id AND (
+             i.status != 'done' OR (
+               json_extract(i.handling, '$.phase') = 'undelivered'
+               AND json_extract(i.result, '$.result.review') IS NOT 'obsolete'
+             )
+           )
          )
          -- Prospective App-admission obligations retain their owning Event.
          AND events.app_admission_pending IS NOT 1

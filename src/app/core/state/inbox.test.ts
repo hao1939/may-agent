@@ -1,5 +1,10 @@
-import { appEventInboxSubmission, createAppEventAdmissionPlan, getAppEventAdmissionPlan } from "./app-event-admission-store.js";
-import { listDeliveryReviews } from "./terminal-delivery.js";
+import { closeDb } from "../../../lib/db/connection.js";
+import { runDbMaintenancePass } from "../../../lib/db/maintenance.js";
+import {
+  appEventInboxSubmission, completeAppEventAdmissionPlan, createAppEventAdmissionPlan,
+  getAppEventAdmissionPlan, markAppEventAdmissionCommandAdmitted,
+} from "./app-event-admission-store.js";
+import { DUE_DELIVERY_REVIEWS, listDeliveryReviews } from "./terminal-delivery.js";
 import { Type, defineApp } from "@may-agent/sdk/app";
 import { AppInboxHost } from "../inbox/app-inbox-host.js";
 import { readAppConversationResource } from "./conversations.js";
@@ -37,13 +42,16 @@ const connections: SqliteDb[] = [];
 afterEach(() => {
   setSystemTime();
   for (const db of connections.splice(0)) db.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) {
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "may-request-state-"));
   roots.push(root);
-  const path = join(root, "host.sqlite");
+  const path = join(root, "may.db");
   const db = openDatabase(path);
   connections.push(db);
   db.exec("PRAGMA journal_mode = WAL");
@@ -88,7 +96,7 @@ function fixture() {
     inputContext: { id: item.id, source: item.source, input: item.input },
     inboxInputId: item.id,
   };
-  return { db, path, config, input };
+  return { root, db, path, config, input };
 }
 
 function advanceToRetry(config: ReturnType<typeof openState>, taskId = "work/one") {
@@ -1175,13 +1183,30 @@ it.each([true, false])("serializes competing subscription and cancellation write
 });
 
 it("requires exact frozen content and an evidenced App decision; continuing owners must be open", () => {
-  const { config, db, request, item, eventId, end } = frozenSubscription();
+  const { root, config, db, request, item, eventId, end } = frozenSubscription();
   end();
   db.prepare("UPDATE app_inbox_items SET input_data = '{}' WHERE id = ?").run(item.id);
   expect(() => admitTaskInput(config, { ...request, inputContext: { ...request.inputContext,
     input: { kind: item.input.kind, data: {} } } })).toThrow("closed or cancelled");
   db.prepare("UPDATE app_inbox_items SET input_data = ? WHERE id = ?").run(JSON.stringify(item.input.data), item.id);
   expect(admitTaskInput(config, request).kind).toBe("undelivered");
+  markAppEventAdmissionCommandAdmitted(db, { eventId, appId: item.appId });
+  expect(completeAppEventAdmissionPlan(db, eventId)).toBe(true);
+  const frozen = getAppEventAdmissionPlan(db, eventId)!;
+  expect(frozen.commands[0]?.status).toBe("admitted");
+  const day = 86_400_000;
+  const now = Date.now();
+  db.prepare("UPDATE events SET timestamp = ? WHERE id = ?").run(now - 7 * day, eventId);
+  const maintain = () => runDbMaintenancePass(root, { now, batchSize: 1 });
+  const event = () => db.prepare("SELECT event_type FROM events WHERE id = ?").get(eventId);
+  const checkRetention = () => {
+    // A protected Event must not consume the only maintenance slot.
+    db.prepare("INSERT INTO events(event_type,timestamp,data) VALUES ('eligible',?,'{}')").run(now - 6 * day);
+    expect(maintain().deleted.events).toBe(1);
+    expect(event()).toMatchObject({ event_type: "probe.changed" });
+    expect(getAppEventAdmissionPlan(db, eventId)).toEqual(frozen);
+  };
+  checkRetention();
   const reviews = () => listDeliveryReviews(db, item.appId);
   const judge = (decision: string, evidence: string, ownerTaskId?: string) => {
     const taskId = "review";
@@ -1198,10 +1223,45 @@ it("requires exact frozen content and an evidenced App decision; continuing owne
   expect(reviews()[0]?.review).toBe("unresolved");
   judge("continuing", "owner accepted sensor-1", "review");
   expect(reviews()[0]?.review).toBe("continuing");
+  checkRetention();
   const attemptId = judge("obsolete", "sensor-1 retired per inventory 7");
   expect(reviews()).toEqual([]);
   expect(getAppInboxItem(db, item.id)?.result?.result).toMatchObject({ review: "obsolete", judgment: { attemptId } });
   expect(config.resourceStore.isCancelled("work/one")).toBe(true);
+  maintain();
+  expect(event()).toBeFalsy();
+  expect(getAppEventAdmissionPlan(db, eventId)).toBeNull();
+  expect(db.prepare("SELECT 1 FROM app_event_admission_commands WHERE event_id = ?").get(eventId)).toBeFalsy();
+});
+
+it("seeks due delivery reviews past notified history without notifying future receipts", async () => {
+  const { db, config, request, item, end } = frozenSubscription();
+  end();
+  expect(admitTaskInput(config, request).kind).toBe("undelivered");
+  const now = Date.now();
+  const seed = (id: string, deadline: number | null) => {
+    createAppInboxItem(db, { id, appId: item.appId, source: item.source, input: item.input });
+    db.prepare(`UPDATE app_inbox_items SET status = 'done', review_at = ?, (handling, result) =
+      (SELECT handling, result FROM app_inbox_items WHERE id = ?) WHERE id = ?`).run(deadline, item.id, id);
+  };
+  for (let i = 0; i < 128; i++) seed(`history-${i}`, null);
+  seed("future", now + 1);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${DUE_DELIVERY_REVIEWS}`).all(now);
+  expect(plan.map(row => row.detail).join(" ")).toMatch(/SEARCH .*idx_app_inbox_undelivered_due .*review_at</);
+  expect(db.prepare(DUE_DELIVERY_REVIEWS).all(now)).toEqual([{ id: item.id }]);
+  const reports: string[] = [];
+  const host = new AppInboxHost({ db, now: () => now,
+    apps: [defineApp({ id: "example", agent: "example-owner", version: 1, inputSchema: Type.Unknown(),
+      tasks: {}, task: () => testAttachment() })],
+    onRequestUpdated(receipt) { reports.push(receipt.id); return true; },
+  });
+  try {
+    await host.recoverAdmissions();
+    await host.recoverAdmissions();
+    expect(reports).toEqual([item.id]);
+    expect(db.prepare(DUE_DELIVERY_REVIEWS).all(now + 1)).toEqual([{ id: "future" }]);
+    expect(listDeliveryReviews(db, item.appId, "", 200)).toHaveLength(130);
+  } finally { host.close(); }
 });
 
 it("keeps the same owner subject after lost notification, restart, and successful publication", async () => {

@@ -388,7 +388,12 @@ WHEN
   )
   OR EXISTS (
     SELECT 1 FROM app_inbox_items i
-    WHERE i.origin_event_id = OLD.id AND i.status != 'done'
+    WHERE i.origin_event_id = OLD.id AND (
+      i.status != 'done' OR (
+        json_extract(i.handling, '$.phase') = 'undelivered'
+        AND json_extract(i.result, '$.result.review') IS NOT 'obsolete'
+      )
+    )
   )
   OR OLD.app_admission_pending = 1
 BEGIN
