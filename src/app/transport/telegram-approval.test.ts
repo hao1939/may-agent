@@ -8,6 +8,7 @@ import { closeDb, getDb } from "../../lib/db/connection.js";
 import { EventBus } from "../core/events/bus.js";
 import { HumanTaskService, approvalProposalForTask, type HumanTaskView } from "../human-task-service.js";
 import { attachTelegramBot, renderTelegramTask, renderTelegramTodos } from "./telegram.js";
+import { renderTelegramSingleTodoNotification } from "./telegram-format.js";
 
 function proposal(letter: string, revision: number): HumanTaskView {
   return {
@@ -59,6 +60,21 @@ function action(task: HumanTaskView): string {
 
 const proposalA = proposal("a", 1);
 describe("Telegram exact approval presentation", () => {
+  it.each([true, false])("leads with the complete ask and keeps internal context in Details (approval=%s)", (approval) => {
+    const task = proposal("a", 1);
+    const ask = "Recovery notices can reach closed tasks. I recommend recording missed delivery and keeping unresolved work visible without reopening tasks. This changes shared behavior and requires your approval. Reply approve or reject for implementation and testing only. Merge and deployment stay separate.";
+    task.outcome = "Internal investigation details. ".repeat(60).trim();
+    task.humanAction = { requestedAction: "Recovery notices…" };
+    const spec = task.diagnostics!.conditions[0]!.condition!.spec;
+    spec.requestedAction = ask;
+    if (!approval) spec.type = "app.task.requested";
+    const card = renderTelegramSingleTodoNotification(task);
+    expect(card.split("\n\n")[1]).toBe(ask);
+    expect(card.split(/\s+/).length).toBeLessThan(80);
+    expect(card).not.toContain("Internal investigation");
+    expect(renderTelegramTask(task)).toContain(task.outcome);
+  });
+
   it("renders the full Condition proposal in an exact Task card", () => {
     const exact = proposal("a", 1);
     exact.humanAction = { requestedAction: "Problem: stale approval…" };

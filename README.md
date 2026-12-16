@@ -168,6 +168,11 @@ when an older chat session exists. Explicit session follow-ups remain addressed
 to the selected session. A missing App binding reports an error and preserves
 the browser draft.
 
+Single-task Telegram alerts show the complete requested action. Use **Details**
+for the goal, status and evidence. Reply directly to the alert. An exact
+decision on a bound approval is checked against the displayed proposal;
+ordinary replies are feedback for the owning Task, not authorization.
+
 For Compose, put these bindings in the installation `.env` consumed by
 `container/compose.yml`, or set them in an explicit Compose override file.
 The base Compose file does not forward shell binding variables or inject
