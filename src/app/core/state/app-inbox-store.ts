@@ -18,6 +18,7 @@ export type AppInboxWaitKind = "app" | "task" | "session" | "analysis";
 
 /** Input execution facts, not fulfillment of the accepted human ask. */
 export type AppInboxHandling =
+  | { phase: "undelivered" }
   | { phase: "executing" }
   | { phase: "failed"; reason: string }
   | { phase: "stopped"; reason: string };
@@ -38,6 +39,8 @@ export type AppInboxRecoveryFailure = {
   retryAt: number;
   /** The unchanged failure was returned through the exact App caller path. */
   reportedAt?: number;
+  /** Rejected review input must not generate another review. Not a delivery. */
+  suppressedAt?: number;
   recoveredAt?: number;
 };
 export type AppInboxRecovery = Partial<Record<AppInboxRecoveryStage, AppInboxRecoveryFailure>>;

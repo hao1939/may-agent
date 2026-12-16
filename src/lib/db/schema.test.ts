@@ -190,7 +190,12 @@ describe("canonical database schema", () => {
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'conversation_topic_tasks'").get()).not.toBeNull();
       expect(trigger.sql).toContain("OLD.session_id");
       expect(trigger.sql).toContain("i.origin_event_id = OLD.id");
-      expect(trigger.sql).not.toContain("json_extract");
+      // References use indexed columns; only the matched receipt needs JSON inspection.
+      expect(trigger.sql.match(/json_extract\([^,]+/g)).toEqual(["json_extract(i.handling", "json_extract(i.result"]);
+      expect(trigger.sql).toContain("'$.result.review') IS NOT 'obsolete'");
+      for (const name of ["idx_app_inbox_undelivered", "idx_app_inbox_undelivered_due"]) {
+        expect(inboxIndexes.find(index => index.name === name)).toMatchObject({ partial: 1 });
+      }
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'runtime_migrations'").get()).toBeNull();
       for (const domainTable of [
         "evaluations",
