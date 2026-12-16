@@ -359,6 +359,8 @@ export type AppTaskBlockedResultContext = {
 
 /** Optional durable-task policy. Mechanics and storage remain host-private. */
 export type AppTaskPolicy = {
+  /** Allow the direct App owner to requeue another exhausted Task in this App once per target generation. */
+  ownerRetry?: boolean;
   /** Pure installed policy for direct managed agents in Git Apps. Returning false
    * uses local refs for the isolated worktree; it does not establish remote freshness. */
   refreshAgentRemote?: (task: Readonly<TaskIntent>) => boolean;

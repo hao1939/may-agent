@@ -43,7 +43,7 @@ import {
   type AppTaskLiveSnapshot,
 } from "./app-task-reconciler.js";
 import { ResourceTaskMutationStaleError } from "./app-task-store.js";
-import type { WorkflowCapability } from "./execution.js";
+import type { TaskAgentInput, WorkflowCapability } from "./execution.js";
 import { normalizeTaskHandlerResult, type TaskCapabilityRun } from "./result.js";
 import { appTaskConfig, configuredRegistryEntries, type AppTaskRuntimeDescriptor } from "./runtime-definition.js";
 import type { AppTaskRuntimeOptions } from "./runtime-options.js";
@@ -564,7 +564,7 @@ export async function runTaskExecutorAttempt(
   }
 }
 
-export async function runTaskAgent(input: TaskHandlerInput): Promise<TaskCapabilityRun> {
+export async function runTaskAgent(input: TaskHandlerInput, retryTask?: TaskAgentInput["retryTask"]): Promise<TaskCapabilityRun> {
   const { opts, descriptor, claim, ...execution } = input;
   const agentRunner = opts.agents ?? opts.runner;
   const taskAgent = claim.agent.includes("/") ? claim.agent : `${descriptor.id}/${claim.agent}`;
@@ -595,6 +595,7 @@ export async function runTaskAgent(input: TaskHandlerInput): Promise<TaskCapabil
   let preflightReviewAt: number | undefined;
   const report = await agentRunner.execute({
     ...execution,
+    retryTask,
     attempt: { ...execution.attempt, role: agentRunner.role(taskAgent) },
     executionTimeoutMs: input.attempt.maxAttemptMs ?? APP_TASK_AGENT_TIMEOUT_MS,
     descriptor: {
