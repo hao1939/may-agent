@@ -98,6 +98,8 @@ async function taskWorkspaceRequirement(
     workspaceRoot: join(opts.projectRoot, "worktrees", descriptor.id),
     taskId: input.intent.id, generation: input.generation,
     baseBranch: typeof workspace === "object" ? workspace.baseBranch : (descriptor.app.workspace.branch ?? "dev"),
+    ...(!workflow && (!input.intent.executor || input.intent.executor === "agent") &&
+      descriptor.app.tasks?.refreshAgentRemote?.(input.intent) === false ? { refreshRemote: false } : {}),
     previous: config.resourceStore.readTaskWorkspace(input.intent.id, input.generation),
   } : undefined;
   return { workspace, required, preparation };

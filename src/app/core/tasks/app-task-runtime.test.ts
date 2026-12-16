@@ -5420,6 +5420,18 @@ describe("canonical App task runtime", () => {
     { name: "local executor needs no worktree", git: false },
     { name: "local executor needs no workspace backend", git: false, withoutBackend: true },
     {
+      name: "direct agent acts in isolation with an unavailable origin",
+      agent: true, git: true, branch: "main", missingRemote: true, localStart: true, expectedBase: "main",
+    },
+    {
+      name: "direct agent requires a reachable origin by default",
+      agent: true, git: true, branch: "main", missingRemote: true, preparationFails: true,
+    },
+    {
+      name: "agent refresh policy does not change workflow checkout",
+      workspace: "task", git: true, branch: "main", missingRemote: true, localStart: true, preparationFails: true,
+    },
+    {
       name: "agent does not run until its workspace backend is restored",
       agent: true,
       git: true,
@@ -5505,6 +5517,11 @@ describe("canonical App task runtime", () => {
               snapshot() { return this; },
               async execute({ attempt }: Parameters<TaskAgentRunner["execute"]>[0]) {
                 executorCwd = attempt.cwd;
+                if (scenario.localStart) {
+                  writeFileSync(join(attempt.cwd, "probe.txt"), "owner action");
+                  expect(existsSync(join(f.appDir, "probe.txt"))).toBe(false);
+                  rmSync(join(attempt.cwd, "probe.txt"));
+                }
                 return {
                   handlerResult: {
                     state: "converged" as const,
@@ -5532,6 +5549,7 @@ describe("canonical App task runtime", () => {
             appDir: f.appDir,
             definition: {
               ...definition(),
+              ...(scenario.localStart ? { tasks: { refreshAgentRemote: () => false } } : {}),
               workspace: scenario.git
                 ? { kind: "git", localPath: ".", ...(scenario.branch ? { branch: scenario.branch } : {}) }
                 : { kind: "local", localPath: "." },
@@ -5624,9 +5642,14 @@ describe("canonical App task runtime", () => {
           dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" },
         });
         const recovered = readTaskSnapshot(config);
-        expect(readAcceptedRuntimeAttempt(config, taskId)?.acceptedResult?.summary).toBe("Fixture executor ran");
+        expect(readAcceptedRuntimeAttempt(config, taskId)?.acceptedResult?.summary).toBe(
+          scenario.workspace ? "Fixture workflow ran" : "Fixture executor ran",
+        );
         expect(Object.keys(recovered.attempts ?? {})).toHaveLength(2);
-        expect(executorCwd).toBeDefined();
+        if (scenario.workspace) {
+          const attempt = readAcceptedRuntimeAttempt(config, taskId)!;
+          expect(attempt.acceptedResult?.facts).toContain(attempt.workspace!.path);
+        } else expect(executorCwd).toBeDefined();
         expect((await privateRefs()).stdout.trim()).toBe("");
       }
       return;
