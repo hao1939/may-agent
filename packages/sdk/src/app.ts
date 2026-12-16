@@ -359,6 +359,9 @@ export type AppTaskBlockedResultContext = {
 
 /** Optional durable-task policy. Mechanics and storage remain host-private. */
 export type AppTaskPolicy = {
+  /** Pure installed policy for direct managed agents in Git Apps. Returning false
+   * uses local refs for the isolated worktree; it does not establish remote freshness. */
+  refreshAgentRemote?: (task: Readonly<TaskIntent>) => boolean;
   validateAction?: (action: TaskAction) => string | null;
   /** Optional App-specific semantic admission for externally observable waits. */
   validateCondition?: (condition: Condition) => string | null;
