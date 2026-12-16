@@ -234,7 +234,7 @@ const REQUIRED_TASK_RESOURCE_INDEXES = [
   "idx_app_inbox_conversation_sequence",
   "idx_app_inbox_undelivered",
   "idx_app_inbox_undelivered_due",
-  "idx_app_inbox_rejected_feedback",
+  "idx_app_inbox_rejected_feedback_pending",
   "idx_app_tasks_ready",
   "idx_app_tasks_changed",
   "idx_app_tasks_phase",
@@ -374,11 +374,12 @@ export function ensureTaskResourceSchema(db: SqliteDb): void {
         WHERE json_extract(handling, '$.phase') = 'undelivered'`);
       db.exec(`CREATE INDEX IF NOT EXISTS idx_app_inbox_undelivered_due ON app_inbox_items(review_at, id)
         WHERE json_extract(handling, '$.phase') = 'undelivered' AND review_at IS NOT NULL`);
-      db.exec(`CREATE INDEX IF NOT EXISTS idx_app_inbox_rejected_feedback ON app_inbox_items(id)
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_app_inbox_rejected_feedback_pending ON app_inbox_items(id)
         WHERE execution_task_id IS NULL AND status = 'done' AND waiting_on_kind IS NULL
           AND json_extract(handling, '$.phase') = 'failed'
           AND json_extract(recovery_json, '$."input-admission".fingerprint') IS NOT NULL
-          AND json_extract(recovery_json, '$."input-admission".reportedAt') IS NULL`);
+          AND json_extract(recovery_json, '$."input-admission".reportedAt') IS NULL
+          AND json_extract(recovery_json, '$."input-admission".suppressedAt') IS NULL`);
       const { hadAttemptsTable, needsAcceptedResultStateBackfill } = ensureExistingAppTaskAttemptColumns(db);
       db.exec(TASK_RESOURCE_SCHEMA);
       if (hadAttemptsTable && needsAcceptedResultStateBackfill) {

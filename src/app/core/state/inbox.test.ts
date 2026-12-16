@@ -1300,3 +1300,38 @@ it("keeps the same owner subject after lost notification, restart, and successfu
     expect(restart.resourceStore.readTask("drift")).toBeNull();
   } finally { next.close(); }
 });
+
+it.each([false, true])("excludes rejected reviews across restart without claiming delivery (legacy: %s)", async legacy => {
+  const { db, path, config, item, eventId } = frozenSubscription();
+  db.prepare(`UPDATE events SET event_type = 'app.input.admission.failed', source = 'app-inbox' WHERE id = ?`).run(eventId);
+  let reports = 0;
+  const start = (state: typeof config) => new AppInboxHost({
+    db: state.resourceStore.db,
+    apps: [defineApp({ id: "example", agent: "example-owner", version: 1, inputSchema: Type.Unknown(),
+      tasks: {}, task: () => ({ kind: "existing", taskId: "missing" }) })],
+    attachTask: request => admitTaskInput(state, request),
+    onRequestUpdated() { reports++; return true; },
+  });
+  const host = start(config);
+  host.recoverAdmission(item.id);
+  expect(host.get(item.id)).toMatchObject({ status: "done", handling: { phase: "failed" },
+    result: { result: { disposition: "admission-rejected" } } });
+  host.close();
+  if (legacy) db.prepare(`UPDATE app_inbox_items SET recovery_json =
+    json_remove(recovery_json, '$."input-admission".suppressedAt') WHERE id = ?`).run(item.id);
+  const restart = openState(path);
+  connections.push(restart.resourceStore.db);
+  const resumed = start(restart);
+  const selected: string[] = [];
+  const recover = resumed.recoverAdmission.bind(resumed);
+  resumed.recoverAdmission = id => { selected.push(id); recover(id); };
+  try {
+    await resumed.recoverAdmissions();
+    await resumed.recoverAdmissions();
+    expect(selected.filter(id => id === item.id)).toEqual(legacy ? [item.id] : []);
+    const evidence = resumed.get(item.id)?.recovery?.["input-admission"];
+    expect(evidence?.suppressedAt).toBeNumber();
+    expect(evidence?.reportedAt).toBeUndefined();
+    expect(reports).toBe(0);
+  } finally { resumed.close(); }
+});

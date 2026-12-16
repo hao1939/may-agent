@@ -554,7 +554,9 @@ export class AppInboxHost {
       if (error instanceof AppTaskAdmissionError) {
         const result = stateTransaction(this.#db, () => {
           recordAppInboxRecoveryFailure(this.#db, item.id, "input-admission", error.message, this.#now());
-          return rejectTaskInput(this.#db, item, error, this.#now());
+          const rejection = rejectTaskInput(this.#db, item, error, this.#now());
+          if (rejection && isAdmissionReview(this.#db, item)) this.#suppressRejection(item);
+          return rejection;
         });
         if (result) this.#reportRejection(this.get(item.id)!);
         return;
@@ -580,10 +582,21 @@ export class AppInboxHost {
     }
   }
 
+  #suppressRejection(item: AppInboxItem): void {
+    const now = this.#now();
+    this.#db.prepare(`UPDATE app_inbox_items SET recovery_json =
+      json_set(recovery_json, '$."input-admission".suppressedAt', ?), changed_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'done' AND json_extract(handling, '$.phase') = 'failed'
+        AND json_extract(recovery_json, '$."input-admission".reportedAt') IS NULL`)
+      .run(now, now, now, item.id);
+  }
+
   #reportRejection(item: AppInboxItem): void {
     const evidence = item.recovery?.["input-admission"];
     if (!item.result || !evidence || evidence.reportedAt !== undefined) return;
-    if (isAdmissionReview(this.#db, item)) return;
+    if (evidence.suppressedAt !== undefined) return;
+    // Repair receipts rejected before suppression was recorded atomically.
+    if (isAdmissionReview(this.#db, item)) return this.#suppressRejection(item);
     try {
       const result = { ...item.result, facts: [
         ...(item.result.facts ?? []), `recovery-fingerprint:${evidence.fingerprint}`,
@@ -613,11 +626,12 @@ export class AppInboxHost {
         AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
         AND (available_at IS NULL OR available_at <= ?)
         UNION ALL
-        SELECT id FROM app_inbox_items INDEXED BY idx_app_inbox_rejected_feedback
+        SELECT id FROM app_inbox_items INDEXED BY idx_app_inbox_rejected_feedback_pending
         WHERE execution_task_id IS NULL AND status = 'done' AND waiting_on_kind IS NULL
           AND json_extract(handling, '$.phase') = 'failed'
           AND json_extract(recovery_json, '$."input-admission".fingerprint') IS NOT NULL
           AND json_extract(recovery_json, '$."input-admission".reportedAt') IS NULL
+          AND json_extract(recovery_json, '$."input-admission".suppressedAt') IS NULL
           AND (review_at IS NULL OR review_at <= ?)
         UNION ALL
         ${DUE_DELIVERY_REVIEWS})
