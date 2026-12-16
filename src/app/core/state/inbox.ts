@@ -1,8 +1,11 @@
+import { retainTerminalDelivery } from "./terminal-delivery.js";
+import { normalizeTaskAgent } from "../../app-agent-selection.js";
 import { isDeepStrictEqual } from "node:util";
 import type { AppInputContext, AppResult, AppTaskAttachment, ResourceCreator } from "@may-agent/sdk/app";
 import type { SqliteDb } from "../../../lib/db.js";
 import { stateTransaction } from "../../../lib/db/transaction.js";
 import {
+  validateIntent,
   observeAppTaskIntent,
   readAppTaskIntent,
   type AppTaskObservationResult,
@@ -28,6 +31,7 @@ export type TaskInputAdmission = {
   idempotencyKey: string;
   /** Trusted composition's journal receipt, committed atomically with admission. */
   inputEventId?: number;
+  publish?: (event: ReturnType<typeof taskInputRequestEvent>) => number;
   inputContext: Readonly<AppInputContext>;
   authorize?: () => void;
   /** Supplied by trusted composition, never by App input or a model payload. */
@@ -40,8 +44,10 @@ export type TaskInputAdmission = {
   requestLink?: Omit<Parameters<typeof linkConversationRequestTask>[1], "taskRef">;
 };
 
+type AdmissionResult = AppTaskObservationResult | { kind: "undelivered"; taskId: string; generation: number };
+
 /** Persist resolved Task input and Conversation links. No App mapping, execution or notification calls. */
-export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission): AppTaskObservationResult {
+export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission): AdmissionResult {
   return stateTransaction(config.resourceStore.db, () => {
     input.authorize?.();
     const taskId = input.attachment.kind === "existing" ? input.attachment.taskId : input.attachment.intent.id;
@@ -59,6 +65,13 @@ export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission
         throw new Error("Task admission does not match its saved input");
       if (input.idempotencyKey !== `task:${item.id}`)
         throw new Error("Task admission identity must belong to its input");
+      if (item.handling?.phase === "undelivered" && item.status === "done") {
+        const saved = item.result?.result;
+        if (!saved || input.appId !== config.resourceStore.appId || saved.disposition !== "terminal-non-delivery")
+          throw new Error("Missing terminal delivery evidence");
+        return { kind: "undelivered", taskId: String(saved.targetTaskId),
+          generation: (saved.closure as { generation: number }).generation };
+      }
       if (item.targetTaskGeneration !== undefined && input.attachment.kind !== "existing")
         throw new AppTaskAdmissionError("Generation-fenced input must attach to its exact existing Task");
       if (item.waitingOn?.kind === "task") {
@@ -91,6 +104,7 @@ export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission
       }
     }
     const observation = admitAuthorizedTaskInput(config, input);
+    if (observation.kind === "undelivered") return observation;
     if (item) linkTaskInput(db, item.id, observation.taskId, input.idempotencyKey, input.now);
     const topicId = item?.topicId ?? input.topicId;
     if (topicId) linkConversationTopicTask(db, topicId, input.appId, observation.taskId);
@@ -103,7 +117,7 @@ export function admitTaskInput(config: AppTaskContext, input: TaskInputAdmission
   });
 }
 
-function admitAuthorizedTaskInput(config: AppTaskContext, input: TaskInputAdmission): AppTaskObservationResult {
+function admitAuthorizedTaskInput(config: AppTaskContext, input: TaskInputAdmission): AdmissionResult {
   if (input.appId !== config.resourceStore.appId) throw new Error("Task input belongs to another App");
   const idempotencyKey = input.idempotencyKey.trim();
   if (!idempotencyKey) throw new Error("App task idempotency key must be non-empty");
@@ -182,6 +196,19 @@ function admitAuthorizedTaskInput(config: AppTaskContext, input: TaskInputAdmiss
       intent = { ...intent, parentId: current.spec.parentId };
     }
   }
+  const prior = config.resourceStore.readTaskContext({ taskIds: [], admissionIds: [idempotencyKey] })
+    .appTaskAdmissions?.[idempotencyKey];
+  if (!prior && input.inboxInputId && !input.creatorRevision) {
+    const closure = config.resourceStore.readCancellation(intent.id);
+    if (closure) {
+      validateIntent(normalizeTaskAgent(intent));
+      const item = getAppInboxItem(config.resourceStore.db, input.inboxInputId)!;
+      if (retainTerminalDelivery(config.resourceStore.db, item, closure, input.now ?? Date.now()))
+        return { kind: "undelivered", taskId: intent.id, generation: closure.generation };
+    }
+  }
+  const event = taskInputRequestEvent({ ...input, taskId: intent.id, agent: config.agent });
+  const eventId = input.inputEventId ?? (prior ? undefined : input.publish?.(event));
   return observeAppTaskIntent(config, {
     intent,
     creator: input.creator,
@@ -189,8 +216,8 @@ function admitAuthorizedTaskInput(config: AppTaskContext, input: TaskInputAdmiss
     appAgent: config.agent,
     admissionKey: idempotencyKey,
     trigger: {
-      ...taskInputRequestEvent({ ...input, taskId: intent.id, agent: config.agent }),
-      ...(input.inputEventId !== undefined ? { eventId: input.inputEventId } : {}),
+      ...event,
+      ...(eventId !== undefined ? { eventId } : {}),
     },
   });
 }

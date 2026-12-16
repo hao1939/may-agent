@@ -1,8 +1,10 @@
+import { appEventInboxSubmission, createAppEventAdmissionPlan, getAppEventAdmissionPlan } from "./app-event-admission-store.js";
+import { listDeliveryReviews } from "./terminal-delivery.js";
 import { Type, defineApp } from "@may-agent/sdk/app";
 import { AppInboxHost } from "../inbox/app-inbox-host.js";
 import { readAppConversationResource } from "./conversations.js";
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1095,4 +1097,146 @@ it("returns an accepted exact admission after requirements advance or close, and
     inputContext: { id: fresh.id, input: fresh.input, source: fresh.source },
   })).toThrow();
   expect(config.resourceStore.readTask("work/one")?.metadata.generation).toBe(2);
+});
+
+function frozenSubscription() {
+  const f = fixture();
+  const { db, config, input } = f;
+  admitTaskInput(config, input);
+  const eventId = Number(db.prepare("INSERT INTO events(event_type,timestamp,data) VALUES ('probe.changed',?,'{}')")
+    .run(Date.now()).lastInsertRowid);
+  const route = { kind: "inbox" as const, appId: "example", routeId: "probe", conditionTaskIds: [],
+    input: { kind: "example", data: { subject: "sensor-1" } } };
+  createAppEventAdmissionPlan(db, { eventId, registrySnapshotId: "original", registryGeneration: 1, routes: [route] });
+  const submission = { ...appEventInboxSubmission(eventId, route), id: "subscription" };
+  const item = createAppInboxItem(db, submission).item;
+  const request = { appId: item.appId, attachment: testAttachment(), idempotencyKey: `task:${item.id}`,
+    inboxInputId: item.id, inputContext: { id: item.id, source: item.source, input: item.input } };
+  function end(closed = false) {
+    if (closed) finishTask(config);
+    const task = config.resourceStore.readTask("work/one")!;
+    const fence = { appId: item.appId, taskId: task.metadata.id, expectedGeneration: task.metadata.generation,
+      expectedResourceVersion: task.metadata.resourceVersion, reason: "retired" };
+    return closed ? closeAppTask(config, { ...fence, afterResult: task.status.observedAttemptId! }).closure
+      : cancelAppTask(config, fence).cancellation;
+  }
+  return { ...f, eventId, submission, item, request, end };
+}
+
+it.each(["closed", "cancelled"])("retains frozen %s delivery across process death before and after receipt commit", async kind => {
+  const { config, path, db, submission, eventId, end } = frozenSubscription();
+  const closure = end(kind === "closed");
+  const before = readTaskSnapshot(config);
+  expect(await worker(path, "subscription-before")).toEqual({ exitCode: 137, stderr: "" });
+  expect(getAppInboxItem(db, submission.id)?.status).toBe("pending");
+  expect(await worker(path, "subscription-after")).toEqual({ exitCode: 137, stderr: "" });
+  const receipt = getAppInboxItem(db, submission.id)!;
+  expect(receipt).toMatchObject({ status: "done", result: { result: { disposition: "terminal-non-delivery",
+    eventId, closureKind: kind, closure: JSON.parse(JSON.stringify(closure)), routeId: "probe", requestId: submission.id, review: "unresolved" } } });
+  expect(receipt.waitingOn).toBeUndefined();
+  expect(getAppEventAdmissionPlan(db, eventId)?.commands[0]?.status).toBe("pending");
+  expect(readTaskSnapshot(config)).toEqual(before);
+  const restart = openState(path);
+  connections.push(restart.resourceStore.db);
+  reopenAppTask(restart, { appId: "example", taskId: closure.taskId, expectedGeneration: closure.generation,
+    expectedResourceVersion: closure.resourceVersion, reason: "fixture", controlKey: "fixture-reopen" });
+  let mapped = 0;
+  const host = new AppInboxHost({ db: restart.resourceStore.db, apps: [defineApp({ id: "example", agent: "example-owner",
+    version: 1, inputSchema: Type.Unknown(), tasks: {}, task() { mapped++; return testAttachment("other"); } })],
+    attachTask: input => admitTaskInput(restart, input) });
+  try {
+    expect(host.admit(submission)).toEqual({ created: false, item: receipt });
+    await host.recoverAdmissions();
+    expect(mapped).toBe(0);
+    expect(listDeliveryReviews(db, "example")).toHaveLength(1);
+  } finally { host.close(); }
+});
+
+it.each([true, false])("serializes competing subscription and cancellation writers (cancel first: %j)", async cancelFirst => {
+  const { config, path, db, request, item, end } = frozenSubscription();
+  const writer = config.resourceStore.db;
+  let child!: ReturnType<typeof worker>;
+  stateTransaction(writer, () => {
+    if (cancelFirst) end();
+    else expect(admitTaskInput(config, request).kind).toBe("observed");
+    child = worker(path, cancelFirst ? "subscription-race-admit" : "subscription-race-cancel");
+    const deadline = performance.now() + 3000;
+    while (!existsSync(`${path}.contended`) && performance.now() < deadline) Bun.sleepSync(5);
+    expect(existsSync(`${path}.contended`)).toBe(true);
+  });
+  expect(await child).toEqual({ exitCode: 0, stderr: "" });
+  expect(config.resourceStore.isCancelled("work/one")).toBe(true);
+  const saved = getAppInboxItem(db, item.id)!;
+  if (cancelFirst) expect(saved.handling?.phase).toBe("undelivered");
+  else {
+    expect(saved.waitingOn?.id).toBe("work/one");
+    expect(admitTaskInput(config, request)).toMatchObject({ kind: "observed", changed: false });
+  }
+});
+
+it("requires exact frozen content and an evidenced App decision; continuing owners must be open", () => {
+  const { config, db, request, item, eventId, end } = frozenSubscription();
+  end();
+  db.prepare("UPDATE app_inbox_items SET input_data = '{}' WHERE id = ?").run(item.id);
+  expect(() => admitTaskInput(config, { ...request, inputContext: { ...request.inputContext,
+    input: { kind: item.input.kind, data: {} } } })).toThrow("closed or cancelled");
+  db.prepare("UPDATE app_inbox_items SET input_data = ? WHERE id = ?").run(JSON.stringify(item.input.data), item.id);
+  expect(admitTaskInput(config, request).kind).toBe("undelivered");
+  const reviews = () => listDeliveryReviews(db, item.appId);
+  const judge = (decision: string, evidence: string, ownerTaskId?: string) => {
+    const taskId = "review";
+    admitTaskInput(config, { appId: item.appId, attachment: testAttachment(taskId), idempotencyKey: crypto.randomUUID(),
+      inputContext: request.inputContext });
+    const claim = claimObservedAppTask(config, { taskId, appAgent: config.agent, handler: "agent:example-owner" });
+    if (claim.kind !== "claimed") throw new Error(claim.kind);
+    expect(completeAppTask(config, claim, { summary: "Reviewed", result: { deliveryJudgment: {
+      eventId, requestId: item.id, decision, evidence, ownerTaskId } } }).status).toBe("applied");
+    return claim.attemptId;
+  };
+  judge("obsolete", " ");
+  judge("continuing", "work still needed", "work/one");
+  expect(reviews()[0]?.review).toBe("unresolved");
+  judge("continuing", "owner accepted sensor-1", "review");
+  expect(reviews()[0]?.review).toBe("continuing");
+  const attemptId = judge("obsolete", "sensor-1 retired per inventory 7");
+  expect(reviews()).toEqual([]);
+  expect(getAppInboxItem(db, item.id)?.result?.result).toMatchObject({ review: "obsolete", judgment: { attemptId } });
+  expect(config.resourceStore.isCancelled("work/one")).toBe(true);
+});
+
+it("keeps the same owner subject after lost notification, restart, and successful publication", async () => {
+  const { db, path, config, request, item, eventId, end } = frozenSubscription();
+  end();
+  expect(admitTaskInput(config, request).kind).toBe("undelivered");
+  let now = Date.now();
+  let reports = 0;
+  const start = (connection: SqliteDb) => new AppInboxHost({ db: connection, now: () => now,
+    apps: [defineApp({ id: "example", agent: "example-owner", version: 1, inputSchema: Type.Unknown(),
+      tasks: {}, task: () => testAttachment("drift") })],
+    onRequestUpdated() {
+      if (++reports === 1) throw new Error("publication unavailable");
+      return true;
+    },
+  });
+  const first = start(db);
+  try {
+    await first.recoverAdmissions();
+    await first.recoverAdmissions();
+    expect(reports).toBe(1);
+    now = first.get(item.id)!.reviewAt!;
+  } finally { first.close(); }
+  const restart = openState(path);
+  connections.push(restart.resourceStore.db);
+  const next = start(restart.resourceStore.db);
+  try {
+    expect(listDeliveryReviews(db, item.appId)[0]).toMatchObject({ eventId, requestId: item.id, review: "unresolved" });
+    await next.recoverAdmissions();
+    await next.recoverAdmissions();
+    expect(reports).toBe(2);
+    expect(next.get(item.id)?.reviewAt).toBeUndefined();
+    expect(listDeliveryReviews(db, item.appId)[0]?.review).toBe("unresolved");
+    expect(admitTaskInput(restart, { ...request, attachment: testAttachment("drift") }))
+      .toMatchObject({ kind: "undelivered", taskId: "work/one" });
+    expect(restart.resourceStore.readTask("drift")).toBeNull();
+  } finally { next.close(); }
 });

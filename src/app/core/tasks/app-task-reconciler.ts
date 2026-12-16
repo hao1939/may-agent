@@ -4,6 +4,7 @@ import type { PendingTaskSettlement } from "./result.js";
 import { attemptSessionIds, pendingTaskWorkspaceConstraint } from "./app-task-state.js";
 import type { TaskWorkspaceConstraint } from "./workspace.js";
 import { isDeepStrictEqual } from "node:util";
+import { applyDeliveryJudgment } from "../state/terminal-delivery.js";
 import { stateTransaction } from "../../../lib/db/transaction.js";
 import { CONDITION_RECOVERY_INTERVAL_MS, taskEventPredatesReopening } from "./app-task-state.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -4081,11 +4082,18 @@ export function completeAppTask(
     hostCompletion: input.hostCompletion,
     conversation: input.conversation === true,
   });
-  commitTaskMutation(config, tree, { resourceMutation: {
+  const commit = () => commitTaskMutation(config, tree, { resourceMutation: {
     ...resourceMutation,
     admissions,
     ...(closure ? { cancellations: [closure] } : {}),
   } });
+  const judgment = match.attempt.acceptedResult.result?.deliveryJudgment;
+  if (judgment && match.attempt.owner === config.agent) {
+    stateTransaction(config.resourceStore.db, () => {
+      commit();
+      applyDeliveryJudgment(config, claim.attemptId, judgment);
+    });
+  } else commit();
   return {
     status: "applied",
     actionsApplied,

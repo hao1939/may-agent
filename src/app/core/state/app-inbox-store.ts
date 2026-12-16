@@ -18,6 +18,7 @@ export type AppInboxWaitKind = "app" | "task" | "session" | "analysis";
 
 /** Input execution facts, not fulfillment of the accepted human ask. */
 export type AppInboxHandling =
+  | { phase: "undelivered" }
   | { phase: "executing" }
   | { phase: "failed"; reason: string }
   | { phase: "stopped"; reason: string };

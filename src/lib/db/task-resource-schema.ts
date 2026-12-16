@@ -232,6 +232,7 @@ const REQUIRED_TASK_RESOURCE_INDEXES = [
   "idx_app_inbox_conversation_change",
   "idx_app_inbox_idempotency",
   "idx_app_inbox_conversation_sequence",
+  "idx_app_inbox_undelivered",
   "idx_app_inbox_rejected_feedback",
   "idx_app_tasks_ready",
   "idx_app_tasks_changed",
@@ -368,6 +369,8 @@ export function ensureTaskResourceSchema(db: SqliteDb): void {
     const tx = acquireImmediateOrSavepoint(db);
     try {
       db.exec(APP_INBOX_SCHEMA);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_app_inbox_undelivered ON app_inbox_items(app_id, id)
+        WHERE json_extract(handling, '$.phase') = 'undelivered'`);
       db.exec(`CREATE INDEX IF NOT EXISTS idx_app_inbox_rejected_feedback ON app_inbox_items(id)
         WHERE execution_task_id IS NULL AND status = 'done' AND waiting_on_kind IS NULL
           AND json_extract(handling, '$.phase') = 'failed'

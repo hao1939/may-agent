@@ -1,8 +1,11 @@
+import { writeFileSync } from "node:fs";
+import { stateTransaction } from "../../src/lib/db/transaction.js";
 import type { AppTaskAttachment } from "@may-agent/sdk/app";
 import { openDatabase } from "../../src/lib/db.js";
 import { AppTaskResourceStore } from "../../src/app/core/state/app-task-resource-store.js";
 import {
   appTaskContext,
+  cancelAppTask,
   claimObservedAppTask,
   completeAppTask,
   failAppTaskAttempt,
@@ -48,7 +51,34 @@ if (import.meta.main) {
   const config = openState(path!);
   const db = config.resourceStore.db;
   try {
-    if (action === "complete") finishTask(config, taskId);
+    if (action?.startsWith("subscription-")) {
+      if (action.startsWith("subscription-race")) {
+        db.exec("PRAGMA busy_timeout = 0");
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          throw new Error("Expected a competing writer");
+        } catch (error) {
+          if (!String(error).includes("locked")) throw error;
+          writeFileSync(`${path}.contended`, "locked");
+        }
+        db.exec("PRAGMA busy_timeout = 5000");
+      }
+      stateTransaction(db, () => {
+        if (action === "subscription-race-cancel") {
+          const task = config.resourceStore.readTask(taskId)!;
+          cancelAppTask(config, { appId: "example", taskId, expectedGeneration: task.metadata.generation,
+            expectedResourceVersion: task.metadata.resourceVersion, reason: "withdraw" });
+          return;
+        }
+        const item = getAppInboxItem(db, "subscription")!;
+        const result = admitTaskInput(config, { appId: item.appId, attachment: { kind: "existing", taskId },
+          inboxInputId: item.id, inputContext: { id: item.id, source: item.source, input: item.input },
+          idempotencyKey: `task:${item.id}`, publish() { throw new Error("Unexpected Task journal"); } });
+        if (result.kind !== "undelivered") throw new Error("Expected terminal receipt");
+        if (action === "subscription-before") process.kill(process.pid, "SIGKILL");
+      });
+      if (action === "subscription-after") process.kill(process.pid, "SIGKILL");
+    } else if (action === "complete") finishTask(config, taskId);
     else if (action === "expect-backoff") {
       const task = config.resourceStore.readTask(taskId)!;
       const claim = claimObservedAppTask(config, { taskId, appAgent: "example-owner", handler: "agent:example-owner" });

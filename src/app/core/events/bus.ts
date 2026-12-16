@@ -432,7 +432,8 @@ export type SystemEvent =
       target: { appId: string };
       data: {
         appId: string; requestId: string; targetTaskId?: string; conversationId?: string;
-        summary: string; response?: string; disposition: "admission-rejected" | "recovery-pending";
+        summary: string; response?: string; disposition: "admission-rejected" | "recovery-pending" | "terminal-non-delivery";
+        receipt?: Record<string, unknown>;
         fingerprint: string; idempotencyKey: string;
       };
     }
