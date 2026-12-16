@@ -379,6 +379,29 @@ function createManagedTaskFinish(
   };
 }
 
+function ownerRetryTool(appId: string, retry: NonNullable<TaskAgentInput["retryTask"]>): AgentTool {
+  const parameters = Type.Object({
+    appId: Type.Literal(appId),
+    taskId: Type.String({ pattern: "\\S" }),
+    expectedGeneration: Type.Integer({ minimum: 1 }),
+    expectedResourceVersion: Type.Integer({ minimum: 1 }),
+  }, { additionalProperties: false });
+  const tool: AgentTool<typeof parameters> = {
+    name: "task_retry",
+    label: "Retry exhausted Task",
+    executionMode: "sequential",
+    description: `Requeue one exhausted ${appId} Task after checking current evidence and prior effects. Read task_inspect first. Once per generation. Requeued does not mean completed.`,
+    parameters,
+    async execute(_id, params, signal) {
+      signal?.throwIfAborted();
+      if (params.appId !== appId) throw new Error("Cannot retry another App's Task");
+      const receipt = retry(params);
+      return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: receipt };
+    },
+  };
+  return tool;
+}
+
 async function executeTaskAgent(
   input: TaskAgentInput,
   manager: SubagentManager,
@@ -480,7 +503,7 @@ async function executeTaskAgent(
     trace,
     requireFinish: true,
     createFinish: () => finish,
-    toolBindings: [reconcile],
+    toolBindings: [reconcile, ...(input.retryTask ? [ownerRetryTool(descriptor.id, input.retryTask)] : [])],
     toolPolicy: "full" as const,
     toolDiscovery: "auto" as const,
     timeout: input.executionTimeoutMs,

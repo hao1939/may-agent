@@ -94,6 +94,46 @@ test.each([
   }
 });
 
+test("owner retry is discoverable, App-bound and returns a requeue receipt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-owner-retry-"));
+  try {
+    const calls: string[] = [];
+    const runner = createTaskAgentRunner({ manager: {
+      callAgent: async (_agent: string, task: string, options: CallAgentOptions) => {
+        const prepared = prepareAgentExecution({
+          ...options, task, projectRoot: root, sessionId: "retry-owner",
+          definition: { name: "owner", description: "fixture", domain: "test", model: fakeModel(),
+            tools: [createWriteTool(root), { ...createWriteTool(root), name: "other" }] },
+        });
+        const call = prepared.tools.find(tool => tool.name === "call_tool")!;
+        const retry = (appId: string) => call.execute("test", { name: "task_retry", arguments: {
+          appId, taskId: "target", expectedGeneration: 1, expectedResourceVersion: 4,
+        } });
+        expect((await retry("foreign")).content).toMatchObject([{ text: expect.stringContaining("error") }]);
+        expect(calls).toEqual([]);
+        expect((await retry("sample")).content).toMatchObject([{ text: expect.stringContaining("requeued") }]);
+        return { status: "done", sessionId: "retry-owner", structuredResult: {
+          state: "converged", summary: "Retry requested", facts: ["receipt obtained"],
+        } };
+      },
+    } as unknown as SubagentManager });
+    await runner.execute({
+      descriptor: { id: "sample", app: {} },
+      attempt: { read: { tasks: {} }, role: { agent: "owner" }, events: { items: [] },
+        task: { id: "review", generation: 1, outcome: "Review", acceptance: [] }, waits: {} },
+      executionPaths: { projectDir: root, workspaceDir: root, appDir: root },
+      childContext: { live: [], completed: [] }, dependencies: [],
+      retryTask: ({ taskId }: { taskId: string }) => {
+        calls.push(taskId);
+        return { disposition: "requeued" };
+      },
+    } as unknown as TaskAgentInput);
+    expect(calls).toEqual(["target"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Task roots resolve and dispatch same-name agents only inside the owning App namespace", async () => {
   const root = mkdtempSync(join(tmpdir(), "may-managed-task-namespace-"));
   try {

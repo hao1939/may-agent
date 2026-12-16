@@ -221,6 +221,9 @@ export function validateAppDefinition(definition: unknown): string[] {
     const tasks = record(app.tasks);
     if (!tasks) errors.push(`App ${appId} tasks must be an object`);
     else {
+      if (tasks.ownerRetry !== undefined && typeof tasks.ownerRetry !== "boolean") {
+        errors.push(`App ${appId} task ownerRetry must be a boolean`);
+      }
       if (tasks.maxConcurrent !== undefined && !positiveInteger(tasks.maxConcurrent)) {
         errors.push(`App ${appId} task maxConcurrent must be a positive safe integer`);
       }
