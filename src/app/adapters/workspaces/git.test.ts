@@ -39,6 +39,21 @@ afterEach(() => {
 });
 
 describe("project task workspace", () => {
+  it("prepares a Task from an App checkout linked to a bare repository", async () => {
+    const f = await fixture();
+    const bare = join(f.root, "bare.git");
+    const app = join(f.root, "app");
+    await git(f.root, "clone", "--bare", f.repo, bare);
+    await git(f.root, `--git-dir=${bare}`, "worktree", "add", app, "dev");
+    expect(await git(app, "worktree", "list", "--porcelain")).toContain("\nbare\n");
+
+    const { metadata } = await createGitTaskWorkspaces().prepare({
+      repoDir: app, workspaceRoot: f.worktrees, taskId: "bare-linked", generation: 1, baseBranch: "dev",
+    });
+    expect(await git(metadata.path, "branch", "--show-current")).toBe(metadata.branch);
+    expect(await git(metadata.path, "rev-parse", "HEAD")).toBe(await git(app, "rev-parse", "HEAD"));
+  });
+
   it("refuses a new worktree before mutation and admits it after capacity recovers", async () => {
     const f = await fixture();
     writeFileSync(join(f.repo, "payload.bin"), Buffer.alloc(4096, 1));

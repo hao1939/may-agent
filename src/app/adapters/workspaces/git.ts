@@ -228,18 +228,19 @@ async function checkTaskWorkspaceAdmission(input: TaskWorkspaceInput, options: G
   }
 }
 
-async function worktreeEntries(repoDir: string): Promise<Array<{ path: string; branch?: string; head?: string }>> {
+async function worktreeEntries(repoDir: string): Promise<Array<{ path: string; bare: boolean; branch?: string; head?: string }>> {
   const output = (await git(repoDir, ["worktree", "list", "--porcelain"])).stdout;
   if (!output) return [];
   return output.split(/\n\n+/).flatMap((block) => {
+    const lines = block.split("\n");
     const fields = Object.fromEntries(
-      block.split("\n").flatMap((line) => {
+      lines.flatMap((line) => {
         const offset = line.indexOf(" ");
         return offset > 0 ? [[line.slice(0, offset), line.slice(offset + 1)]] : [];
       }),
     );
     if (!fields.worktree) return [];
-    return [{ path: resolve(fields.worktree), branch: fields.branch, head: fields.HEAD }];
+    return [{ path: resolve(fields.worktree), bare: lines.includes("bare"), branch: fields.branch, head: fields.HEAD }];
   });
 }
 
@@ -408,7 +409,7 @@ export async function prepareAppTaskWorkspace(
       };
       let dirs: Map<string, string> | undefined;
       for (const entry of entries) {
-        if (entry.path === path) continue;
+        if (entry.path === path || entry.bare) continue;
         if (entry.branch === branchRef) unsafe(`branch already checked out at ${entry.path}`);
         // Porcelain reports a detached HEAD while Git still reserves the operation's branch.
         if (entry.branch) continue;
