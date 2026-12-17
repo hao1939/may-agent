@@ -194,7 +194,7 @@ describe("project task workspace", () => {
 
     // Remote deletion need not prune the worker's tracking ref or an old
     // private fetch snapshot. Neither proves that the branch still exists.
-    await git(remote, "update-ref", "-d", `refs/heads/${prepared.metadata.branch}`);
+    await git(remote, "--git-dir=.", "update-ref", "-d", `refs/heads/${prepared.metadata.branch}`);
     const privateHead = prepared.metadata.baseRef.replace(/\/base$/, "/head");
     await git(f.repo, "update-ref", privateHead, oldHead);
     writeFileSync(join(f.repo, "advanced.txt"), "new base\n");
@@ -243,6 +243,7 @@ describe("project task workspace", () => {
           // Both refs would advance, but the unfinished checkout must stay put.
           await git(
             remote,
+            "--git-dir=.",
             "update-ref",
             `refs/heads/${prepared.metadata.branch}`,
             await git(f.repo, "rev-parse", "HEAD"),
