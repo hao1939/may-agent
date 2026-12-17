@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -391,6 +391,28 @@ describe("project task workspace", () => {
     );
   });
 
+  it("does not adopt a descendant review commit recorded by waiting finalization", async () => {
+    const f = await fixture();
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "review", generation: 1, baseBranch: "dev" };
+    const prepared = await prepareAppTaskWorkspace(input);
+    const { path, branch, headCommit: a } = prepared.metadata;
+    await git(f.repo, "switch", "-c", "review", a);
+    writeFileSync(join(f.repo, "README.md"), "review\n");
+    await git(f.repo, "commit", "-am", "review only");
+    const b = await git(f.repo, "rev-parse", "review");
+    await git(path, "switch", "--detach", b);
+    const waiting = await finalizeAppTaskWorkspace(prepared, "waiting");
+    expect(waiting.ok).toBe(true);
+    expect(waiting.metadata.headCommit).toBe(b);
+    await expect(prepareAppTaskWorkspace({ ...input, previous: waiting.metadata })).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
+    expect(await git(path, "rev-parse", branch)).toBe(a);
+    expect(await git(path, "rev-parse", "review")).toBe(b);
+    expect(await git(path, "branch", "--show-current")).toBe("");
+    expect(await git(path, "rev-parse", "HEAD")).toBe(b);
+    expect(await git(path, "show", ":README.md")).toBe("review");
+    expect(readFileSync(join(path, "README.md"), "utf8")).toBe("review\n");
+  });
+
   it.each(["same", "ahead", "diverged", "occupied"])("preserves detached work (%s)", async (state) => {
     const f = await fixture();
     const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "lineage", generation: 1, baseBranch: "dev" };
@@ -411,20 +433,45 @@ describe("project task workspace", () => {
     writeFileSync(join(path, "README.md"), "unstaged");
     writeFileSync(join(path, "new"), "untracked");
     const prepare = () => prepareAppTaskWorkspace({ ...input, previous: metadata });
-    if (state === "diverged" || state === "occupied") {
-      await expect(prepare()).rejects.toThrow(state === "occupied" ? other : tip);
-      expect(await git(path, "branch", "--show-current")).toBe("");
-      expect(await git(path, "rev-parse", branch)).toBe(tip);
-    } else {
-      expect((await prepare()).metadata.headCommit).toBe(head);
-      expect(await git(path, "branch", "--show-current")).toBe(branch);
-      expect(await git(path, "rev-parse", branch)).toBe(head);
-      expect((await prepare()).metadata.headCommit).toBe(head);
-    }
+    await expect(prepare()).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
+    expect(await git(path, "branch", "--show-current")).toBe("");
+    expect(await git(path, "rev-parse", branch)).toBe(tip);
     expect(await git(path, "rev-parse", "HEAD")).toBe(head);
     expect(await git(path, "show", ":README.md")).toBe("staged");
     expect(readFileSync(join(path, "README.md"), "utf8")).toBe("unstaged");
     expect(readFileSync(join(path, "new"), "utf8")).toBe("untracked");
+  });
+
+  it.each(["unavailable", "update-refs"])("blocks a sibling reservation (%s)", async operation => {
+    const f = await fixture();
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "reserved", generation: 1, baseBranch: "dev" };
+    const { metadata } = await prepareAppTaskWorkspace(input);
+    const { path, branch } = metadata;
+    writeFileSync(join(path, "README.md"), "task\n");
+    await git(path, "commit", "-am", "task");
+    await git(path, "switch", "--detach");
+    const other = join(f.root, "other");
+    await git(f.repo, "worktree", "add", other, branch);
+    if (operation === "unavailable") {
+      await git(other, "bisect", "start");
+      await git(other, "switch", "--detach", "HEAD~1");
+      await git(f.repo, "worktree", "lock", other);
+      renameSync(other, join(f.root, "offline"));
+    } else {
+      await git(other, "switch", "-c", "stack");
+      await git(other, "commit", "--allow-empty", "-m", "stack tip");
+      writeFileSync(join(f.repo, "README.md"), "conflict\n");
+      await git(f.repo, "commit", "-am", "base");
+      await expect(git(other, "rebase", "--update-refs", "dev")).rejects.toThrow();
+      const updates = await git(other, "rev-parse", "--git-path", "rebase-merge/update-refs");
+      expect(readFileSync(updates, "utf8")).toContain(`refs/heads/${branch}\n`);
+    }
+    const before = await git(f.repo, "show-ref");
+    const preparation = prepareAppTaskWorkspace({ ...input, previous: metadata });
+    await expect(preparation).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
+    await expect(preparation).rejects.toThrow(other);
+    expect(await git(f.repo, "show-ref")).toBe(before);
+    expect(await git(path, "branch", "--show-current")).toBe("");
   });
 
   it.each(["rebase", "bisect"])("respects another detached worktree's %s ownership", async (operation) => {

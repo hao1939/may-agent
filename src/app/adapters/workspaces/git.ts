@@ -267,7 +267,7 @@ async function headAt(path: string): Promise<string> {
 
 const rebaseMarkers = ["rebase-merge", "rebase-apply"];
 
-async function recoverDetached(path: string, branch: string, head: string, branchExists: boolean,
+async function checkDetached(path: string, branch: string, head: string,
   unsafe: (state: string) => never): Promise<void> {
   const ref = `refs/heads/${branch}`;
   const dir = (await git(path, ["rev-parse", "--absolute-git-dir"])).stdout;
@@ -277,20 +277,9 @@ async function recoverDetached(path: string, branch: string, head: string, branc
     if (owner === ref) return; // The executor owns continuation of its interrupted rebase.
     unsafe(`detached HEAD ${head} during ${marker} for ${owner || "unknown branch"}`);
   }
-  for (const marker of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "sequencer"]) {
-    if (existsSync(join(dir, marker))) unsafe(`detached HEAD ${head} during ${marker}`);
-  }
-  if (!branchExists) unsafe(`detached HEAD ${head}, local branch missing`);
-  if ((await git(path, ["ls-files", "--unmerged"])).stdout) unsafe(`detached HEAD ${head}, unresolved index`);
-  const tip = (await git(path, ["rev-parse", "--verify", ref])).stdout;
-  if (tip !== head) {
-    const ancestry = await git(path, ["merge-base", "--is-ancestor", tip, head], true);
-    if (ancestry.status === 1) unsafe(`detached HEAD ${head} cannot fast-forward ${tip}`);
-    if (ancestry.status) throw new Error(ancestry.stderr);
-    // Compare-and-swap only the branch. Never check out a different tree over local work.
-    await git(path, ["update-ref", "--no-deref", ref, head, tip]);
-  }
-  await git(path, ["symbolic-ref", "HEAD", ref]);
+  // Neither ancestry nor a finalized HEAD proves Task authorship. Even at an
+  // equal tip Git cannot atomically attach HEAD and fence sibling ownership.
+  unsafe(`detached HEAD ${head}; restore the Task checkout manually`);
 }
 
 async function isIntegrated(repoDir: string, metadata: AppTaskWorkspace): Promise<boolean> {
@@ -406,14 +395,26 @@ export async function prepareAppTaskWorkspace(
         if (entry.path === path) continue;
         if (entry.branch === branchRef) unsafe(`branch already checked out at ${entry.path}`);
         // Porcelain reports a detached HEAD while Git still reserves the operation's branch.
-        if (entry.branch || !existsSync(entry.path)) continue;
-        const dir = (await git(entry.path, ["rev-parse", "--absolute-git-dir"])).stdout;
-        for (const marker of rebaseMarkers) {
-          if ((await readOptional(join(dir, marker, "head-name")))?.trim() === branchRef)
-            unsafe(`branch reserved by ${marker} at ${entry.path}`);
+        if (entry.branch) continue;
+        try {
+          // A locked worktree on an unavailable volume can still hold reservations.
+          const dir = (await git(entry.path, ["rev-parse", "--absolute-git-dir"])).stdout;
+          const common = (await git(entry.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
+          if (common !== (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout ||
+              (await git(entry.path, ["rev-parse", "--show-toplevel"])).stdout !== entry.path)
+            unsafe(`cannot verify detached worktree at ${entry.path}`);
+          for (const marker of rebaseMarkers) {
+            if ((await readOptional(join(dir, marker, "head-name")))?.trim() === branchRef)
+              unsafe(`branch reserved by ${marker} at ${entry.path}`);
+          }
+          const updates = await readOptional(join(dir, "rebase-merge", "update-refs"));
+          if (updates?.split("\n").includes(branchRef)) unsafe(`branch reserved by rebase --update-refs at ${entry.path}`);
+          const bisect = (await readOptional(join(dir, "BISECT_START")))?.trim();
+          if (bisect === branch || bisect === branchRef) unsafe(`branch reserved by bisect at ${entry.path}`);
+        } catch (error) {
+          if (error instanceof UnsafeTaskWorkspaceError) throw error;
+          unsafe(`cannot inspect detached worktree at ${entry.path}: ${String(error)}`);
         }
-        const bisect = (await readOptional(join(dir, "BISECT_START")))?.trim();
-        if (bisect === branch || bisect === branchRef) unsafe(`branch reserved by bisect at ${entry.path}`);
       }
       if (registered) {
         if (entries.filter(entry => entry.path === path).length !== 1) unsafe("duplicate worktree registrations");
@@ -424,7 +425,7 @@ export async function prepareAppTaskWorkspace(
               (await git(path, ["rev-parse", "--show-toplevel"])).stdout !== path ||
               (await git(path, ["symbolic-ref", "-q", "HEAD"], true)).status !== 1 ||
               registered.head !== await headAt(path)) unsafe("detached registration does not match checkout");
-          await recoverDetached(path, branch, registered.head!, branchExists, unsafe);
+          await checkDetached(path, branch, registered.head!, unsafe);
         }
       } else {
         if (existsSync(path)) unsafe("path exists but is not a registered Git worktree");

@@ -364,7 +364,8 @@ async function runClaimedTask(
               actions: [],
             },
             runId: null,
-            workspacePreparationFailed: error instanceof UnsafeTaskWorkspaceError ? "UnsafeTaskWorkspace" : "WorkspacePreparationFailed",
+            workspacePreparationFailed: (error instanceof AggregateError ? error.errors[0] : error) instanceof UnsafeTaskWorkspaceError
+              ? "UnsafeTaskWorkspace" : "WorkspacePreparationFailed",
           });
         }
       }

@@ -5508,6 +5508,15 @@ describe("canonical App task runtime", () => {
     const runtimeOptions: Parameters<typeof installAppTaskRuntimes>[0] = {
       ...options(f, bus),
       ...(scenario.withoutBackend ? { workspaces: undefined } : {}),
+      ...(scenario.detached === "alex" ? { workspaces: {
+        ...gitTaskWorkspaces,
+        async prepare(input: Parameters<typeof gitTaskWorkspaces.prepare>[0]) {
+          try { return await gitTaskWorkspaces.prepare(input); }
+          catch (error) {
+            throw new AggregateError([error, new Error("rollback failed")], `Preparation and rollback failed: ${String(error)}`);
+          }
+        },
+      } } : {}),
       agentsRoot,
       sharedRoot: join(f.root, "shared"),
       installControllers: false,
@@ -5596,7 +5605,7 @@ describe("canonical App task runtime", () => {
       expect(failed.status.executionRetryAt).toBeUndefined();
       await reconcile();
       expect(Object.keys(readTaskSnapshot(config).attempts ?? {})).toHaveLength(1);
-      await git("branch", metadata.branch);
+      await git("switch", "-c", metadata.branch);
       retryFailedAppTask(config, { appId: "sample", taskId, expectedGeneration: failed.metadata.generation,
         expectedResourceVersion: failed.metadata.resourceVersion });
     }
