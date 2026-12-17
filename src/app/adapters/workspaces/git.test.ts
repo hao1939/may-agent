@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { UnsafeTaskWorkspaceError } from "../../core/tasks/workspace.js";
 import { createGitTaskWorkspaces, finalizeAppTaskWorkspace, inspectAppTaskWorkspace, prepareAppTaskWorkspace } from "./git.js";
 
 const roots: string[] = [];
@@ -424,6 +425,41 @@ describe("project task workspace", () => {
     expect(await git(path, "show", ":README.md")).toBe("staged");
     expect(readFileSync(join(path, "README.md"), "utf8")).toBe("unstaged");
     expect(readFileSync(join(path, "new"), "utf8")).toBe("untracked");
+  });
+
+  it.each(["rebase", "bisect"])("respects another detached worktree's %s ownership", async (operation) => {
+    const f = await fixture();
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "owner", generation: 1, baseBranch: "dev" };
+    const { metadata } = await prepareAppTaskWorkspace(input);
+    const { path, branch } = metadata;
+    writeFileSync(join(path, "README.md"), "task\n");
+    await git(path, "commit", "-am", "task");
+    await git(path, "switch", "--detach");
+    await git(path, "commit", "--allow-empty", "-m", "detached progress");
+    const other = join(f.root, "other");
+    await git(f.repo, "worktree", "add", other, branch);
+    if (operation === "rebase") {
+      writeFileSync(join(f.repo, "README.md"), "base changed\n");
+      await git(f.repo, "commit", "-am", "conflicting change");
+      await expect(git(other, "rebase", "dev")).rejects.toThrow();
+      expect(await git(other, "ls-files", "-u")).toContain("README.md");
+    } else {
+      await git(other, "bisect", "start");
+      await git(other, "switch", "--detach", "HEAD~1");
+    }
+    expect(await git(other, "branch", "--show-current")).toBe("");
+    const snapshot = async () => [
+      await git(f.repo, "show-ref"),
+      await git(f.repo, "worktree", "list", "--porcelain"),
+      ...await Promise.all([path, other].map(async cwd => [
+        await git(cwd, "ls-files", "--stage"), readFileSync(join(cwd, "README.md"), "utf8"),
+      ])),
+    ];
+    const before = await snapshot();
+    const prepare = prepareAppTaskWorkspace({ ...input, previous: metadata });
+    await expect(prepare).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
+    await expect(prepare).rejects.toThrow(other);
+    expect(await snapshot()).toEqual(before);
   });
 
   it("returns an interrupted rebase on the exact task branch to the same task", async () => {

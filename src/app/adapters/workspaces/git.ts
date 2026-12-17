@@ -265,11 +265,13 @@ async function headAt(path: string): Promise<string> {
   return (await git(path, ["rev-parse", "HEAD"])).stdout;
 }
 
+const rebaseMarkers = ["rebase-merge", "rebase-apply"];
+
 async function recoverDetached(path: string, branch: string, head: string, branchExists: boolean,
   unsafe: (state: string) => never): Promise<void> {
   const ref = `refs/heads/${branch}`;
   const dir = (await git(path, ["rev-parse", "--absolute-git-dir"])).stdout;
-  for (const marker of ["rebase-merge", "rebase-apply"]) {
+  for (const marker of rebaseMarkers) {
     if (!existsSync(join(dir, marker))) continue;
     const owner = (await readOptional(join(dir, marker, "head-name")))?.trim();
     if (owner === ref) return; // The executor owns continuation of its interrupted rebase.
@@ -400,8 +402,19 @@ export async function prepareAppTaskWorkspace(
           `Task workspace ${path}: ${state}; expected ${branch}. Preserve local work, resolve any operation or history conflict and restore exclusive branch ownership here before retrying.`,
         );
       };
-      const branchRegistration = entries.find((entry) => entry.branch === branchRef && entry.path !== path);
-      if (branchRegistration) unsafe(`branch already checked out at ${branchRegistration.path}`);
+      for (const entry of entries) {
+        if (entry.path === path) continue;
+        if (entry.branch === branchRef) unsafe(`branch already checked out at ${entry.path}`);
+        // Porcelain reports a detached HEAD while Git still reserves the operation's branch.
+        if (entry.branch || !existsSync(entry.path)) continue;
+        const dir = (await git(entry.path, ["rev-parse", "--absolute-git-dir"])).stdout;
+        for (const marker of rebaseMarkers) {
+          if ((await readOptional(join(dir, marker, "head-name")))?.trim() === branchRef)
+            unsafe(`branch reserved by ${marker} at ${entry.path}`);
+        }
+        const bisect = (await readOptional(join(dir, "BISECT_START")))?.trim();
+        if (bisect === branch || bisect === branchRef) unsafe(`branch reserved by bisect at ${entry.path}`);
+      }
       if (registered) {
         if (entries.filter(entry => entry.path === path).length !== 1) unsafe("duplicate worktree registrations");
         if (registered.branch && registered.branch !== branchRef) unsafe(`registered to ${registered.branch}`);
