@@ -564,6 +564,15 @@ async function inspectWorkspace(
       reason: `Task worktree is dirty and was retained for recovery: ${metadata.path}\nBounded git status:\n${status}`,
     };
   }
+  // Integration of a detached or unrelated HEAD says nothing about the branch cleanup deletes.
+  const head = await git(metadata.path, ["symbolic-ref", "-q", "HEAD"], true);
+  if (head.status !== 0 || head.stdout !== `refs/heads/${metadata.branch}`) {
+    metadata.disposition = "retained-for-recovery";
+    return {
+      ok: true, metadata, removable: false,
+      reason: `Task worktree is not attached to ${metadata.branch} and was retained for recovery: ${metadata.path}`,
+    };
+  }
   metadata.disposition = "active";
   return { ok: true, metadata, removable: checkIntegration && await isIntegrated(repoDir, metadata) };
 }

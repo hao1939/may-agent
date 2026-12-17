@@ -633,6 +633,29 @@ describe("project task workspace", () => {
     expect(await git(f.repo, "branch", "--list", current.metadata.branch)).not.toBe("");
   });
 
+  it("retains unmerged Task work on acceptance when detached at the integrated base", async () => {
+    const f = await fixture();
+    const prepared = await prepareAppTaskWorkspace({
+      repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "detached-cleanup",
+      generation: 1, baseBranch: "dev", refreshRemote: false,
+    });
+    const { path, branch } = prepared.metadata;
+    const base = await git(path, "rev-parse", "HEAD");
+    writeFileSync(join(path, "work.txt"), "unmerged");
+    await git(path, "add", "work.txt");
+    await git(path, "commit", "-m", "Task work");
+    const tip = await git(path, "rev-parse", "HEAD");
+    await git(path, "switch", "--detach", base);
+
+    const inspected = await inspectAppTaskWorkspace(prepared);
+    const finalized = await finalizeAppTaskWorkspace(prepared, "accepted");
+    expect(inspected).toMatchObject({ removable: false, metadata: { disposition: "retained-for-recovery" } });
+    expect(finalized).toMatchObject({ ok: true, metadata: { disposition: "retained-for-recovery" } });
+    expect(await git(path, "branch", "--show-current")).toBe("");
+    expect(await git(path, "rev-parse", "HEAD")).toBe(base);
+    expect(await git(f.repo, "rev-parse", `refs/heads/${branch}`)).toBe(tip);
+  });
+
   it("removes a clean no-change worktree and its empty task branch", async () => {
     const f = await fixture();
     const prepared = await prepareAppTaskWorkspace({
