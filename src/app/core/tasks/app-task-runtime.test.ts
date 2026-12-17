@@ -76,6 +76,7 @@ import {
   completeAppTask,
   deferAppTask,
   failAppTaskAttempt,
+  retryFailedAppTask,
   observeAppTaskIntent,
   readAppTaskAdmissionOutcome,
   readAppTaskIntent,
@@ -5415,6 +5416,8 @@ describe("canonical App task runtime", () => {
   });
 
   it.each([
+    ...["may", "alex"].map(detached => ({ name: `${detached} detached retry`, detached,
+      agent: true, git: true, branch: "main", expectedBase: "main" })),
     { name: "executor uses App branch", git: true, branch: "main", expectedBase: "main" },
     { name: "executor defaults to dev", git: true, expectedBase: "dev" },
     { name: "local executor needs no worktree", git: false },
@@ -5560,7 +5563,7 @@ describe("canonical App task runtime", () => {
     };
     await installAppTaskRuntimes(runtimeOptions);
     const config = loadedTaskConfig(f);
-    const taskId = "work/workspace-admission";
+    const taskId = `work/${scenario.detached ?? "workspace-admission"}`;
     observeAppTaskIntent(config, {
       appAgent: "sample-owner",
       intent: {
@@ -5573,13 +5576,31 @@ describe("canonical App task runtime", () => {
       },
     });
     setSystemTime(new Date());
-    const reconciliation = reconcileLoadedAppTaskOnce({
+    const reconcile = () => reconcileLoadedAppTaskOnce({
       bus,
       appId: "sample",
       taskId,
       dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" },
     });
-    await reconciliation;
+    if (scenario.detached) {
+      const { metadata } = await gitTaskWorkspaces.prepare({ repoDir: f.appDir,
+        workspaceRoot: join(f.root, "worktrees", "sample"), taskId, generation: 1, baseBranch: "main" });
+      const git = (...args: string[]) => promisify(execFile)("git", ["-C", metadata.path, ...args], { timeout: 10_000 });
+      await git("switch", "--detach");
+      await git("branch", "-d", metadata.branch);
+      await reconcile();
+      const failed = config.resourceStore.readTask(taskId)!;
+      expect(executorCwd).toBeUndefined();
+      expect(failed.status.summary).toContain(metadata.branch);
+      expect(failed.status).toMatchObject({ phase: "attention", retryExhausted: { failures: 1 } });
+      expect(failed.status.executionRetryAt).toBeUndefined();
+      await reconcile();
+      expect(Object.keys(readTaskSnapshot(config).attempts ?? {})).toHaveLength(1);
+      await git("branch", metadata.branch);
+      retryFailedAppTask(config, { appId: "sample", taskId, expectedGeneration: failed.metadata.generation,
+        expectedResourceVersion: failed.metadata.resourceVersion });
+    }
+    await reconcile();
     const tree = readTaskSnapshot(config);
     if (scenario.preparationFails) {
       expect(tree.resources?.[taskId]?.status).toMatchObject({

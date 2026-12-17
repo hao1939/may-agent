@@ -253,7 +253,7 @@ describe("project task workspace", () => {
         else if (failure === "fetch") {
           mkdirSync(dirname(lock), { recursive: true });
           writeFileSync(lock, "another fetch\n");
-        } else if (retained) await git(prepared.metadata.path, "checkout", "--detach");
+        } else if (retained) await git(prepared.metadata.path, "switch", "-c", "unexpected");
         else mkdirSync(prepared.metadata.path);
 
         await expect(prepareAppTaskWorkspace({ ...input, previous: prepared.metadata })).rejects.toThrow();
@@ -390,43 +390,54 @@ describe("project task workspace", () => {
     );
   });
 
+  it.each(["same", "ahead", "diverged", "occupied"])("preserves detached work (%s)", async (state) => {
+    const f = await fixture();
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "lineage", generation: 1, baseBranch: "dev" };
+    const { metadata } = await prepareAppTaskWorkspace(input);
+    const { path, branch } = metadata;
+    await git(path, "switch", "--detach");
+    if (state !== "same") await git(path, "commit", "--allow-empty", "-m", "detached progress");
+    if (state === "diverged") {
+      await git(f.repo, "commit", "--allow-empty", "-m", "independent progress");
+      await git(f.repo, "branch", "-f", branch, "HEAD");
+    }
+    const other = join(f.root, "other");
+    if (state === "occupied") await git(f.repo, "worktree", "add", other, branch);
+    const tip = await git(path, "rev-parse", branch);
+    const head = await git(path, "rev-parse", "HEAD");
+    writeFileSync(join(path, "README.md"), "staged");
+    await git(path, "add", "README.md");
+    writeFileSync(join(path, "README.md"), "unstaged");
+    writeFileSync(join(path, "new"), "untracked");
+    const prepare = () => prepareAppTaskWorkspace({ ...input, previous: metadata });
+    if (state === "diverged" || state === "occupied") {
+      await expect(prepare()).rejects.toThrow(state === "occupied" ? other : tip);
+      expect(await git(path, "branch", "--show-current")).toBe("");
+      expect(await git(path, "rev-parse", branch)).toBe(tip);
+    } else {
+      expect((await prepare()).metadata.headCommit).toBe(head);
+      expect(await git(path, "branch", "--show-current")).toBe(branch);
+      expect(await git(path, "rev-parse", branch)).toBe(head);
+      expect((await prepare()).metadata.headCommit).toBe(head);
+    }
+    expect(await git(path, "rev-parse", "HEAD")).toBe(head);
+    expect(await git(path, "show", ":README.md")).toBe("staged");
+    expect(readFileSync(join(path, "README.md"), "utf8")).toBe("unstaged");
+    expect(readFileSync(join(path, "new"), "utf8")).toBe("untracked");
+  });
+
   it("returns an interrupted rebase on the exact task branch to the same task", async () => {
     const f = await fixture();
-    const prepared = await prepareAppTaskWorkspace({
-      repoDir: f.repo,
-      workspaceRoot: f.worktrees,
-      taskId: "interrupted-rebase",
-      generation: 1,
-      baseBranch: "dev",
-      refreshRemote: false,
-    });
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "interrupted-rebase", generation: 1, baseBranch: "dev" };
+    const prepared = await prepareAppTaskWorkspace(input);
     await git(prepared.metadata.path, "checkout", "--detach");
-
-    await expect(
-      prepareAppTaskWorkspace({
-        repoDir: f.repo,
-        workspaceRoot: f.worktrees,
-        taskId: "interrupted-rebase",
-        generation: 1,
-        baseBranch: "dev",
-        refreshRemote: false,
-        previous: prepared.metadata,
-      }),
-    ).rejects.toThrow("registered to detached HEAD");
-
     const rebaseDir = await git(prepared.metadata.path, "rev-parse", "--git-path", "rebase-merge");
     mkdirSync(rebaseDir, { recursive: true });
+    writeFileSync(join(rebaseDir, "head-name"), "refs/heads/other\n");
+    await expect(prepareAppTaskWorkspace(input)).rejects.toThrow("refs/heads/other");
     writeFileSync(join(rebaseDir, "head-name"), `refs/heads/${prepared.metadata.branch}\n`);
-
-    const recovered = await prepareAppTaskWorkspace({
-      repoDir: f.repo,
-      workspaceRoot: f.worktrees,
-      taskId: "interrupted-rebase",
-      generation: 1,
-      baseBranch: "dev",
-      refreshRemote: false,
-      previous: prepared.metadata,
-    });
+    const recovered = await prepareAppTaskWorkspace({ ...input, previous: prepared.metadata });
+    expect(await git(prepared.metadata.path, "branch", "--show-current")).toBe("");
     expect(recovered.metadata).toMatchObject({
       path: prepared.metadata.path,
       branch: prepared.metadata.branch,

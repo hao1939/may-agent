@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import type { AppTaskWorkspace } from "../../core/tasks/app-task-state.js";
-import { TaskWorkspaceDeferredError } from "../../core/tasks/workspace.js";
+import { TaskWorkspaceDeferredError, UnsafeTaskWorkspaceError } from "../../core/tasks/workspace.js";
 import type {
   TaskWorkspaces, PreparedTaskWorkspace, FinalizedTaskWorkspace, InspectedTaskWorkspace,
   TaskWorkspaceInput, TaskWorkspaceAdmission,
@@ -265,14 +265,30 @@ async function headAt(path: string): Promise<string> {
   return (await git(path, ["rev-parse", "HEAD"])).stdout;
 }
 
-async function interruptedOperationBranch(path: string): Promise<string | undefined> {
-  for (const marker of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
-    const markerPath = resolve(path, (await git(path, ["rev-parse", "--git-path", marker])).stdout);
-    if (!existsSync(markerPath)) continue;
-    const branch = (await readFile(markerPath, "utf8")).trim();
-    if (branch) return branch;
+async function recoverDetached(path: string, branch: string, head: string, branchExists: boolean,
+  unsafe: (state: string) => never): Promise<void> {
+  const ref = `refs/heads/${branch}`;
+  const dir = (await git(path, ["rev-parse", "--absolute-git-dir"])).stdout;
+  for (const marker of ["rebase-merge", "rebase-apply"]) {
+    if (!existsSync(join(dir, marker))) continue;
+    const owner = (await readOptional(join(dir, marker, "head-name")))?.trim();
+    if (owner === ref) return; // The executor owns continuation of its interrupted rebase.
+    unsafe(`detached HEAD ${head} during ${marker} for ${owner || "unknown branch"}`);
   }
-  return undefined;
+  for (const marker of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "sequencer"]) {
+    if (existsSync(join(dir, marker))) unsafe(`detached HEAD ${head} during ${marker}`);
+  }
+  if (!branchExists) unsafe(`detached HEAD ${head}, local branch missing`);
+  if ((await git(path, ["ls-files", "--unmerged"])).stdout) unsafe(`detached HEAD ${head}, unresolved index`);
+  const tip = (await git(path, ["rev-parse", "--verify", ref])).stdout;
+  if (tip !== head) {
+    const ancestry = await git(path, ["merge-base", "--is-ancestor", tip, head], true);
+    if (ancestry.status === 1) unsafe(`detached HEAD ${head} cannot fast-forward ${tip}`);
+    if (ancestry.status) throw new Error(ancestry.stderr);
+    // Compare-and-swap only the branch. Never check out a different tree over local work.
+    await git(path, ["update-ref", "--no-deref", ref, head, tip]);
+  }
+  await git(path, ["symbolic-ref", "HEAD", ref]);
 }
 
 async function isIntegrated(repoDir: string, metadata: AppTaskWorkspace): Promise<boolean> {
@@ -379,22 +395,26 @@ export async function prepareAppTaskWorkspace(
       const branchRef = `refs/heads/${branch}`;
       const branchExists = await refExists(repoDir, branchRef);
       const remoteTaskBranchExists = remoteTaskRef !== undefined && (await refExists(repoDir, remoteTaskRef));
+      const unsafe = (state: string): never => {
+        throw new UnsafeTaskWorkspaceError(
+          `Task workspace ${path}: ${state}; expected ${branch}. Preserve local work, resolve any operation or history conflict and restore exclusive branch ownership here before retrying.`,
+        );
+      };
       const branchRegistration = entries.find((entry) => entry.branch === branchRef && entry.path !== path);
-      if (branchRegistration) {
-        throw new Error(`Task branch ${branch} is already checked out at ${branchRegistration.path}`);
-      }
-
+      if (branchRegistration) unsafe(`branch already checked out at ${branchRegistration.path}`);
       if (registered) {
-        const interruptedBranch = registered.branch ? undefined : await interruptedOperationBranch(path);
-        if (registered.branch !== branchRef && interruptedBranch !== branchRef) {
-          throw new Error(
-            `Task workspace ${path} is registered to ${registered.branch ?? "detached HEAD"}, expected ${branch}`,
-          );
+        if (entries.filter(entry => entry.path === path).length !== 1) unsafe("duplicate worktree registrations");
+        if (registered.branch && registered.branch !== branchRef) unsafe(`registered to ${registered.branch}`);
+        if (!registered.branch) {
+          const common = (await git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
+          if (common !== (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout ||
+              (await git(path, ["rev-parse", "--show-toplevel"])).stdout !== path ||
+              (await git(path, ["symbolic-ref", "-q", "HEAD"], true)).status !== 1 ||
+              registered.head !== await headAt(path)) unsafe("detached registration does not match checkout");
+          await recoverDetached(path, branch, registered.head!, branchExists, unsafe);
         }
       } else {
-        if (existsSync(path)) {
-          throw new Error(`Task workspace path exists but is not a registered Git worktree: ${path}`);
-        }
+        if (existsSync(path)) unsafe("path exists but is not a registered Git worktree");
         const checkoutCommit = branchExists
           ? (await git(repoDir, ["rev-parse", branchRef])).stdout
           : remoteTaskBranchExists ? (await git(repoDir, ["rev-parse", remoteTaskRef!])).stdout : currentBaseCommit;
