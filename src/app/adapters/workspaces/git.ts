@@ -418,7 +418,9 @@ export async function prepareAppTaskWorkspace(
           if (!entry.head || (await readFile(join(dir, "HEAD"), "utf8")).trim() !== entry.head)
             unsafe(`cannot verify detached worktree at ${entry.path}`);
           for (const marker of rebaseMarkers) {
-            if ((await readOptional(join(dir, marker, "head-name")))?.trim() === branchRef)
+            const owner = (await readOptional(join(dir, marker, "head-name")))?.trim();
+            if (!owner && existsSync(join(dir, marker))) unsafe(`unknown ${marker} ownership at ${entry.path}`);
+            if (owner === branchRef)
               unsafe(`branch reserved by ${marker} at ${entry.path}`);
           }
           const updates = await readOptional(join(dir, "rebase-merge", "update-refs"));

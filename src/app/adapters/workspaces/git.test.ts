@@ -442,6 +442,24 @@ describe("project task workspace", () => {
     expect(readFileSync(join(path, "new"), "utf8")).toBe("untracked");
   });
 
+  for (const marker of ["rebase-merge", "rebase-apply"]) {
+    it.each(["missing", "blank"])(`rejects a detached sibling with ${marker} and %s head-name`, async state => {
+      const f = await fixture();
+      const other = join(f.root, "other");
+      await git(f.repo, "worktree", "add", "--detach", other);
+      const operation = join(await git(other, "rev-parse", "--absolute-git-dir"), marker);
+      mkdirSync(operation);
+      if (state === "blank") writeFileSync(join(operation, "head-name"), "  \n");
+      const before = await git(f.repo, "worktree", "list", "--porcelain");
+      const preparation = prepareAppTaskWorkspace({
+        repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "unknown", generation: 1, baseBranch: "dev",
+      });
+      await expect(preparation).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
+      await expect(preparation).rejects.toThrow(`unknown ${marker} ownership at ${other}`);
+      expect(await git(f.repo, "worktree", "list", "--porcelain")).toBe(before);
+    });
+  }
+
   it("allows unrelated preparation with a locked offline detached sibling", async () => {
     const f = await fixture();
     const other = join(f.root, "other");
