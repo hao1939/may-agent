@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, statfs } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, statfs } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
@@ -243,6 +243,26 @@ async function worktreeEntries(repoDir: string): Promise<Array<{ path: string; b
   });
 }
 
+// Git lists the main checkout first. Linked worktree IDs need not match
+// directory names; use Git's retained backlink even when a volume is offline.
+async function administrationDirs(repoDir: string, main: string): Promise<Map<string, string>> {
+  const common = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
+  const dirs = new Map([[main, common]]);
+  const root = join(common, "worktrees");
+  const ids = await readdir(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  for (const id of ids) {
+    const dir = join(root, id);
+    const backlink = (await readFile(join(dir, "gitdir"), "utf8")).trimEnd();
+    const path = dirname(resolve(dir, backlink));
+    if (basename(backlink) !== ".git" || dirs.has(path)) throw new Error(`Invalid or duplicate registration: ${dir}`);
+    dirs.set(path, dir);
+  }
+  return dirs;
+}
+
 async function refExists(repoDir: string, ref: string): Promise<boolean> {
   return (await git(repoDir, ["show-ref", "--verify", "--quiet", ref], true)).status === 0;
 }
@@ -375,13 +395,8 @@ export async function prepareAppTaskWorkspace(
             : "HEAD");
       const currentBaseCommit = (await git(repoDir, ["rev-parse", baseRef])).stdout;
 
-      let entries = await worktreeEntries(repoDir);
-      let registered = entries.find((entry) => entry.path === path);
-      if (registered && !existsSync(path)) {
-        await git(repoDir, ["worktree", "prune"]);
-        entries = await worktreeEntries(repoDir);
-        registered = entries.find((entry) => entry.path === path);
-      }
+      const entries = await worktreeEntries(repoDir);
+      const registered = entries.find((entry) => entry.path === path);
 
       const branchRef = `refs/heads/${branch}`;
       const branchExists = await refExists(repoDir, branchRef);
@@ -391,17 +406,16 @@ export async function prepareAppTaskWorkspace(
           `Task workspace ${path}: ${state}; expected ${branch}. Preserve local work, resolve any operation or history conflict and restore exclusive branch ownership here before retrying.`,
         );
       };
+      let dirs: Map<string, string> | undefined;
       for (const entry of entries) {
         if (entry.path === path) continue;
         if (entry.branch === branchRef) unsafe(`branch already checked out at ${entry.path}`);
         // Porcelain reports a detached HEAD while Git still reserves the operation's branch.
         if (entry.branch) continue;
         try {
-          // A locked worktree on an unavailable volume can still hold reservations.
-          const dir = (await git(entry.path, ["rev-parse", "--absolute-git-dir"])).stdout;
-          const common = (await git(entry.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
-          if (common !== (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout ||
-              (await git(entry.path, ["rev-parse", "--show-toplevel"])).stdout !== entry.path)
+          dirs ??= await administrationDirs(repoDir, entries[0]!.path);
+          const dir = dirs.get(entry.path) ?? unsafe(`missing administration directory for ${entry.path}`);
+          if (!entry.head || (await readFile(join(dir, "HEAD"), "utf8")).trim() !== entry.head)
             unsafe(`cannot verify detached worktree at ${entry.path}`);
           for (const marker of rebaseMarkers) {
             if ((await readOptional(join(dir, marker, "head-name")))?.trim() === branchRef)
@@ -419,11 +433,14 @@ export async function prepareAppTaskWorkspace(
       if (registered) {
         if (entries.filter(entry => entry.path === path).length !== 1) unsafe("duplicate worktree registrations");
         if (registered.branch && registered.branch !== branchRef) unsafe(`registered to ${registered.branch}`);
+        // Never prune a missing target: its retained registration may be the
+        // only evidence of an offline checkout or an interrupted operation.
+        const probe = await git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"], true);
+        const common = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
+        if (probe.status !== 0 || probe.stdout !== `${common}\n${path}`)
+          unsafe("registered checkout unavailable or mismatched");
         if (!registered.branch) {
-          const common = (await git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
-          if (common !== (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout ||
-              (await git(path, ["rev-parse", "--show-toplevel"])).stdout !== path ||
-              (await git(path, ["symbolic-ref", "-q", "HEAD"], true)).status !== 1 ||
+          if ((await git(path, ["symbolic-ref", "-q", "HEAD"], true)).status !== 1 ||
               registered.head !== await headAt(path)) unsafe("detached registration does not match checkout");
           await checkDetached(path, branch, registered.head!, unsafe);
         }

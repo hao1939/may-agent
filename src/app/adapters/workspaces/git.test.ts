@@ -442,6 +442,35 @@ describe("project task workspace", () => {
     expect(readFileSync(join(path, "new"), "utf8")).toBe("untracked");
   });
 
+  it("allows unrelated preparation with a locked offline detached sibling", async () => {
+    const f = await fixture();
+    const other = join(f.root, "other");
+    await git(f.repo, "worktree", "add", "--detach", other);
+    const dir = await git(other, "rev-parse", "--absolute-git-dir");
+    await git(f.repo, "worktree", "lock", other);
+    renameSync(other, join(f.root, "offline"));
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "independent", generation: 1, baseBranch: "dev" };
+    const { metadata } = await prepareAppTaskWorkspace(input);
+    expect(await git(metadata.path, "branch", "--show-current")).toBe(metadata.branch);
+    expect(existsSync(join(dir, "locked"))).toBe(true);
+    // A marker that cannot be read is not evidence of an idle worktree.
+    mkdirSync(join(dir, "BISECT_START"));
+    await expect(prepareAppTaskWorkspace({ ...input, previous: metadata })).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
+  });
+
+  it.each(["attached", "detached"])("preserves an offline locked target (%s)", async state => {
+    const f = await fixture();
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "offline", generation: 1, baseBranch: "dev" };
+    const { metadata } = await prepareAppTaskWorkspace(input);
+    if (state === "detached") await git(metadata.path, "switch", "--detach");
+    await git(f.repo, "worktree", "lock", metadata.path);
+    renameSync(metadata.path, join(f.root, "offline"));
+    const before = await git(f.repo, "worktree", "list", "--porcelain");
+    await expect(prepareAppTaskWorkspace({ ...input, previous: metadata })).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
+    expect(await git(f.repo, "worktree", "list", "--porcelain")).toBe(before);
+    expect(existsSync(metadata.path)).toBe(false);
+  });
+
   it.each(["unavailable", "update-refs"])("blocks a sibling reservation (%s)", async operation => {
     const f = await fixture();
     const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "reserved", generation: 1, baseBranch: "dev" };
@@ -470,6 +499,7 @@ describe("project task workspace", () => {
     const preparation = prepareAppTaskWorkspace({ ...input, previous: metadata });
     await expect(preparation).rejects.toBeInstanceOf(UnsafeTaskWorkspaceError);
     await expect(preparation).rejects.toThrow(other);
+    await expect(preparation).rejects.toThrow(operation === "unavailable" ? "reserved by bisect" : "reserved by rebase --update-refs");
     expect(await git(f.repo, "show-ref")).toBe(before);
     expect(await git(path, "branch", "--show-current")).toBe("");
   });
