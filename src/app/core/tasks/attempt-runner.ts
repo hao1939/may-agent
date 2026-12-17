@@ -76,7 +76,7 @@ import {
 } from "./task-communication.js";
 import { isTrustedTaskCoordination } from "./task-coordination.js";
 import type { PreparedTaskWorkspace, TaskWorkspaceAdmission, TaskWorkspaceInput } from "./workspace.js";
-import { TaskWorkspaceDeferredError } from "./workspace.js";
+import { TaskWorkspaceDeferredError, UnsafeTaskWorkspaceError } from "./workspace.js";
 
 export type AppTaskTiming = {
   dispatch: AppTaskDispatch;
@@ -364,7 +364,8 @@ async function runClaimedTask(
               actions: [],
             },
             runId: null,
-            workspacePreparationFailed: true,
+            workspacePreparationFailed: (error instanceof AggregateError ? error.errors[0] : error) instanceof UnsafeTaskWorkspaceError
+              ? "UnsafeTaskWorkspace" : "WorkspacePreparationFailed",
           });
         }
       }
@@ -811,7 +812,7 @@ async function runClaimedTask(
                 : run.executionFailed
                   ? "HandlerExecutionFailed"
                   : run.workspacePreparationFailed
-                    ? "WorkspacePreparationFailed"
+                    ? run.workspacePreparationFailed
                     : run.workspaceFinalizationFailed
                       ? "WorkspaceFinalizationFailed"
                       : "handler-blocked",

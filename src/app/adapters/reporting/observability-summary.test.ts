@@ -1574,8 +1574,11 @@ describe("top-down Host vs. Apps observability summary", () => {
           failureReason: "WorkspaceFinalizationFailed",
         }),
       );
-      // 1 clean settled + 3 Host failures (HandlerResultSettlementFailed + running-without-current-attempt-requeued + WorkspaceFinalizationFailed) = sampleSize 4, value 0.25!
-      expect(boundaryDb.prepare(settlementSql).get()).toMatchObject({ value: 0.25, sampleSize: 4 });
+      ins.run("alex", "att-unsafe", "t-unsafe", "failed", liveNow - 20_000, JSON.stringify({
+        finishedAt: new Date(liveNow - 10_000).toISOString(), failureReason: "UnsafeTaskWorkspace",
+      }));
+      // One clean settlement and four Host failures; the App sample below stays unchanged.
+      expect(boundaryDb.prepare(settlementSql).get()).toMatchObject({ value: 0.2, sampleSize: 5 });
       const repairedSummary = readObservabilitySummary(boundaryDb, {
         query: { start: liveNow - 86_400_000, end: liveNow, appId: null },
         projectsRoot: join(root, "projects"),
@@ -1587,7 +1590,7 @@ describe("top-down Host vs. Apps observability summary", () => {
         ],
         now: liveNow,
       });
-      expect(repairedSummary.host.trends.settlementIntegrity).toMatchObject({ current: 0.25, sampleSize: 4 });
+      expect(repairedSummary.host.trends.settlementIntegrity).toMatchObject({ current: 0.2, sampleSize: 5 });
       // App 'alex' still counts both converged accepted results (att-settled + att-repaired-completed = 2)!
       expect(repairedSummary.apps.find((a) => a.appId === "alex")?.outcomes.convergedMilestonesWindow).toBe(2);
 
