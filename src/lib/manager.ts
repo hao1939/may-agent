@@ -105,6 +105,8 @@ export interface RunOptions {
   /** Current fenced App Task attempt exposed only to scoped Task tools. */
   taskBinding?: TaskBinding;
   taskContext?: TaskExecutionContext;
+  /** Invocation-local rendering; helpers inherit the Task context, not this provider. */
+  taskDecisionContext?: () => Promise<AgentMessage>;
   /** Immutable non-Task callable definitions captured for this execution tree. */
   agentDefinitions?: ReadonlyMap<string, SubagentDefinition>;
   /** Internal identity for one prepared callable catalog, including loaded workflows. */
@@ -153,6 +155,7 @@ export type CallAgentOptions = Pick<
   | "projectId"
   | "taskBinding"
   | "taskContext"
+  | "taskDecisionContext"
   | "agentDefinitions"
   | "callableCatalogScope"
   | "contextPrompt"
@@ -447,7 +450,7 @@ export class SubagentManager {
         projectRoot: this._projectRoot,
         sessionId,
         task,
-        source: opts?.source,
+        taskDecisionContext: opts?.taskDecisionContext,
         taskContext: opts?.taskContext,
         contextPrompt: opts?.contextPrompt,
         skill: opts?.skill,
@@ -813,6 +816,7 @@ export class SubagentManager {
       projectId: opts?.projectId,
       taskBinding: opts?.taskBinding,
       taskContext: opts?.taskContext,
+      taskDecisionContext: opts?.taskDecisionContext,
       agentDefinitions: opts?.agentDefinitions,
       callableCatalogScope: opts?.callableCatalogScope,
       recoveryOwner: opts?.recoveryOwner,

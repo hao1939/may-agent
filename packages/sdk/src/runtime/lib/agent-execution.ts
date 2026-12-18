@@ -1292,7 +1292,7 @@ export type AgentPreparationOptions = {
   projectRoot: string;
   sessionId: string;
   task: string;
-  /** Optional environment rendering; explicit context preparation still receives the original task. */
+  /** Default rendering when no preparer is supplied or it returns the original task unchanged. */
   contextPrompt?: string;
   /** Source tree represented by executionRoot; null explicitly disables source mapping. */
   sourceRoot?: string | null;
@@ -1744,9 +1744,10 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
   if (skillName && !task) throw new Error(`Skill "${skillName}" requires a task`);
   // Preparation changes model context only. Keep the accepted task for receipts,
   // and apply skill instructions afterwards so an adapter cannot discard them.
-  const contextTask: unknown = options.definition.contextPreparation
+  const rendered: unknown = options.definition.contextPreparation
     ? options.definition.contextPreparation({ task })
-    : (options.contextPrompt ?? task);
+    : task;
+  const contextTask = rendered === task ? (options.contextPrompt ?? task) : rendered;
   if (typeof contextTask !== "string" || (task.trim() && !contextTask.trim())) {
     // Reject async adapters under the synchronous contract, but consume their
     // rejection so it cannot escape the caller's ordinary failure handling.

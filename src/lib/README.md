@@ -206,11 +206,11 @@ their contract before changing an entry path.
 | `agent-execution.ts` | Execution preparation | Combine the call instruction, explicit context preparation, skills and tools |
 | `task-decision-context.ts` | Before each model call, after compaction | Refresh current Task facts and append a disposable brief with links to larger detail |
 
-The managed entry string is a session receipt, not a second reconciliation
-prompt. Default preparation uses the call instruction. An explicit preparer
-receives the original assignment; returning it unchanged selects that same
-default. A distinct rendering is preserved. Helper calls retain their own
-assignment. Workflows and native CLI packets keep their existing contracts.
+The managed adapter supplies the owner's decision provider alongside its
+invocation tools. Helpers inherit scoped Task facts, not that provider or its
+reader. The session source is telemetry, not a rendering policy. The SDK uses
+the caller's default prompt when a preparer returns the original assignment
+unchanged, and preserves a distinct rendering. Neither replaces the receipt.
 
 The decision brief supplies claimed and continuing events separately from
 unclaimed input, plus waits, children, the installed App catalog and prior
@@ -218,9 +218,9 @@ attempt evidence. Its existing content-addressed detail replaces the temporary
 input spill file. If the owner lacks a file reader or the snapshot write fails,
 inline the claimed batch up to 8 KiB. For larger batches the owner receives
 `read_assigned_input` even if the detail write fails. It reads only the fixed
-claim in bounded pages, not pending events, other Tasks or arbitrary files.
-It is not inherited by helpers. Report missing evidence rather than assuming
-coverage.
+claim in bounded pages, including events without input keys. `task_inspect`
+can retrieve individual admissions but not that entire batch. The brief uses
+the reader bound at entry rather than measuring the claim again on every turn.
 
 A refresh failure keeps the last successful read, or the attempt-start snapshot,
 with its scope and failure visible. A generation mismatch does not substitute new
