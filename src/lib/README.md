@@ -39,6 +39,13 @@ cover the assignment, effective tools, real reads and corrective finish feedback
 Provider replies in these fixtures are scripted. They verify execution contracts;
 unscripted model judgment and installed App activation need separate evidence.
 
+At direct Task workflow entry, `input.prompt` is a short invocation instruction
+plus resolved output paths when declared, not a serialized Task. Use `ctx.task`
+for the assignment, `ctx.input.data` for procedure arguments, `ctx.workspace`
+for roots and `ctx.reconciliation` for claimed and continuing events, children,
+waits and previous attempts. Migrate workflows that consume the former narrative
+before upgrading. Standalone and nested calls retain their caller's prompt.
+
 A Task binding supplies identity, fencing and background to bounded helpers.
 Only the owning Task invocation receives its reconciliation tool from the
 managed-agent adapter. A helper's generic `finish` returns its contribution to
