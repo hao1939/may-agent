@@ -202,9 +202,25 @@ their contract before changing an entry path.
 | Source | When read | Purpose |
 | --- | --- | --- |
 | `app/adapters/executors/task-context.ts` | Attempt starts | Bind the exact Task/attempt and its scoped capabilities; keep the supplied assignment, events, waits and related work |
-| `task-workspace-context.ts` | Once per attempt | Write `TASK.md`, the supplied snapshot and capability catalog as discovery links |
-| `agent-execution.ts` | Execution preparation | Combine identity, explicit context preparation, skills and tools; preserve the original assignment for evidence |
+| `task-decision-context.ts` | Managed owner entry | Record the original assignment, binding and input keys for session evidence and explicit context preparation |
+| `agent-execution.ts` | Execution preparation | Combine the call instruction, explicit context preparation, skills and tools |
 | `task-decision-context.ts` | Before each model call, after compaction | Refresh current Task facts and append a disposable brief with links to larger detail |
+
+The managed entry string is a session receipt, not a second reconciliation
+prompt. Default preparation uses the call instruction. An explicit preparer
+receives the original assignment; returning it unchanged selects that same
+default. A distinct rendering is preserved. Helper calls retain their own
+assignment. Workflows and native CLI packets keep their existing contracts.
+
+The decision brief supplies claimed and continuing events separately from
+unclaimed input, plus waits, children, the installed App catalog and prior
+attempt evidence. Its existing content-addressed detail replaces the temporary
+input spill file. If the owner lacks a file reader or the snapshot write fails,
+inline the claimed batch up to 8 KiB. For larger batches the owner receives
+`read_assigned_input` even if the detail write fails. It reads only the fixed
+claim in bounded pages, not pending events, other Tasks or arbitrary files.
+It is not inherited by helpers. Report missing evidence rather than assuming
+coverage.
 
 A refresh failure keeps the last successful read, or the attempt-start snapshot,
 with its scope and failure visible. A generation mismatch does not substitute new

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { defineApp } from "@may-agent/sdk/app";
 import { createAgentRun } from "@may-agent/sdk/runtime";
@@ -521,7 +521,16 @@ test.each(["event", "continued-input"])("generic agent execution carries %s fact
             const valid = await terminal.execute(`valid-${name}`, report(validReport));
             expect(valid.terminate).toBe(true);
           }
-          prompt = text;
+          const agent = createAgentRun({
+            ...prepared.runner,
+            streamFn: (_model, context) => {
+              prompt = JSON.stringify(context.messages);
+              const stream = createAssistantMessageEventStream();
+              stream.push({ type: "done", reason: "stop", message: usageReply() });
+              return stream;
+            },
+          });
+          await agent.prompt(prepared.prompt);
           return {
             status: "done",
             sessionId: "fixture",
@@ -623,23 +632,144 @@ test("flags modelRateLimited only for LLM AssistantMessage.errorMessage rate-lim
   }
 });
 
-test("Host intent translation maps continue/wait/done, forwards actions/report, caps auto inputKeys at 64, and spills+cleans oversized input only when agent can read", async () => {
+test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "detail-failure", "large-detail-failure"])(
+  "managed %s keeps one decision view and recoverable assigned input on each model call",
+  async mode => {
+    const root = mkdtempSync(join(tmpdir(), "managed-brief-"));
+    try {
+      const task = {
+        id: "review", generation: 1, resourceVersion: 7, agent: "worker", status: "running",
+        outcome: "Review the candidate", acceptance: ["Check exact revision"], input: { target: "candidate-42" },
+      };
+      const large = mode.startsWith("large-");
+      const body = (large ? "x🧪".repeat(25_000) : "x".repeat(4500)) + "required-tail";
+      const noReader = mode === "no-reader" || mode === "large-backlog";
+      const controller = new AbortController();
+      const events = {
+        inputs: [{ id: "one", key: "task:one" }], truncated: false,
+        items: [{ eventId: 1, event: { type: "app.task.requested", data: { request: { id: "one", input: { kind: "message", data: { body } } } } } }],
+        continuedInputs: [{ eventId: 2, event: { type: "app.task.requested", data: { message: "Still owed" } } }],
+      };
+      const calls: string[] = [];
+      const runner = createTaskAgentRunner({ manager: {
+        callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
+          if (!options.taskContext) throw Error("Missing Task context");
+          const detailRoot = join(root, "details");
+          if (mode.endsWith("detail-failure")) writeFileSync(detailRoot, "not a directory");
+          options.taskContext.detailRoot = detailRoot;
+          const prepared = prepareAgentExecution({
+            ...options, task: text, projectRoot: root, sessionId: "brief",
+            definition: {
+              name: "worker", description: "fixture", domain: "test", model: fakeModel(),
+              tools: noReader ? [] : [{
+                name: "read", label: "read", description: "read", parameters: Type.Object({}),
+                execute: async () => ({ content: [], details: undefined }),
+              }],
+              ...(mode === "custom" || mode === "passthrough" ? {
+                contextPreparation: ({ task }) => mode === "custom" ? "Use the review checklist" : task,
+              } : {}),
+            },
+          });
+          expect(JSON.parse(prepared.task)).toMatchObject({
+            outcome: task.outcome, acceptance: task.acceptance, input: task.input, inputKeys: ["task:one"],
+          });
+          expect(prepared.task).not.toContain("prior-decision");
+          if (mode === "custom") expect(prepared.prompt).toBe("Use the review checklist");
+          const agent = createAgentRun({
+            ...prepared.runner,
+            streamFn: (_model, context) => {
+              const request = JSON.stringify(context.messages);
+              for (const marker of [task.outcome, task.acceptance[0], "candidate-42", "prior-decision", "wait-for-review", "other-app"]) {
+                expect(request.split(marker)).toHaveLength(2);
+              }
+              const content = context.messages.at(-1)?.content;
+              const block = Array.isArray(content) && content.find(item => item.type === "text");
+              if (!block || block.type !== "text") throw Error("Missing model-facing brief");
+              calls.push(block.text);
+              const stream = createAssistantMessageEventStream();
+              stream.push({ type: "done", reason: "stop", message: usageReply() });
+              return stream;
+            },
+          });
+          await agent.prompt(prepared.prompt);
+          await agent.prompt("Refresh");
+          const reader = prepared.tools.find(tool => tool.name === "read_assigned_input");
+          if (large) {
+            if (!reader) throw Error("Assigned input reader not available");
+            expect(calls[0]).toContain(reader.name);
+            const pages: string[] = [];
+            for (let page = 1; page <= 100; page++) {
+              const result = await reader.execute(`page-${page}`, { page });
+              const block = result.content[0];
+              if (block.type !== "text") throw Error("Expected assigned input text");
+              expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(8192);
+              pages.push(block.text);
+              if (page === result.details.pages) break;
+            }
+            expect(JSON.parse(pages.join(""))).toEqual(events);
+            await expect(reader.execute("overflow", { page: pages.length + 1 })).rejects.toThrow();
+            controller.abort();
+            await expect(reader.execute("cancelled", { page: 1 })).rejects.toThrow();
+          } else {
+            expect(reader).toBeUndefined();
+          }
+          return { status: "done", sessionId: "brief", structuredResult: { state: "converged", summary: "ok", facts: [] } };
+        },
+      } as unknown as SubagentManager });
+      await runner.execute({
+        descriptor: { id: "sample", app: {} },
+        attempt: {
+          task, signal: controller.signal, attemptId: "att-1", resourceVersion: 7, role: { agent: "worker", instructions: "Review" },
+          read: { tasks: { get: async () => {
+            if (calls.length) throw Error("read unavailable");
+            return { ...task, resourceVersion: 8, summary: "latest observation",
+              pendingEvents: { items: [{ eventId: 3, event: { type: "pending", data: { message: "Not claimed" } } }] } };
+          } } },
+          events,
+          children: { live: [], completed: [] }, waits: { open: [], note: "wait-for-review" },
+          previousAttempt: { generation: 1, attemptId: "old", state: "completed",
+            acceptedResult: { state: "waiting", summary: "prior-decision", facts: [] } },
+        },
+        executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
+        dependencies: [{ id: "other-app", description: "Review service" }],
+      } as unknown as TaskAgentInput);
+      expect(calls).toHaveLength(2);
+      if (noReader) expect(calls[0]).toContain("No file reader");
+      if (large) expect(Buffer.byteLength(calls[0])).toBeLessThan(16_384);
+      const [first, later] = calls.map(text => JSON.parse(text.slice(text.indexOf("\n{"))));
+      expect(first.observed.refresh.available).toBe(true);
+      expect(first.observed.readAt).toBeString();
+      expect(later.observed).toMatchObject({
+        refresh: { available: false }, snapshot: "last-successful-read", readAt: first.observed.readAt, resourceVersion: 8,
+      });
+      expect(later.current.summary).toBe("latest observation");
+      for (const packet of [first, later]) {
+        if (mode === "no-reader" || mode === "detail-failure") {
+          expect(packet.events.attemptInput.items[0].event.data.request.input.data.body).toBe(body);
+        } else {
+          expect(packet.events.attemptInput.omitted).toBe(true);
+          expect(JSON.stringify(packet)).not.toContain("required-tail");
+          if (mode === "large-detail-failure") expect(packet.coverage.detailError).toBeTruthy();
+          else if (!noReader) {
+            const detail = JSON.parse(readFileSync(packet.coverage.detail, "utf8"));
+            expect(detail.events.attemptInput.items[0].event.data.request.input.data.body).toBe(body);
+          }
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test("Host intent translation maps continue/wait/done, forwards actions/report and caps auto inputKeys at 64", async () => {
   const root = mkdtempSync(join(tmpdir(), "may-task-trim-"));
   try {
-    let capturedPrompt = "";
-    let spilledDuringRun: string | null = null;
-    let spilledContentDuringRun = "";
     const fakeReadTool = { name: "read", label: "read", description: "read", parameters: Type.Object({}), execute: async () => ({ content: [], details: undefined }) };
     const runner = createTaskAgentRunner({
       manager: {
         getAgentDefinition: () => ({ name: "worker", tools: [fakeReadTool] }),
         callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
-          capturedPrompt = text;
-          const m = text.match(/"spilledTo":"([^"]+)"/);
-          if (m) {
-            spilledDuringRun = m[1];
-            spilledContentDuringRun = readFileSync(spilledDuringRun, "utf8");
-          }
           const prepared = prepareAgentExecution({
             ...options,
             task: text,
@@ -677,7 +807,6 @@ test("Host intent translation maps continue/wait/done, forwards actions/report, 
         },
       } as unknown as SubagentManager,
     });
-    const bigPayload = "x".repeat(4500);
     const input = {
       descriptor: { id: "sample", app: {} },
       attempt: {
@@ -687,7 +816,7 @@ test("Host intent translation maps continue/wait/done, forwards actions/report, 
         task: { id: "trim-task", generation: 1, outcome: "Check trim", acceptance: [] },
         role: { agent: "worker", instructions: "Check" },
         events: {
-          items: [{ id: "evt-1", type: "app.event", data: { body: bigPayload } }],
+          items: [],
           inputs: [{ inputKey: "msg-42", inputId: "in-42" }],
           truncated: false,
         },
@@ -701,29 +830,6 @@ test("Host intent translation maps continue/wait/done, forwards actions/report, 
     expect(result.handlerResult).toMatchObject({ state: "converged", summary: "All done", response: "Hi!", result: { ok: true } });
     // Omitting inputKeys in compact finish preserves omission so Host resultInputKeys() includes live-acknowledged inputs.
     expect(result.handlerResult.inputKeys).toBeUndefined();
-    expect(capturedPrompt).toContain("- alex: Owns engineering work");
-    expect(capturedPrompt).toContain("## Assigned Attempt Input (spilled to file");
-    expect(capturedPrompt).not.toContain(bigPayload);
-    expect(spilledDuringRun).not.toBeNull();
-    expect(spilledDuringRun!).toContain("att-unique-1");
-    expect(spilledContentDuringRun).toContain(bigPayload);
-    // Attempt-owned cleanup removes the spilled file after execution finishes.
-    expect(existsSync(spilledDuringRun!)).toBe(false);
-
-    // Without read/bash, oversized payloads stay inline instead of spilling.
-    let inlinePrompt = "";
-    const noReaderRunner = createTaskAgentRunner({
-      manager: {
-        getAgentDefinition: () => ({ name: "worker", tools: [] }),
-        callAgent: async (_agent: string, text: string) => {
-          inlinePrompt = text;
-          return { status: "done", sessionId: "no-reader", lastAssistantText: "ok", structuredResult: { state: "converged", summary: "ok", facts: [] }, messages: [], duration: "0s", outputDir: root };
-        },
-      } as unknown as SubagentManager,
-    });
-    await noReaderRunner.execute(input);
-    expect(inlinePrompt).toContain(bigPayload);
-    expect(inlinePrompt).not.toContain("spilled to file");
 
     // >64 inputs omit auto-generated inputKeys so canonical 64-item cap is never violated.
     const manyInputs = Array.from({ length: 70 }, (_, i) => ({ inputKey: `k-${i}`, inputId: `i-${i}` }));

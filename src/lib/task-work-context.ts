@@ -64,13 +64,15 @@ export function taskWorkContext(
   };
 }
 
-export function taskWorkGuidance(work: ReturnType<typeof taskWorkContext>): string {
+export function taskWorkGuidance(work: ReturnType<typeof taskWorkContext>, canReadDetail = true): string {
   const unclaimed = work.pendingUnclaimed.available
     ? `${work.pendingUnclaimed.newEvents} unclaimed pendingEvents`
     : "pendingEvents unavailable";
   return [
     `Assigned at start: ${work.assignedAtStart.newEvents} new events, ${work.assignedAtStart.continuingInputs} earlier unanswered inputs (${unclaimed}).`,
     "Assigned input (attemptInput) was claimed and removed from pendingEvents; an empty pendingEvents / pendingInput window NEVER means this attempt has no assigned review, correction or continuing input.",
-    "Read omitted content from content-addressed coverage.detail using its JSON-pointer references (/createdAssignments references instead use coverage.createdAssignmentsDetail); if unavailable, use a supplied scoped Task read when available or keep the missing detail as an explicit evidence boundary.",
+    canReadDetail
+      ? "Read omitted content from content-addressed coverage.detail using its JSON-pointer references (/createdAssignments references instead use coverage.createdAssignmentsDetail); if unavailable, use a supplied scoped Task read when available or keep the missing detail as an explicit evidence boundary."
+      : "No file reader. Use scoped reads for omitted evidence if available; otherwise report the gap.",
   ].join("\n");
 }
