@@ -8,7 +8,7 @@ import { taskWorkContext, taskWorkGuidance, taskWorkloadGuidance } from "./task-
 const SECTION_BYTES = 1_600;
 const INPUT_EVENT_BYTES = 1_100;
 const INPUT_CONTENT_BYTES = 700;
-const INLINE_CLAIM_BYTES = 8_192;
+export const INLINE_CLAIM_BYTES = 8_192;
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
 const pointerKey = (key: string) => key.replaceAll("~", "~0").replaceAll("/", "~1");
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -346,7 +346,8 @@ export function createTaskDecisionContext(
     const sections = previewTaskDecisionSections({ ...full, related: relatedForBrief, createdAssignments });
     // Don't expand unrelated state or a large backlog when detail is unavailable.
     const missingDetail = ownerCanReadDetail !== undefined && (!ownerCanReadDetail || !detail.path);
-    if (missingDetail && bytes(rec.events) <= INLINE_CLAIM_BYTES) {
+    const needsClaimReader = missingDetail && bytes(rec.events) > INLINE_CLAIM_BYTES;
+    if (missingDetail && !needsClaimReader) {
       sections.events = { ...record(sections.events), attemptInput: rec.events };
     }
     const packet = {
@@ -376,6 +377,7 @@ export function createTaskDecisionContext(
           text: [
             "Task decision brief (source data). Your call request defines your contribution and authority.",
             ...(!refresh.available ? ["Task refresh failed. The fallback snapshot is not current evidence."] : []),
+            ...(needsClaimReader ? ["Use read_assigned_input for the complete events.attemptInput, starting at page 1."] : []),
             ...(ownerCanReadDetail !== undefined && rec.events.communication?.length
               ? ["Use communication in finish() only to publish or update a message. Stay quiet unless a reply is owed."]
               : []),

@@ -632,7 +632,7 @@ test("flags modelRateLimited only for LLM AssistantMessage.errorMessage rate-lim
   }
 });
 
-test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "detail-failure"])(
+test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "detail-failure", "large-detail-failure"])(
   "managed %s keeps one decision view and recoverable assigned input on each model call",
   async mode => {
     const root = mkdtempSync(join(tmpdir(), "managed-brief-"));
@@ -641,14 +641,21 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
         id: "review", generation: 1, resourceVersion: 7, agent: "worker", status: "running",
         outcome: "Review the candidate", acceptance: ["Check exact revision"], input: { target: "candidate-42" },
       };
-      const body = "x".repeat(mode === "large-backlog" ? 100_000 : 4500) + "required-tail";
+      const large = mode.startsWith("large-");
+      const body = (large ? "x🧪".repeat(25_000) : "x".repeat(4500)) + "required-tail";
       const noReader = mode === "no-reader" || mode === "large-backlog";
+      const controller = new AbortController();
+      const events = {
+        inputs: [{ id: "one", key: "task:one" }], truncated: false,
+        items: [{ eventId: 1, event: { type: "app.task.requested", data: { request: { id: "one", input: { kind: "message", data: { body } } } } } }],
+        continuedInputs: [{ eventId: 2, event: { type: "app.task.requested", data: { message: "Still owed" } } }],
+      };
       const calls: string[] = [];
       const runner = createTaskAgentRunner({ manager: {
         callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
           if (!options.taskContext) throw Error("Missing Task context");
           const detailRoot = join(root, "details");
-          if (mode === "detail-failure") writeFileSync(detailRoot, "not a directory");
+          if (mode.endsWith("detail-failure")) writeFileSync(detailRoot, "not a directory");
           options.taskContext.detailRoot = detailRoot;
           const prepared = prepareAgentExecution({
             ...options, task: text, projectRoot: root, sessionId: "brief",
@@ -686,21 +693,39 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
           });
           await agent.prompt(prepared.prompt);
           await agent.prompt("Refresh");
+          const reader = prepared.tools.find(tool => tool.name === "read_assigned_input");
+          if (large) {
+            if (!reader) throw Error("Assigned input reader not available");
+            expect(calls[0]).toContain(reader.name);
+            const pages: string[] = [];
+            for (let page = 1; page <= 100; page++) {
+              const result = await reader.execute(`page-${page}`, { page });
+              const block = result.content[0];
+              if (block.type !== "text") throw Error("Expected assigned input text");
+              expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(8192);
+              pages.push(block.text);
+              if (page === result.details.pages) break;
+            }
+            expect(JSON.parse(pages.join(""))).toEqual(events);
+            await expect(reader.execute("overflow", { page: pages.length + 1 })).rejects.toThrow();
+            controller.abort();
+            await expect(reader.execute("cancelled", { page: 1 })).rejects.toThrow();
+          } else {
+            expect(reader).toBeUndefined();
+          }
           return { status: "done", sessionId: "brief", structuredResult: { state: "converged", summary: "ok", facts: [] } };
         },
       } as unknown as SubagentManager });
       await runner.execute({
         descriptor: { id: "sample", app: {} },
         attempt: {
-          task, attemptId: "att-1", resourceVersion: 7, role: { agent: "worker", instructions: "Review" },
+          task, signal: controller.signal, attemptId: "att-1", resourceVersion: 7, role: { agent: "worker", instructions: "Review" },
           read: { tasks: { get: async () => {
             if (calls.length) throw Error("read unavailable");
-            return { ...task, resourceVersion: 8, summary: "latest observation" };
+            return { ...task, resourceVersion: 8, summary: "latest observation",
+              pendingEvents: { items: [{ eventId: 3, event: { type: "pending", data: { message: "Not claimed" } } }] } };
           } } },
-          events: {
-            inputs: [{ id: "one", key: "task:one" }], truncated: false,
-            items: [{ eventId: 1, event: { type: "app.task.requested", data: { request: { id: "one", input: { kind: "message", data: { body } } } } } }],
-          },
+          events,
           children: { live: [], completed: [] }, waits: { open: [], note: "wait-for-review" },
           previousAttempt: { generation: 1, attemptId: "old", state: "completed",
             acceptedResult: { state: "waiting", summary: "prior-decision", facts: [] } },
@@ -710,7 +735,7 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
       } as unknown as TaskAgentInput);
       expect(calls).toHaveLength(2);
       if (noReader) expect(calls[0]).toContain("No file reader");
-      if (mode === "large-backlog") expect(Buffer.byteLength(calls[0])).toBeLessThan(16_384);
+      if (large) expect(Buffer.byteLength(calls[0])).toBeLessThan(16_384);
       const [first, later] = calls.map(text => JSON.parse(text.slice(text.indexOf("\n{"))));
       expect(first.observed.refresh.available).toBe(true);
       expect(first.observed.readAt).toBeString();
@@ -724,8 +749,11 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
         } else {
           expect(packet.events.attemptInput.omitted).toBe(true);
           expect(JSON.stringify(packet)).not.toContain("required-tail");
-          const detail = JSON.parse(readFileSync(packet.coverage.detail, "utf8"));
-          expect(detail.events.attemptInput.items[0].event.data.request.input.data.body).toBe(body);
+          if (mode === "large-detail-failure") expect(packet.coverage.detailError).toBeTruthy();
+          else if (!noReader) {
+            const detail = JSON.parse(readFileSync(packet.coverage.detail, "utf8"));
+            expect(detail.events.attemptInput.items[0].event.data.request.input.data.body).toBe(body);
+          }
         }
       }
     } finally {

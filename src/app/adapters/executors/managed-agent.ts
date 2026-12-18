@@ -5,14 +5,14 @@ import {
 } from "@may-agent/sdk/app";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
-import { createFinishTool } from "@may-agent/sdk/runtime";
+import { createFinishTool, DEFAULT_DIRECT_TOOL_NAMES } from "@may-agent/sdk/runtime";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { resolvedExecutionRecipient } from "../../../lib/execution-recipient.js";
 import type { SubagentManager } from "../../../lib/manager.js";
 import type { SubagentDefinition } from "@may-agent/sdk/runtime";
 import { childEventTrace } from "../../core/events/bus.js";
-import { managedTaskAssignment } from "../../../lib/task-decision-context.js";
+import { INLINE_CLAIM_BYTES, managedTaskAssignment } from "../../../lib/task-decision-context.js";
 import type { TaskAgentInput, TaskAgentRunner } from "../../core/tasks/execution.js";
 import { normalizeTaskHandlerResult, type TaskCapabilityRun } from "../../core/tasks/result.js";
 import { isModelRateLimitError } from "../../core/tasks/app-task-state.js";
@@ -319,6 +319,29 @@ function ownerRetryTool(appId: string, retry: NonNullable<TaskAgentInput["retryT
   return tool;
 }
 
+/** Only the owning invocation can read this fixed claim, never pending or other Task input. */
+function assignedInputReader(attempt: TaskAttempt): AgentTool | undefined {
+  const json = JSON.stringify(attempt.events);
+  if (Buffer.byteLength(json) <= INLINE_CLAIM_BYTES) return;
+  const pages = json.match(/.{1,2048}/gsu)!;
+  const parameters = Type.Object({
+    page: Type.Integer({ minimum: 1, maximum: pages.length }),
+  }, { additionalProperties: false });
+  const tool: AgentTool<typeof parameters> = {
+    name: "read_assigned_input",
+    label: "Read assigned input",
+    description: `Read this attempt's assigned event JSON in order (pages 1 to ${pages.length}). Concatenate page text without separators.`,
+    parameters,
+    async execute(_id, { page }, signal) {
+      attempt.signal.throwIfAborted();
+      signal?.throwIfAborted();
+      if (!Number.isInteger(page) || page < 1 || page > pages.length) throw Error("Invalid assigned input page");
+      return { content: [{ type: "text", text: pages[page - 1]! }], details: { page, pages: pages.length } };
+    },
+  };
+  return tool;
+}
+
 async function executeTaskAgent(
   input: TaskAgentInput,
   manager: SubagentManager,
@@ -358,6 +381,7 @@ async function executeTaskAgent(
     }
   };
   const watcherHint = formatAvailableWatchersLine(descriptor.app.observers);
+  const reader = assignedInputReader(attempt);
 
   const agentOptions = {
     taskContext,
@@ -382,7 +406,8 @@ async function executeTaskAgent(
     trace,
     requireFinish: true,
     createFinish: () => finish,
-    toolBindings: [reconcile, ...(input.retryTask ? [ownerRetryTool(descriptor.id, input.retryTask)] : [])],
+    toolBindings: [reconcile, ...(reader ? [reader] : []), ...(input.retryTask ? [ownerRetryTool(descriptor.id, input.retryTask)] : [])],
+    ...(reader ? { directTools: [...DEFAULT_DIRECT_TOOL_NAMES, reader.name] } : {}),
     toolPolicy: "full" as const,
     toolDiscovery: "auto" as const,
     timeout: input.executionTimeoutMs,

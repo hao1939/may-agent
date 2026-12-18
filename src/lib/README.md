@@ -216,8 +216,11 @@ The decision brief supplies claimed and continuing events separately from
 unclaimed input, plus waits, children, the installed App catalog and prior
 attempt evidence. Its existing content-addressed detail replaces the temporary
 input spill file. If the owner lacks a file reader or the snapshot write fails,
-inline the claimed batch up to 8 KiB. Larger batches keep bounded previews;
-use scoped reads or report unavailable evidence rather than assuming coverage.
+inline the claimed batch up to 8 KiB. For larger batches the owner receives
+`read_assigned_input` even if the detail write fails. It reads only the fixed
+claim in bounded pages, not pending events, other Tasks or arbitrary files.
+It is not inherited by helpers. Report missing evidence rather than assuming
+coverage.
 
 A refresh failure keeps the last successful read, or the attempt-start snapshot,
 with its scope and failure visible. A generation mismatch does not substitute new
