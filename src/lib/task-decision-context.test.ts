@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TaskDetail } from "@may-agent/sdk/app";
-import { createTaskDecisionContext } from "./task-decision-context.js";
+import { createTaskDecisionContext, managedTaskAssignment } from "./task-decision-context.js";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createFinishTool } from "@may-agent/sdk/runtime";
 import { createAgentRun, restoreAgentMessages } from "@may-agent/sdk/runtime";
@@ -146,6 +146,13 @@ function pendingInputEvent(id: string, message: string, eventId: number) {
     },
   };
 }
+
+test("the managed assignment distinguishes unknown input scope from an explicitly empty claim", () => {
+  const { context } = fixture("unused");
+  expect(JSON.parse(managedTaskAssignment(context))).not.toHaveProperty("inputKeys");
+  context.reconciliation.events.inputs = [];
+  expect(JSON.parse(managedTaskAssignment(context)).inputKeys).toEqual([]);
+});
 
 test("refresh keeps current evidence, independent approval and a scoped last-known fallback", async () => {
   const root = mkdtempSync(join(tmpdir(), "decision-context-"));

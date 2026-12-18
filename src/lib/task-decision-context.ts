@@ -188,7 +188,7 @@ export function managedTaskAssignment(context: TaskExecutionContext): string {
     resourceVersion,
     ...assignment(task, agent),
     ...(!isEmptySectionValue(task.input) ? { input: task.input } : {}),
-    ...(events.inputs?.length ? { inputKeys: events.inputs.map(input => input.key) } : {}),
+    ...(events.inputs !== undefined ? { inputKeys: events.inputs.map(input => input.key) } : {}),
   });
 }
 
