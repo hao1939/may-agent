@@ -1,14 +1,22 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAgentRun } from "@may-agent/sdk/runtime";
+import { Type } from "typebox";
+import { usageReply } from "../fixtures/execution-usage.js";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   ensureSessionDir,
+  createManagedTranscript,
   appendSessionMessage,
   readSessionMessages,
   readSessionMessagesTail,
   sessionDir,
+  sessionCompactPath,
   sessionJsonlPath,
 } from "../../src/lib/persistence.js";
 import { SubagentManager } from "../../src/lib/manager.js";
@@ -167,6 +175,97 @@ describe("Session JSONL persistence", () => {
   });
 
   describe("manager integration", () => {
+    it("persists real SDK compaction in the native file while retaining the full execution audit", async () => {
+      let calls = 0;
+      const manager = new SubagentManager({
+        persistDir,
+        agentRunFactory: config => createAgentRun({
+          ...config,
+          streamFn: () => {
+            const stream = createAssistantMessageEventStream();
+            if (++calls === 1) {
+              stream.push({ type: "done", reason: "toolUse", message: usageReply({
+                stopReason: "toolUse", content: [{ type: "toolCall", name: "inspect", id: "inspect-1", arguments: {} }],
+              }) });
+            } else {
+              stream.push({ type: "done", reason: "stop", message: usageReply({
+                content: [{ type: "text", text: "checked" }],
+              }) });
+            }
+            return stream;
+          },
+        }),
+      });
+      manager.register({
+        name: "reader", description: "fixture", domain: "test", systemPrompt: "Inspect evidence",
+        model: { ...fakeModel(), contextWindow: 1024 }, compaction: true,
+        tools: [{
+          name: "inspect", label: "inspect", description: "fixture", parameters: Type.Object({}),
+          execute: async () => ({
+            content: [{ type: "text", text: "detail ".repeat(1000) + "original-tail" }], details: {},
+          }),
+        }],
+      });
+      const id = manager.run("reader", "Check the evidence");
+      const result = await manager.waitFor(id);
+      expect(result.status).toBe("done");
+      expect(calls).toBe(2);
+      expect(existsSync(sessionCompactPath(persistDir, id))).toBe(false);
+      const file = sessionJsonlPath(persistDir, id);
+      const reopened = SessionManager.open(file);
+      expect(reopened.buildSessionContext().messages[0].role).toBe("compactionSummary");
+      expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain("original-tail");
+      const audit = new SubagentManager({ persistDir }).result(id).messages;
+      expect(audit.map(m => m.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
+      expect(JSON.stringify(audit)).toContain("original-tail");
+    });
+
+    it("reopens an interrupted native file without rewriting the original audit entries", () => {
+      const path = sessionJsonlPath(persistDir, "interrupted");
+      execFileSync(process.execPath, ["--no-env-file", "-e", `
+        import { createManagedTranscript } from "./src/lib/persistence.ts";
+        const writer = createManagedTranscript(process.env.FIXTURE_ROOT, "interrupted", process.env.FIXTURE_ROOT);
+        writer.append({role:"user", content:"Original assignment", timestamp:1});
+        writer.append({role:"assistant", content:[], timestamp:2, stopReason:"stop"});
+        writer.omitEmptyAssistant();
+        writer.append({role:"user", content:"Continue", timestamp:3});
+        process.exit(0);
+      `], { cwd: join(import.meta.dir, "../.."), env: { ...process.env, FIXTURE_ROOT: persistDir } });
+      const before = readFileSync(path, "utf8");
+      expect(SessionManager.open(path).buildSessionContext().messages.map(m => m.role)).toEqual(["user", "user"]);
+      expect(readSessionMessages(persistDir, "interrupted").map(m => m.role)).toEqual(["user", "assistant", "user"]);
+      expect(readSessionMessagesTail(persistDir, "interrupted", 2).map(m => m.role)).toEqual(["assistant", "user"]);
+      expect(() => createManagedTranscript(persistDir, "interrupted", persistDir)).toThrow("already exists");
+      expect(readFileSync(path, "utf8")).toBe(before);
+    });
+
+    it("records redacted compaction and trimmed tool context without losing original tool evidence", () => {
+      const writer = createManagedTranscript(persistDir, "compact", persistDir);
+      const secret = "Bearer " + "X".repeat(48);
+      const tool = {
+        role: "toolResult" as const, toolCallId: "call-7", toolName: "lookup", timestamp: 3, isError: true,
+        content: [{ type: "text" as const, text: "full output" }], details: { nested: [secret] },
+      };
+      writer.append(userMessage("Initial request"));
+      writer.append(assistantMessage("Checking"));
+      writer.append(tool);
+      writer.compact({ compactionCount: 1, messagesCompacted: 1, messagesKept: 2, tokensBefore: 500, tokensAfter: 50 },
+        [userMessage(`Earlier: ${secret}`), assistantMessage("Checking"),
+          { ...tool, content: [{ type: "text", text: `trimmed: ${secret}` }] }]);
+      const path = sessionJsonlPath(persistDir, "compact");
+      const raw = readFileSync(path, "utf8");
+      expect(raw).not.toContain(secret);
+      expect(raw).toContain("REDACTED");
+      expect(tool.details.nested).toEqual([secret]);
+      expect(existsSync(sessionCompactPath(persistDir, "compact"))).toBe(false);
+      const reopened = SessionManager.open(path);
+      expect(reopened.buildSessionContext().messages.map(m => m.role)).toEqual(["compactionSummary", "assistant", "toolResult"]);
+      expect(JSON.stringify(reopened.buildSessionContext().messages)).toContain("trimmed:");
+      expect(readSessionMessagesTail(persistDir, "compact", 1)[0]).toMatchObject({
+        role: "toolResult", toolCallId: "call-7", content: tool.content,
+      });
+    });
+
     it("creates session directory on run()", () => {
       const manager = new SubagentManager({ persistDir });
 
@@ -228,11 +327,11 @@ describe("Session JSONL persistence", () => {
       const sessionJsonl = join(sessionDir(persistDir, sessionId), "session.jsonl");
       expect(existsSync(sessionJsonl)).toBe(true);
 
-      const raw = readFileSync(sessionJsonl, "utf-8");
-      const messages = raw
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as AgentMessage);
+      const [header, first] = readFileSync(sessionJsonl, "utf-8").trim().split("\n").map(line => JSON.parse(line));
+      expect(header).toMatchObject({ type: "session", cwd: persistDir });
+      expect(header.id).toBe(manager.registryStore.getSession(sessionId)?.piSessionId);
+      expect(first).toMatchObject({ type: "message", parentId: null, message: { role: "user" } });
+      const messages = readSessionMessages(persistDir, sessionId);
 
       // Should have at least the user message (the task).
       expect(messages.length).toBeGreaterThanOrEqual(1);

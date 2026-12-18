@@ -1,14 +1,15 @@
 import { describe, it, expect } from "bun:test";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { redactTranscriptSecrets, appendSessionMessage } from "./persistence.js";
+import { redactTranscriptSecrets, createManagedTranscript } from "./persistence.js";
 
-function writeAndRead(message: Parameters<typeof appendSessionMessage>[2]): string {
+function writeAndRead(message: AgentMessage): string {
   const root = mkdtempSync(join(tmpdir(), "transcript-redaction-"));
   try {
     mkdirSync(join(root, "sessions", "test"), { recursive: true });
-    appendSessionMessage(root, "test", message);
+    createManagedTranscript(root, "test", root).append(message);
     return readFileSync(join(root, "sessions", "test", "session.jsonl"), "utf8");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -84,10 +85,10 @@ describe("redactTranscriptSecrets", () => {
 });
 
 // ── End-to-end persistence-path tests ─────────────────────────────────
-// These exercise appendSessionMessage() → sanitizeMessageForTranscript(),
+// These exercise the managed Pi writer → sanitizeMessageForTranscript(),
 // verifying the fast-path detector doesn't bypass redaction for edge cases.
 
-describe("appendSessionMessage redaction (persistence path)", () => {
+describe("managed transcript redaction (persistence path)", () => {
   it("redacts non-JWT Bearer tokens through persistence path", () => {
     const message = {
       role: "assistant",
@@ -238,7 +239,7 @@ describe("GitHub PAT redaction", () => {
   });
 });
 
-describe("appendSessionMessage GitHub PAT redaction (persistence path)", () => {
+describe("managed transcript GitHub PAT redaction (persistence path)", () => {
   it("redacts GitHub PAT in tool output through persistence fast-path", () => {
     const message = {
       role: "assistant",

@@ -13,8 +13,10 @@ import {
   rmSync,
   readdirSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { CompactionInfo } from "@may-agent/sdk/runtime";
 
 import {
   addSessionBashProcessGroup,
@@ -47,6 +49,8 @@ export {
 /** Serializable session record stored as meta.json per session directory. */
 export interface PersistedSession {
   agent: string;
+  /** Native file header identity; absent for historical raw-message transcripts. */
+  piSessionId?: string;
   /** Selected installation-relative folder; null is programmatic, absent is legacy/unknown. */
   agentRelativeDir?: string | null;
   /** Explicit programmatic installation owner; absent on legacy sessions. */
@@ -231,33 +235,76 @@ function sanitizeMessageForTranscript(message: AgentMessage): AgentMessage {
   return clone;
 }
 
-/** Append a single message as a JSON line to the session's JSONL file.
- *  Secrets (JWTs, bearer tokens, access tokens) are redacted before writing. */
+/** Legacy raw-message writer for historical fixtures. Never mix formats in a managed execution. */
 export function appendSessionMessage(persistDir: string, sessionId: string, message: AgentMessage): void {
   const sanitized = sanitizeMessageForTranscript(message);
   const line = JSON.stringify(sanitized) + "\n";
   appendFileSync(sessionJsonlPath(persistDir, sessionId), line, "utf-8");
 }
 
-/**
- * Rewrite a session transcript after runtime recovery removes an invalid turn.
- * Normal transcript writes are append-only; this helper is only for repairing
- * messages that should not become durable conversation context, such as an
- * empty terminal assistant message that is immediately retried.
- */
-export function rewriteSessionMessages(persistDir: string, sessionId: string, messages: AgentMessage[]): void {
-  ensureSessionDir(persistDir, sessionId);
-  const filePath = sessionJsonlPath(persistDir, sessionId);
-  const tmpPath = filePath + ".tmp";
-  const lines = messages.map((message) => JSON.stringify(sanitizeMessageForTranscript(message))).join("\n");
-  writeFileSync(tmpPath, lines ? `${lines}\n` : "", "utf-8");
-  renameSync(tmpPath, filePath);
+/** One fresh Pi file per managed execution. Never open an existing file for writing. */
+export function createManagedTranscript(persistDir: string, sessionId: string, cwd: string) {
+  const path = sessionJsonlPath(persistDir, sessionId);
+  if (existsSync(path)) throw new Error("Managed transcript already exists");
+  const root = resolve(cwd);
+  if (redactTranscriptSecrets(root) !== root) throw new Error("Unsafe transcript working directory");
+  // For a missing path Pi creates a fresh header and exclusively creates the file on first append.
+  const pi = SessionManager.open(path, undefined, root);
+  return {
+    piSessionId: pi.getSessionId(),
+    append(message: AgentMessage) {
+      const safe = sanitizeMessageForTranscript(message);
+      if (safe.role !== "user" && safe.role !== "assistant" && safe.role !== "system" && safe.role !== "toolResult") {
+        throw new Error(`Unsupported managed transcript role: ${safe.role}`);
+      }
+      pi.appendMessage(safe);
+    },
+    omitEmptyAssistant() {
+      const last = pi.getLeafEntry();
+      if (last?.type !== "message" || last.message.role !== "assistant") {
+        throw new Error("Missing terminal assistant entry for retry");
+      }
+      pi.appendContextEdit(last.id, null);
+    },
+    compact(info: CompactionInfo, messages: AgentMessage[]) {
+      const summary = messages.at(-info.messagesKept - 1);
+      if (summary?.role !== "user") throw new Error("Missing managed compaction summary");
+      const text = typeof summary.content === "string"
+        ? summary.content
+        : summary.content.filter(block => block.type === "text").map(block => block.text).join("\n");
+      // Inherited workflow messages belong to the caller's execution, not this audit log.
+      const tail = pi.buildSessionProjection().entries
+        .filter(entry => entry.sourceEntry.type === "message" && entry.messages.some(m => m.role !== "system"))
+        .slice(-info.messagesKept);
+      pi.appendCompaction(redactTranscriptSecrets(text), tail[0]?.sourceEntry.id ?? null, info.tokensBefore);
+      // The deterministic SDK compactor can shorten retained tool output.
+      for (const [index, entry] of tail.entries()) {
+        const kept = messages.at(index - tail.length);
+        if (kept?.role !== "toolResult") continue;
+        const original = entry.messages[0];
+        if (original?.role !== "toolResult" || original.toolCallId !== kept.toolCallId) {
+          throw new Error("Compacted tool result does not match its transcript entry");
+        }
+        const safe = sanitizeMessageForTranscript(kept);
+        if (safe.role === "toolResult" && JSON.stringify(safe.content) !== JSON.stringify(original.content)) {
+          pi.appendContextEdit(entry.sourceEntry.id, { content: safe.content });
+        }
+      }
+    },
+  };
+}
+
+/** Audit reads expose original messages, not Pi's compacted model projection. */
+export function transcriptMessage(entry: unknown): (AgentMessage & Record<string, unknown>) | undefined {
+  if (!isRecord(entry)) return;
+  const message = typeof entry.role === "string" ? entry : entry.type === "message" ? entry.message : undefined;
+  if (isRecord(message) && typeof message.role === "string") return message as AgentMessage & Record<string, unknown>;
 }
 
 /** Read all messages from a session's JSONL file. Returns [] if the file doesn't exist or is empty.
  *  Corrupted lines are skipped with a warning. */
 export function readSessionMessages(persistDir: string, sessionId: string): AgentMessage[] {
-  return readJsonlFile<AgentMessage>(sessionJsonlPath(persistDir, sessionId));
+  return readJsonlFile<unknown>(sessionJsonlPath(persistDir, sessionId)).flatMap(entry => transcriptMessage(entry) ?? []);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -321,7 +368,8 @@ export function readSessionMessagesTailWithCoverage(
       const line = lines[index]?.trim();
       if (!line) continue;
       try {
-        const message = JSON.parse(line) as AgentMessage;
+        const message = transcriptMessage(JSON.parse(line));
+        if (!message) continue;
         completeMessages += 1;
         if (messages.length < normalizedLimit) messages.push(message);
       } catch {

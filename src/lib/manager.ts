@@ -63,15 +63,13 @@ import {
 import type { PersistedSession, SessionKind, TaskBinding } from "./persistence.js";
 import {
   RegistryStore,
-  appendSessionMessage,
+  createManagedTranscript,
   ensureSessionDir,
   listActiveSessionIds,
   markSessionActive,
   markSessionInactive,
   readSessionMessagesTail,
   readSessionMetaRecoveryEvidence,
-  rewriteSessionMessages,
-  saveCompactedMessages,
   sessionDir,
   sessionOutputDir,
 } from "./persistence.js";
@@ -183,6 +181,7 @@ export type CallAgentOptions = Pick<
 };
 
 interface ActiveSession {
+  transcript: ReturnType<typeof createManagedTranscript>;
   usage?: ReturnType<typeof observeExecutionUsage>;
   executionCleanupConfirmed?: boolean;
   scopedChildren?: Set<Promise<TaskResult>>;
@@ -443,6 +442,9 @@ export class SubagentManager {
         },
         (error) => log("warn", `[usage] Could not save execution measurements for ${sessionId}: ${String(error)}`),
       );
+      const transcript = createManagedTranscript(
+        this._persistDir, sessionId, opts?.executionRoot ?? def.projectRoot ?? this._projectRoot,
+      );
       const prepared = prepareAgentExecution({
         onPreparation: usage.preparation,
         executionContext,
@@ -476,14 +478,7 @@ export class SubagentManager {
             "info",
             `[manager] Compacted ${sessionId} (${def.name}): ${info.messagesCompacted} compacted, ${info.messagesKept} kept, ${info.tokensBefore}->${info.tokensAfter} tokens`,
           );
-          try {
-            saveCompactedMessages(this._persistDir, sessionId, messages);
-          } catch (error) {
-            log(
-              "warn",
-              `[manager] Failed to save compacted context for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
+          transcript.compact(info, messages);
         },
         onNotice: (message) => log("warn", message),
       });
@@ -512,11 +507,12 @@ export class SubagentManager {
       // JSONL persistence
       agent.subscribe((event) => {
         if (event.type === "message_end" && "message" in event) {
-          appendSessionMessage(this._persistDir, sessionId, (event as any).message);
+          transcript.append(event.message);
         }
       });
 
       const session: ActiveSession = {
+        transcript,
         usage,
         restoredMessages,
         sessionId,
@@ -558,6 +554,7 @@ export class SubagentManager {
 
       this._registry.saveSession(sessionId, {
         agent: def.name,
+        piSessionId: transcript.piSessionId,
         agentRelativeDir: def.agentRelativeDir ?? null,
         agentHostIdentity: recipient?.kind === "programmatic" ? recipient.id : null,
         task: sessionTask,
@@ -1231,7 +1228,7 @@ export class SubagentManager {
             : { disposition: "ineligible" as const };
           for (const message of sendMessages.slice(beforeSendLen)) {
             if (sendMessages !== messages) messages.push(message);
-            appendSessionMessage(this._persistDir, sessionId, message);
+            session.transcript.append(message);
           }
           if (captured.disposition === "recovered" || captured.disposition === "already-committed") {
             recoveredThrownFailure = true;
@@ -1409,15 +1406,7 @@ export class SubagentManager {
     const trimmed = trimTerminalEmptyAssistantTurn(messages);
     if (!trimmed) return false;
     session.agent.state.messages = messages as any;
-    try {
-      rewriteSessionMessages(this._persistDir, session.sessionId, messages);
-      saveCompactedMessages(this._persistDir, session.sessionId, messages);
-    } catch (err) {
-      log(
-        "warn",
-        `[runtime] Failed to persist trimmed transcript for ${session.sessionId}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    session.transcript.omitEmptyAssistant();
     return true;
   }
 

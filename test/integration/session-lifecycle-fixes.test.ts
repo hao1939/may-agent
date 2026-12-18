@@ -15,6 +15,7 @@ import { EventBus, type AgentEvent } from "../../src/app/core/events/bus.js";
 import { classifyTerminalAssistantFailure, extractLastAssistantError } from "@may-agent/sdk/runtime";
 import { SubagentManager } from "../../src/lib/manager.js";
 import {
+  createManagedTranscript,
   ensureSessionDir,
   readActiveSessionProcessId,
   readSessionMeta,
@@ -216,16 +217,23 @@ describe("workflow call empty final turn recovery", () => {
       requireFinish: true,
     });
 
+    const writer = createManagedTranscript(persistDir, sessionId, persistDir);
     const fakeAgent = {
       state: { messages },
       prompt: async (promptText: string) => {
         prompts.push(promptText);
-        await onPrompt(promptText, messages);
+        const start = messages.length;
+        try {
+          await onPrompt(promptText, messages);
+        } finally {
+          for (const message of messages.slice(start)) writer.append(message);
+        }
       },
       waitForIdle: async () => {},
       subscribe: () => () => {},
     };
     const session = {
+      transcript: writer,
       sessionId,
       agent: fakeAgent,
       agentName: "tech-lead",

@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SqliteDb } from "./read-model/state-db.js";
+import { transcriptMessage } from "../../lib/persistence.js";
 
 export function createSessionRouteHandlers(options: {
   stateDir: string;
@@ -45,7 +46,8 @@ export function createSessionRouteHandlers(options: {
       if (!line) continue;
       const rawLine = i + 1;
       try {
-        const entry = JSON.parse(line);
+        const entry = transcriptMessage(JSON.parse(line));
+        if (!entry) continue;
         const role = String(entry.role || "").toLowerCase();
         if (role === "user") {
           const text = Array.isArray(entry.content)
@@ -130,7 +132,8 @@ export function createSessionRouteHandlers(options: {
     if (!raw) return json({ error: "line not found" }, 404);
     let parsed: unknown = null;
     try {
-      parsed = JSON.parse(raw);
+      const entry = JSON.parse(raw);
+      parsed = transcriptMessage(entry) ?? entry;
     } catch {}
     return json({ sessionId, source: resolved.source, line: lineNo, raw, parsed });
   }

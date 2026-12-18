@@ -244,6 +244,25 @@ them; only conversation history becomes a lossy summary. Provider integrations
 read the effective prompt and tools with Pi's transcript helpers. Progress and
 returned execution history continue to expose work messages, not system setup.
 
+### Managed transcript storage
+
+New managed executions use Pi's file-backed `SessionManager` as the only
+writer of `sessions/<executionId>/session.jsonl`. Each execution owns one
+new file; `meta.json` records its native `piSessionId`. This does not resume
+conversations across Tasks or attempts. The Host still owns execution status,
+usage, result receipts and retention. Standalone and Gym formats are unchanged.
+
+`createManagedTranscript` redacts before appending. The SDK still decides
+when and how to compact. Its summary and context edits go into the native
+file, not a separate rolling snapshot. An empty retried answer remains
+audit evidence even when Pi omits it from model context.
+
+Audit readers unwrap native message entries or accept legacy role records
+without opening files for write. HTTP `rawLine` is the physical line including
+the header in the count; `raw` is the actual line and `parsed` exposes the
+message for existing tool-result consumers. Never use the compacted model
+projection to reconstruct historical actions.
+
 An accepted `finish` ends the invocation through Pi's `finishTurn` hook. Tools
 remaining in that assistant batch are blocked, and queued steering or follow-up
 input remains available for a later invocation. A rejected finish remains
