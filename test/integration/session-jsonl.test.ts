@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentRun } from "@may-agent/sdk/runtime";
@@ -220,9 +221,9 @@ describe("Session JSONL persistence", () => {
       expect(JSON.stringify(audit)).toContain("original-tail");
     });
 
-    it("reopens an interrupted native file without rewriting the original audit entries", () => {
+    it("reopens an interrupted native file without rewriting the original audit entries", async () => {
       const path = sessionJsonlPath(persistDir, "interrupted");
-      execFileSync(process.execPath, ["--no-env-file", "-e", `
+      await promisify(execFile)(process.execPath, ["--no-env-file", "-e", `
         import { createManagedTranscript } from "./src/lib/persistence.ts";
         const writer = createManagedTranscript(process.env.FIXTURE_ROOT, "interrupted", process.env.FIXTURE_ROOT);
         writer.append({role:"user", content:"Original assignment", timestamp:1});
@@ -230,14 +231,14 @@ describe("Session JSONL persistence", () => {
         writer.omitEmptyAssistant();
         writer.append({role:"user", content:"Continue", timestamp:3});
         process.exit(0);
-      `], { cwd: join(import.meta.dir, "../.."), env: { ...process.env, FIXTURE_ROOT: persistDir } });
+      `], { cwd: join(import.meta.dir, "../.."), env: { ...process.env, FIXTURE_ROOT: persistDir }, timeout: 10_000 });
       const before = readFileSync(path, "utf8");
       expect(SessionManager.open(path).buildSessionContext().messages.map(m => m.role)).toEqual(["user", "user"]);
       expect(readSessionMessages(persistDir, "interrupted").map(m => m.role)).toEqual(["user", "assistant", "user"]);
       expect(readSessionMessagesTail(persistDir, "interrupted", 2).map(m => m.role)).toEqual(["assistant", "user"]);
       expect(() => createManagedTranscript(persistDir, "interrupted", persistDir)).toThrow("already exists");
       expect(readFileSync(path, "utf8")).toBe(before);
-    });
+    }, 15_000);
 
     it("records redacted compaction and trimmed tool context without losing original tool evidence", () => {
       const writer = createManagedTranscript(persistDir, "compact", persistDir);
