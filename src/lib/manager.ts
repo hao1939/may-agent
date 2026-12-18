@@ -447,6 +447,7 @@ export class SubagentManager {
         projectRoot: this._projectRoot,
         sessionId,
         task,
+        source: opts?.source,
         taskContext: opts?.taskContext,
         contextPrompt: opts?.contextPrompt,
         skill: opts?.skill,

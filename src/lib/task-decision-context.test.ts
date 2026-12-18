@@ -447,13 +447,21 @@ test("the production transform restores current facts after compaction without a
       },
     });
     restoreAgentMessages(agent, messages);
+    const read = f.context.taskRead.get;
+    f.context.taskRead.get = async () => { throw Error("first refresh unavailable"); };
     await agent.prompt(prepared.prompt);
     expect(requests[0].messages.length).toBeLessThan(30);
     expect(JSON.stringify(requests[0].messages)).toContain("COMPACTED CONTEXT");
-    expect(packet(requests[0].messages.at(-1)!).current.result.version).toBe("v3");
+    const first = packet(requests[0].messages.at(-1)!);
+    expect(first.current.result.version).toBe("v3");
+    expect(first.observed).toMatchObject({ snapshot: "attempt-start", refresh: { available: false } });
+    expect(first.observed.readAt).toBeUndefined();
+    f.context.taskRead.get = read;
     f.setCurrent({ ...f.task, resourceVersion: 5, result: { understanding: "Thursday" } });
     await agent.prompt("Recheck the review");
-    expect(packet(requests[1].messages.at(-1)!).current.result.understanding).toBe("Thursday");
+    const fresh = packet(requests[1].messages.at(-1)!);
+    expect(fresh.current.result.understanding).toBe("Thursday");
+    expect(fresh.observed.refresh.available).toBe(true);
     for (const request of requests) {
       const current = packet(request.messages.at(-1)!);
       expect(current.assignment.agent).toBe("task-owner");
@@ -471,8 +479,16 @@ test("the production transform restores current facts after compaction without a
       expect(JSON.stringify(request.messages).split("Task decision brief")).toHaveLength(2);
     }
     expect(JSON.stringify(agent.state.messages)).not.toContain("Task decision brief");
+    f.fail();
     await agent.prompt("Return the review");
     expect(requests).toHaveLength(4);
+    const fallback = packet(requests[3].messages.at(-1)!);
+    expect(fallback.observed).toMatchObject({
+      snapshot: "last-successful-read", readAt: fresh.observed.readAt, refresh: { available: false },
+    });
+    expect(fallback.current).toEqual(fresh.current);
+    expect(fallback.events.attemptInput).toEqual(first.events.attemptInput);
+    expect(JSON.stringify(requests[3].messages)).toContain("not current evidence");
     const rejected = requests[3].messages.find(
       (message) => message.role === "toolResult" && message.toolCallId === "wrong-result",
     );

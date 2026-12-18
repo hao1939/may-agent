@@ -14,6 +14,7 @@ export * from "@may-agent/sdk/runtime";
 export type ToolPolicy = "full" | "readonly";
 
 export type AgentPreparationOptions = Omit<SdkAgentPreparationOptions, "toolPolicy"> & {
+  source?: string;
   taskContext?: TaskExecutionContext;
   taskDecisionContext?: () => Promise<AgentMessage>;
   toolPolicy?: ToolPolicy;
@@ -21,6 +22,7 @@ export type AgentPreparationOptions = Omit<SdkAgentPreparationOptions, "toolPoli
 
 export function prepareAgentExecution(options: AgentPreparationOptions): PreparedAgentExecution {
   const {
+    source,
     taskContext,
     taskDecisionContext: suppliedTaskDecisionContext,
     toolPolicy = "full",
@@ -31,8 +33,13 @@ export function prepareAgentExecution(options: AgentPreparationOptions): Prepare
     ...sdkOptions
   } = options;
 
+  // Helpers inherit Task context, not the owner's assignment or input rendering.
+  const owner = source === "app-task-agent";
+  const ownerCanReadDetail = owner
+    ? registeredDefinition.tools.some(tool => tool.name === "read" || tool.name === "bash")
+    : undefined;
   const taskDecisionContext =
-    suppliedTaskDecisionContext ?? (taskContext ? createTaskDecisionContext(taskContext) : undefined);
+    suppliedTaskDecisionContext ?? (taskContext ? createTaskDecisionContext(taskContext, ownerCanReadDetail) : undefined);
   const contextMessages =
     taskDecisionContext || suppliedContextMessages
       ? async (): Promise<AgentMessage[]> => {
@@ -58,9 +65,22 @@ export function prepareAgentExecution(options: AgentPreparationOptions): Prepare
 
   const originalFinish = registeredDefinition.tools.find((tool) => tool.name === "finish");
   const finishFactory = createFinish ?? (originalFinish ? () => originalFinish : undefined);
+  const prepare = registeredDefinition.contextPreparation;
+  const fallback = options.contextPrompt;
+  // Returning the input unchanged means the preparer did not recognize it.
+  // Use the managed entry instruction, not a second copy of the assignment.
+  const definition = owner && taskContext && fallback && prepare
+    ? {
+        ...registeredDefinition,
+        contextPreparation: (input: { task: string }) => {
+          const text = prepare(input);
+          return text === input.task ? fallback : text;
+        },
+      }
+    : registeredDefinition;
   return prepareSdkAgentExecution({
     ...sdkOptions,
-    definition: registeredDefinition,
+    definition,
     toolPolicy,
     sourceRoot,
     contextMessages,

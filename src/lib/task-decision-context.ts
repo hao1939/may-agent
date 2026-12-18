@@ -8,6 +8,7 @@ import { taskWorkContext, taskWorkGuidance, taskWorkloadGuidance } from "./task-
 const SECTION_BYTES = 1_600;
 const INPUT_EVENT_BYTES = 1_100;
 const INPUT_CONTENT_BYTES = 700;
+const INLINE_CLAIM_BYTES = 8_192;
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
 const pointerKey = (key: string) => key.replaceAll("~", "~0").replaceAll("/", "~1");
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -170,6 +171,27 @@ function compactInstalledAppsPreview(dependencies: unknown): unknown {
     : previewItems;
 }
 
+function assignment(task: TaskDetail, agent = task.agent) {
+  return {
+    agent,
+    creator: task.creator,
+    outcome: task.outcome,
+    ...(Array.isArray(task.acceptance) && task.acceptance.length > 0 ? { acceptance: task.acceptance } : {}),
+  };
+}
+
+/** Session receipt and preparer input, not a second rendering of changing work. */
+export function managedTaskAssignment(context: TaskExecutionContext): string {
+  const { task, agent, resourceVersion, events } = context.reconciliation;
+  return JSON.stringify({
+    ...context.taskBinding,
+    resourceVersion,
+    ...assignment(task, agent),
+    ...(!isEmptySectionValue(task.input) ? { input: task.input } : {}),
+    ...(events.inputs?.length ? { inputKeys: events.inputs.map(input => input.key) } : {}),
+  });
+}
+
 /** Shared facts for model presentation; the Task remains the only state authority. */
 export function taskDecisionState(task: TaskDetail, events: TaskReconciliationEvents, workload?: TaskAttempt["workload"]) {
   const current: Record<string, unknown> = {
@@ -182,12 +204,7 @@ export function taskDecisionState(task: TaskDetail, events: TaskReconciliationEv
       : {}),
   };
   return {
-    assignment: {
-      agent: task.agent,
-      creator: task.creator,
-      outcome: task.outcome,
-      ...(Array.isArray(task.acceptance) && task.acceptance.length > 0 ? { acceptance: task.acceptance } : {}),
-    },
+    assignment: assignment(task),
     ...(Object.keys(current).length > 0 ? { current } : {}),
     ...(!isEmptySectionValue(task.conditions) ? { conditions: task.conditions } : {}),
     ...(!isEmptySectionValue(task.currentObligations) ? { obligations: task.currentObligations } : {}),
@@ -239,7 +256,10 @@ export function previewTaskDecisionSections(full: Record<string, unknown>): Reco
 }
 
 /** One worker's disposable model view. Task records and result accounting remain authoritative. */
-export function createTaskDecisionContext(context: TaskExecutionContext): () => Promise<AgentMessage> {
+export function createTaskDecisionContext(
+  context: TaskExecutionContext,
+  ownerCanReadDetail?: boolean,
+): () => Promise<AgentMessage> {
   let known = context.details?.task ?? context.reconciliation.task;
   let knownAt: string | undefined;
   return async () => {
@@ -324,6 +344,11 @@ export function createTaskDecisionContext(context: TaskExecutionContext): () => 
     // otherwise preview full.related directly so every emitted JSON pointer resolves against coverage.detail.
     const relatedForBrief = bytes(compactRelated) <= 800 ? compactRelated : full.related;
     const sections = previewTaskDecisionSections({ ...full, related: relatedForBrief, createdAssignments });
+    // Don't expand unrelated state or a large backlog when detail is unavailable.
+    const missingDetail = ownerCanReadDetail !== undefined && (!ownerCanReadDetail || !detail.path);
+    if (missingDetail && bytes(rec.events) <= INLINE_CLAIM_BYTES) {
+      sections.events = { ...record(sections.events), attemptInput: rec.events };
+    }
     const packet = {
       binding: context.taskBinding,
       observed: {
@@ -350,7 +375,11 @@ export function createTaskDecisionContext(context: TaskExecutionContext): () => 
           type: "text",
           text: [
             "Task decision brief (source data). Your call request defines your contribution and authority.",
-            taskWorkGuidance(work),
+            ...(!refresh.available ? ["Task refresh failed. The fallback snapshot is not current evidence."] : []),
+            ...(ownerCanReadDetail !== undefined && rec.events.communication?.length
+              ? ["Use communication in finish() only to publish or update a message. Stay quiet unless a reply is owed."]
+              : []),
+            taskWorkGuidance(work, ownerCanReadDetail),
             ...(rec.workload ? [taskWorkloadGuidance(rec.workload)] : []),
             ...(createdAssignments.available &&
             Array.isArray(createdAssignments.items) &&
