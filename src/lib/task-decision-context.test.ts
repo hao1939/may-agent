@@ -183,6 +183,25 @@ test("refresh keeps current evidence, independent approval and a scoped last-kno
   }
 });
 
+test("a compacted Pi turn restores the full current claim and keeps refresh failure visible", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-claim-"));
+  try {
+    const f = fixture(root);
+    f.context.reconciliation.events.items = [inputEvent("correction", "Keep the cited revision", 71)];
+    const read = createTaskDecisionContext(f.context, { canReadDetail: false, resumed: true, newInputInPrompt: true });
+    const update = packet(await read());
+    expect(update.events.attemptInput.itemsInCurrentUserMessage).toBe(1);
+    expect(update.events.attemptInput.items).toBeUndefined();
+    f.fail();
+    const recovered = packet(await read(true));
+    expect(recovered.events.attemptInput.items).toEqual(f.context.reconciliation.events.items);
+    expect(recovered.observed.refresh.available).toBe(false);
+    expect(recovered.observed.readAt).toBe(update.observed.readAt);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("workload retains its attempt-start time and coverage across Task refresh; absent feedback stays absent", async () => {
   const root = mkdtempSync(join(tmpdir(), "decision-workload-"));
   try {

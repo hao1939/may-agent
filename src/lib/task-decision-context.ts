@@ -257,11 +257,11 @@ export function previewTaskDecisionSections(full: Record<string, unknown>): Reco
 /** One worker's disposable model view. Task records and result accounting remain authoritative. */
 export function createTaskDecisionContext(
   context: TaskExecutionContext,
-  owner?: { canReadDetail: boolean; reader?: string },
-): () => Promise<AgentMessage> {
+  owner?: { canReadDetail: boolean; reader?: string; newInputInPrompt?: boolean; resumed?: boolean },
+): (afterCompaction?: boolean) => Promise<AgentMessage> {
   let known = context.details?.task ?? context.reconciliation.task;
   let knownAt: string | undefined;
-  return async () => {
+  return async (afterCompaction = false) => {
     let refresh: Record<string, unknown> = { available: true };
     try {
       const current = await context.taskRead.get(context.taskBinding.taskId);
@@ -315,6 +315,31 @@ export function createTaskDecisionContext(
       ...(rec.previousAttempt !== undefined ? { previousAttempt: rec.previousAttempt } : {}),
       ...(!isEmptySectionValue(rec.waits) ? { waitsAtAttemptStart: rec.waits } : {}),
     };
+    const observed = {
+      refresh,
+      snapshot: knownAt ? "last-successful-read" : "attempt-start",
+      ...(knownAt ? { readAt: knownAt } : {}),
+      ...(createdAssignmentsReadAt ? { createdAssignmentsReadAt } : {}),
+      resourceVersion: known?.resourceVersion ?? null,
+    };
+    // Current evidence stays disposable; only new observations enter Pi history.
+    const claim = owner?.newInputInPrompt && !afterCompaction
+      ? { ...rec.events, items: undefined, itemsInCurrentUserMessage: rec.events.items.length }
+      : rec.events;
+    if (owner?.resumed && !afterCompaction && refresh.available === true && !rec.workload) {
+      const update = JSON.stringify({
+        binding: context.taskBinding, observed, ...full, createdAssignments,
+        events: { ...full.events, attemptInput: claim },
+      });
+      if (Buffer.byteLength(update) <= 8192) {
+        return {
+          role: "user", timestamp: Date.now(),
+          content: [{ type: "text", text:
+            "Task wake update. Prior messages are history only. Follow the current assignment and accepted settlement. " +
+            "Continuing inputs remain owed; pending inputs are not claimed.\n" + update }],
+        };
+      }
+    }
     const compactRelated = {
       childrenAtAttemptStart: rec.children,
       ...(context.details?.dependencies?.length
@@ -348,15 +373,10 @@ export function createTaskDecisionContext(
     if (missingDetail && !owner.reader) {
       sections.events = { ...record(sections.events), attemptInput: rec.events };
     }
+    if (claim !== rec.events) sections.events = { ...record(sections.events), attemptInput: claim };
     const packet = {
       binding: context.taskBinding,
-      observed: {
-        refresh,
-        snapshot: knownAt ? "last-successful-read" : "attempt-start",
-        ...(knownAt ? { readAt: knownAt } : {}),
-        ...(createdAssignmentsReadAt ? { createdAssignmentsReadAt } : {}),
-        resourceVersion: known?.resourceVersion ?? null,
-      },
+      observed,
       ...sections,
       coverage: {
         detail: detail.path,

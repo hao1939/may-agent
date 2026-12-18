@@ -597,6 +597,13 @@ export async function runTaskAgent(input: TaskHandlerInput, retryTask?: TaskAgen
     ...execution,
     retryTask,
     attempt: { ...execution.attempt, role: agentRunner.role(taskAgent) },
+    readPriorAttempt(id) {
+      const saved = descriptor.resourceStore.readAttempt(id);
+      if (!saved || id === claim.attemptId || saved.taskId !== claim.taskId ||
+          saved.taskGeneration !== claim.generation) return;
+      const { sessionId, sessionIds, state, acceptedResult, unacceptedResult, pendingSettlement } = saved;
+      return { sessionId, sessionIds, state, acceptedResult, unacceptedResult, pendingSettlement };
+    },
     executionTimeoutMs: input.attempt.maxAttemptMs ?? APP_TASK_AGENT_TIMEOUT_MS,
     descriptor: {
       id: descriptor.id,

@@ -14,6 +14,7 @@ import {
   readdirSync,
 } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 
 import {
@@ -47,6 +48,8 @@ export {
 /** Serializable session record stored as meta.json per session directory. */
 export interface PersistedSession {
   agent: string;
+  /** Owner-only Pi history. No predecessor means start a new conversation. */
+  piHistory?: { scope: string; previous?: string; digest?: string };
   /** Selected installation-relative folder; null is programmatic, absent is legacy/unknown. */
   agentRelativeDir?: string | null;
   /** Explicit programmatic installation owner; absent on legacy sessions. */
@@ -258,6 +261,10 @@ export function rewriteSessionMessages(persistDir: string, sessionId: string, me
  *  Corrupted lines are skipped with a warning. */
 export function readSessionMessages(persistDir: string, sessionId: string): AgentMessage[] {
   return readJsonlFile<AgentMessage>(sessionJsonlPath(persistDir, sessionId));
+}
+
+export function piTranscriptDigest(messages: AgentMessage[], previous?: string): string {
+  return createHash("sha256").update(JSON.stringify([previous, messages])).digest("hex");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -573,6 +580,10 @@ export class RegistryStore implements SessionStore {
     const session = readSessionMeta(this.persistDir, sessionId);
     if (!session) return;
     session.status = status;
+    if (status === "done" && session.piHistory) {
+      const { messages, omitted } = readSessionMessagesTailWithCoverage(this.persistDir, sessionId, 4096);
+      if (!omitted) session.piHistory.digest = piTranscriptDigest(messages, session.piHistory.previous);
+    }
     if (status === "running" || status === "idle") {
       delete session.endedAt;
       delete session.error;

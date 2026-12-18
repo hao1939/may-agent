@@ -7,6 +7,7 @@ import type { AppTaskEvents } from "./app-task-emitter.js";
 import type { AppTaskExecutionPaths } from "./app-task-output-paths.js";
 import type { AppTaskChildContext, AppTaskLiveSnapshot } from "./app-task-reconciler.js";
 import type { TaskCapabilityRun } from "./result.js";
+import type { AppTaskAttempt } from "./app-task-state.js";
 
 /** Read-only App declaration, never its mutable Task store. */
 export type TaskExecutionApp = { id: string; appDir: string; projectDir: string; app: AppDefinition };
@@ -22,6 +23,8 @@ type TaskExecutionInput = {
 };
 
 export type TaskAgentInput = TaskExecutionInput & {
+  readPriorAttempt?: (id: string) => Pick<AppTaskAttempt,
+    "sessionId" | "sessionIds" | "state" | "acceptedResult" | "unacceptedResult" | "pendingSettlement"> | undefined;
   retryTask?: (change: { taskId: string; expectedGeneration: number; expectedResourceVersion: number }) =>
     import("./app-task-reconciler.js").AppTaskRetryReceipt;
   validateResult?: (result: import("@may-agent/sdk/app").TaskReconcileResult) => string | null;

@@ -27,6 +27,7 @@ import {
   rejectConvergedDirectAgentResidue,
 } from "./agent-workspace.js";
 import { taskExecutionContext } from "./task-context.js";
+import { preparePiConversation, type PiConversationRequest } from "./pi-conversation.js";
 
 function firstNonEmptyString(...values: unknown[]): string | null {
   for (const v of values) if (typeof v === "string" && v.trim()) return v.trim();
@@ -46,6 +47,8 @@ function capturedAgentDefinition(
 export function createTaskAgentRunner(
   input: {
     manager: SubagentManager;
+    /** Internal experiment only. No App or model-controlled session selection. */
+    piConversation?: PiConversationRequest;
     registerLocalAgent?: (agent: string, appDir: string, agentDir?: string) => Promise<boolean>;
   },
   definitions?: ReadonlyMap<string, SubagentDefinition>,
@@ -66,7 +69,7 @@ export function createTaskAgentRunner(
       return input.manager.hasAgent(executor);
     },
     role: (agent) => taskAttemptRole(definitions, agent),
-    execute: (attempt) => executeTaskAgent(attempt, input.manager, definitions),
+    execute: (attempt) => executeTaskAgent(attempt, input.manager, definitions, input.piConversation),
     snapshot: () => createTaskAgentRunner(input, captureAgentDefinitions(input.manager) ?? definitions),
   };
 }
@@ -346,6 +349,7 @@ async function executeTaskAgent(
   input: TaskAgentInput,
   manager: SubagentManager,
   definitions: ReadonlyMap<string, SubagentDefinition> | undefined,
+  conversation?: PiConversationRequest,
 ): Promise<TaskCapabilityRun> {
   const { descriptor, attempt, event } = input;
   const trace = childEventTrace(event);
@@ -383,14 +387,20 @@ async function executeTaskAgent(
   const watcherHint = formatAvailableWatchersLine(descriptor.app.observers);
   const reader = assignedInputReader(attempt);
   const definition = capturedAgentDefinition(definitions, attempt.role.agent) ?? manager.getAgentDefinition?.(attempt.role.agent);
+  const pi = conversation && definition
+    ? await preparePiConversation(conversation, input, manager, definition)
+    : undefined;
 
   const agentOptions = {
+    ...pi?.options,
     taskContext,
     taskDecisionContext: createTaskDecisionContext(taskContext, {
       canReadDetail: definition?.tools.some(tool => tool.name === "read" || tool.name === "bash") ?? false,
       reader: reader?.name,
+      newInputInPrompt: !!pi?.newInput,
+      resumed: !!pi && "initialMessages" in pi.options,
     }),
-    contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}`,
+    contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}${pi?.newInput ?? ""}`,
     taskBinding: taskContext.taskBinding,
     signal: attempt.signal,
     sessionStarted: (sessionId: string) => {

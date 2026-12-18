@@ -106,7 +106,8 @@ export interface RunOptions {
   taskBinding?: TaskBinding;
   taskContext?: TaskExecutionContext;
   /** Invocation-local rendering; helpers inherit the Task context, not this provider. */
-  taskDecisionContext?: () => Promise<AgentMessage>;
+  taskDecisionContext?: (afterCompaction?: boolean) => Promise<AgentMessage>;
+  piHistory?: PersistedSession["piHistory"];
   /** Immutable non-Task callable definitions captured for this execution tree. */
   agentDefinitions?: ReadonlyMap<string, SubagentDefinition>;
   /** Internal identity for one prepared callable catalog, including loaded workflows. */
@@ -156,6 +157,7 @@ export type CallAgentOptions = Pick<
   | "taskBinding"
   | "taskContext"
   | "taskDecisionContext"
+  | "piHistory"
   | "agentDefinitions"
   | "callableCatalogScope"
   | "contextPrompt"
@@ -443,6 +445,8 @@ export class SubagentManager {
         },
         (error) => log("warn", `[usage] Could not save execution measurements for ${sessionId}: ${String(error)}`),
       );
+      let afterCompaction = false;
+      const decisionContext = opts?.taskDecisionContext;
       const prepared = prepareAgentExecution({
         onPreparation: usage.preparation,
         executionContext,
@@ -450,7 +454,7 @@ export class SubagentManager {
         projectRoot: this._projectRoot,
         sessionId,
         task,
-        taskDecisionContext: opts?.taskDecisionContext,
+        taskDecisionContext: decisionContext && (() => decisionContext(afterCompaction)),
         taskContext: opts?.taskContext,
         contextPrompt: opts?.contextPrompt,
         skill: opts?.skill,
@@ -472,6 +476,7 @@ export class SubagentManager {
         toolBindings: opts?.toolBindings,
         bashProcessGroupOwner: { persistDir: this._persistDir, sessionId },
         onCompact: (info, messages) => {
+          afterCompaction = true;
           log(
             "info",
             `[manager] Compacted ${sessionId} (${def.name}): ${info.messagesCompacted} compacted, ${info.messagesKept} kept, ${info.tokensBefore}->${info.tokensAfter} tokens`,
@@ -558,6 +563,7 @@ export class SubagentManager {
 
       this._registry.saveSession(sessionId, {
         agent: def.name,
+        ...(opts?.piHistory && !opts.parentSessionId ? { piHistory: opts.piHistory } : {}),
         agentRelativeDir: def.agentRelativeDir ?? null,
         agentHostIdentity: recipient?.kind === "programmatic" ? recipient.id : null,
         task: sessionTask,
@@ -817,6 +823,7 @@ export class SubagentManager {
       taskBinding: opts?.taskBinding,
       taskContext: opts?.taskContext,
       taskDecisionContext: opts?.taskDecisionContext,
+      piHistory: opts?.piHistory,
       agentDefinitions: opts?.agentDefinitions,
       callableCatalogScope: opts?.callableCatalogScope,
       recoveryOwner: opts?.recoveryOwner,

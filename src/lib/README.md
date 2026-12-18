@@ -244,6 +244,28 @@ them; only conversation history becomes a lossy summary. Provider integrations
 read the effective prompt and tools with Pi's transcript helpers. Progress and
 returned execution history continue to expose work messages, not system setup.
 
+### Managed Pi continuation experiment (not enabled by default)
+
+The internal Task runner can explicitly start, resume or reset a conversation.
+No installed App selects this path. Each invocation still gets a fresh Host
+session, tool bindings, claim and deadline. A trusted caller must supply a
+scope identity and change it whenever access changes. No model policy is inferred.
+
+New events enter the current user message once. The decision view refreshes
+assignment, settlement, continuing inputs, waits and current evidence. After
+compaction it includes the full claim again. Large claims, communication and
+custom preparation keep the ordinary fresh path.
+
+Each participating execution records only its own redacted transcript and a
+metadata link to its accepted predecessor. Pi projects these segments in memory,
+not into a second on-disk conversation. A reset omits the link; prior audit
+records remain. Missing, oversized, compacted or inconsistent history falls
+back to fresh context. Unconfirmed previous execution cleanup blocks even reset.
+
+This is a bounded replay prototype, not direct native file resume. It rereads
+the linked history and uses the managed SDK compactor. Measure that cost and
+verify deployment-specific scope changes before any production adoption.
+
 An accepted `finish` ends the invocation through Pi's `finishTurn` hook. Tools
 remaining in that assistant batch are blocked, and queued steering or follow-up
 input remains available for a later invocation. A rejected finish remains
