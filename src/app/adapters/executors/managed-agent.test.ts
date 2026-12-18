@@ -2,21 +2,18 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { defineApp } from "@may-agent/sdk/app";
-import { createAgentRun } from "@may-agent/sdk/runtime";
+import { createAgentRun, createFinishTool, createReadTool, createWriteTool, type SubagentDefinition } from "@may-agent/sdk/runtime";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTaskAgentRunner } from "./managed-agent.js";
 import { runTaskAgent } from "../../core/tasks/attempt-execution.js";
 import type { TaskAgentInput } from "../../core/tasks/execution.js";
 import { appTaskExecutionPaths, withAppTaskWorkspace } from "../../core/tasks/app-task-output-paths.js";
-import { executePreparedAgent, prepareAgentExecution } from "../../../lib/agent-execution.js";
+import { executePreparedAgent, prepareAgentExecution, type PreparedAgentExecution } from "../../../lib/agent-execution.js";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { usageReply } from "../../../../test/fixtures/execution-usage.js";
 import { fakeModel } from "../../../../test/fixtures/model.js";
 import type { CallAgentOptions } from "../../../lib/manager.js";
-import type { SubagentDefinition } from "@may-agent/sdk/runtime";
-import { createWriteTool } from "@may-agent/sdk/runtime";
-import { createFinishTool } from "@may-agent/sdk/runtime";
 import { SubagentManager } from "../../../lib/manager.js";
 import { EventBus } from "../../core/events/bus.js";
 import { AppRegistry } from "../../core/apps/registry.js";
@@ -632,6 +629,24 @@ test("flags modelRateLimited only for LLM AssistantMessage.errorMessage rate-lim
   }
 });
 
+async function verifyClaimReader(prepared: PreparedAgentExecution, events: object, controller: AbortController) {
+  const reader = prepared.tools.find(tool => tool.name === "read_assigned_input");
+  if (!reader) throw Error("Assigned input reader not available");
+  const pages: string[] = [];
+  for (let page = 1; page <= 100; page++) {
+    const result = await reader.execute(`page-${page}`, { page });
+    const block = result.content[0];
+    if (block.type !== "text") throw Error("Expected assigned input text");
+    expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(8192);
+    pages.push(block.text);
+    if (page === result.details.pages) break;
+  }
+  expect(JSON.parse(pages.join(""))).toEqual(events);
+  await expect(reader.execute("overflow", { page: pages.length + 1 })).rejects.toThrow();
+  controller.abort();
+  await expect(reader.execute("cancelled", { page: 1 })).rejects.toThrow();
+}
+
 test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "detail-failure", "large-detail-failure"])(
   "managed %s keeps one decision view and recoverable assigned input on each model call",
   async mode => {
@@ -647,29 +662,29 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
       const controller = new AbortController();
       const events = {
         inputs: [{ id: "one", key: "task:one" }], truncated: false,
-        items: [{ eventId: 1, event: { type: "app.task.requested", data: { request: { id: "one", input: { kind: "message", data: { body } } } } } }],
+        items: [
+          { eventId: 1, event: { type: "app.task.requested", data: { request: { id: "one", input: { kind: "message", data: { body } } } } } },
+          { eventId: 3, event: { type: "review.observed", data: { verdict: "hold" } } },
+        ],
         continuedInputs: [{ eventId: 2, event: { type: "app.task.requested", data: { message: "Still owed" } } }],
       };
       const calls: string[] = [];
+      const worker: SubagentDefinition = {
+        name: "worker", description: "fixture", domain: "test", model: fakeModel(),
+        tools: noReader ? [] : [createReadTool(root)],
+        ...(mode === "custom" || mode === "passthrough" ? {
+          contextPreparation: ({ task }) => mode === "custom" ? "Use the review checklist" : task,
+        } : {}),
+      };
       const runner = createTaskAgentRunner({ manager: {
-        callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
+        callAgentDefinition: async (definition: SubagentDefinition, text: string, options: CallAgentOptions) => {
           if (!options.taskContext) throw Error("Missing Task context");
+          // Rendering must survive a different telemetry label.
+          options.source = "fixture";
           const detailRoot = join(root, "details");
           if (mode.endsWith("detail-failure")) writeFileSync(detailRoot, "not a directory");
           options.taskContext.detailRoot = detailRoot;
-          const prepared = prepareAgentExecution({
-            ...options, task: text, projectRoot: root, sessionId: "brief",
-            definition: {
-              name: "worker", description: "fixture", domain: "test", model: fakeModel(),
-              tools: noReader ? [] : [{
-                name: "read", label: "read", description: "read", parameters: Type.Object({}),
-                execute: async () => ({ content: [], details: undefined }),
-              }],
-              ...(mode === "custom" || mode === "passthrough" ? {
-                contextPreparation: ({ task }) => mode === "custom" ? "Use the review checklist" : task,
-              } : {}),
-            },
-          });
+          const prepared = prepareAgentExecution({ ...options, task: text, projectRoot: root, sessionId: "brief", definition });
           expect(JSON.parse(prepared.task)).toMatchObject({
             outcome: task.outcome, acceptance: task.acceptance, input: task.input, inputKeys: ["task:one"],
           });
@@ -693,29 +708,15 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
           });
           await agent.prompt(prepared.prompt);
           await agent.prompt("Refresh");
-          const reader = prepared.tools.find(tool => tool.name === "read_assigned_input");
           if (large) {
-            if (!reader) throw Error("Assigned input reader not available");
-            expect(calls[0]).toContain(reader.name);
-            const pages: string[] = [];
-            for (let page = 1; page <= 100; page++) {
-              const result = await reader.execute(`page-${page}`, { page });
-              const block = result.content[0];
-              if (block.type !== "text") throw Error("Expected assigned input text");
-              expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(8192);
-              pages.push(block.text);
-              if (page === result.details.pages) break;
-            }
-            expect(JSON.parse(pages.join(""))).toEqual(events);
-            await expect(reader.execute("overflow", { page: pages.length + 1 })).rejects.toThrow();
-            controller.abort();
-            await expect(reader.execute("cancelled", { page: 1 })).rejects.toThrow();
+            expect(calls[0]).toContain("read_assigned_input");
+            await verifyClaimReader(prepared, events, controller);
           } else {
-            expect(reader).toBeUndefined();
+            expect(prepared.tools.some(tool => tool.name === "read_assigned_input")).toBe(false);
           }
           return { status: "done", sessionId: "brief", structuredResult: { state: "converged", summary: "ok", facts: [] } };
         },
-      } as unknown as SubagentManager });
+      } as unknown as SubagentManager }, new Map([[worker.name, worker]]));
       await runner.execute({
         descriptor: { id: "sample", app: {} },
         attempt: {
@@ -723,7 +724,7 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
           read: { tasks: { get: async () => {
             if (calls.length) throw Error("read unavailable");
             return { ...task, resourceVersion: 8, summary: "latest observation",
-              pendingEvents: { items: [{ eventId: 3, event: { type: "pending", data: { message: "Not claimed" } } }] } };
+              pendingEvents: { items: [{ eventId: 4, event: { type: "pending", data: { message: "Not claimed" } } }] } };
           } } },
           events,
           children: { live: [], completed: [] }, waits: { open: [], note: "wait-for-review" },
@@ -765,10 +766,8 @@ test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "de
 test("Host intent translation maps continue/wait/done, forwards actions/report and caps auto inputKeys at 64", async () => {
   const root = mkdtempSync(join(tmpdir(), "may-task-trim-"));
   try {
-    const fakeReadTool = { name: "read", label: "read", description: "read", parameters: Type.Object({}), execute: async () => ({ content: [], details: undefined }) };
     const runner = createTaskAgentRunner({
       manager: {
-        getAgentDefinition: () => ({ name: "worker", tools: [fakeReadTool] }),
         callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
           const prepared = prepareAgentExecution({
             ...options,
@@ -779,7 +778,7 @@ test("Host intent translation maps continue/wait/done, forwards actions/report a
               name: "worker",
               description: "fixture",
               domain: "test",
-              tools: [fakeReadTool],
+              tools: [createReadTool(root)],
               model: { api: "openai-responses", provider: "fixture", id: "model-a" } as SubagentDefinition["model"],
             },
           });

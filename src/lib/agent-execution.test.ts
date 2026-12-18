@@ -427,8 +427,16 @@ describe("shared agent execution preparation", () => {
       outputSchema: Type.Object({ revision: Type.String() }),
     };
     const baseline = prepareAgentExecution(options);
+    const passthrough = prepareAgentExecution({
+      ...options,
+      contextPrompt: "Use the supplied decision brief",
+      definition: { ...options.definition, contextPreparation: ({ task }) => task },
+    });
+    expect(passthrough.task).toBe(options.task);
+    expect(passthrough.prompt).toBe("Use the supplied decision brief");
     const candidate = prepareAgentExecution({
       ...options,
+      contextPrompt: "Use the supplied decision brief",
       definition: {
         ...options.definition,
         contextPreparation: (input) => {

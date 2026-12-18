@@ -12,7 +12,7 @@ import { resolvedExecutionRecipient } from "../../../lib/execution-recipient.js"
 import type { SubagentManager } from "../../../lib/manager.js";
 import type { SubagentDefinition } from "@may-agent/sdk/runtime";
 import { childEventTrace } from "../../core/events/bus.js";
-import { INLINE_CLAIM_BYTES, managedTaskAssignment } from "../../../lib/task-decision-context.js";
+import { createTaskDecisionContext, managedTaskAssignment } from "../../../lib/task-decision-context.js";
 import type { TaskAgentInput, TaskAgentRunner } from "../../core/tasks/execution.js";
 import { normalizeTaskHandlerResult, type TaskCapabilityRun } from "../../core/tasks/result.js";
 import { isModelRateLimitError } from "../../core/tasks/app-task-state.js";
@@ -322,7 +322,7 @@ function ownerRetryTool(appId: string, retry: NonNullable<TaskAgentInput["retryT
 /** Only the owning invocation can read this fixed claim, never pending or other Task input. */
 function assignedInputReader(attempt: TaskAttempt): AgentTool | undefined {
   const json = JSON.stringify(attempt.events);
-  if (Buffer.byteLength(json) <= INLINE_CLAIM_BYTES) return;
+  if (Buffer.byteLength(json) <= 8_192) return;
   const pages = json.match(/.{1,2048}/gsu)!;
   const parameters = Type.Object({
     page: Type.Integer({ minimum: 1, maximum: pages.length }),
@@ -382,9 +382,14 @@ async function executeTaskAgent(
   };
   const watcherHint = formatAvailableWatchersLine(descriptor.app.observers);
   const reader = assignedInputReader(attempt);
+  const definition = capturedAgentDefinition(definitions, attempt.role.agent) ?? manager.getAgentDefinition?.(attempt.role.agent);
 
   const agentOptions = {
     taskContext,
+    taskDecisionContext: createTaskDecisionContext(taskContext, {
+      canReadDetail: definition?.tools.some(tool => tool.name === "read" || tool.name === "bash") ?? false,
+      reader: reader?.name,
+    }),
     contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}`,
     taskBinding: taskContext.taskBinding,
     signal: attempt.signal,
@@ -413,7 +418,6 @@ async function executeTaskAgent(
     timeout: input.executionTimeoutMs,
     executionRoot: input.executionPaths.workspaceDir,
   };
-  const definition = capturedAgentDefinition(definitions, attempt.role.agent);
   const dispatchAgent = () => definition
     ? manager.callAgentDefinition(definition, assignment, agentOptions)
     : manager.callAgent(attempt.role.agent, assignment, agentOptions);
