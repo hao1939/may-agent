@@ -429,6 +429,36 @@ describe("project task workspace", () => {
     expect(readFileSync(join(path, "README.md"), "utf8")).toBe("review\n");
   });
 
+  it("rejects a named review checkout and ignores its recorded tip after Task branch restoration", async () => {
+    const f = await fixture();
+    const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "named-review", generation: 1, baseBranch: "dev" };
+    const prepared = await prepareAppTaskWorkspace(input);
+    const { path, branch, headCommit: a } = prepared.metadata;
+    await git(path, "switch", "-c", "review");
+    writeFileSync(join(path, "README.md"), "review\n");
+    await git(path, "commit", "-am", "review only");
+    const b = await git(path, "rev-parse", "HEAD");
+    const waiting = await finalizeAppTaskWorkspace(prepared, "waiting");
+    expect(waiting.ok).toBe(true);
+    expect(waiting.metadata.headCommit).toBe(b);
+
+    const resume = () => prepareAppTaskWorkspace({ ...input, previous: waiting.metadata });
+    await expect(resume()).rejects.toThrow(`registered to refs/heads/review; expected ${branch}`);
+    expect(await git(path, "rev-parse", branch)).toBe(a);
+    expect(await git(path, "rev-parse", "review")).toBe(b);
+    expect(await git(path, "branch", "--show-current")).toBe("review");
+    expect(await git(path, "show", ":README.md")).toBe("review");
+    expect(readFileSync(join(path, "README.md"), "utf8")).toBe("review\n");
+
+    await git(path, "switch", branch);
+    expect(waiting.metadata.headCommit).toBe(b);
+    const resumed = await resume();
+    expect(resumed.metadata.headCommit).toBe(a);
+    expect(await git(path, "branch", "--show-current")).toBe(branch);
+    expect(await git(path, "rev-parse", branch)).toBe(a);
+    expect(await git(path, "rev-parse", "review")).toBe(b);
+  });
+
   it.each(["same", "ahead", "diverged", "occupied"])("preserves detached work (%s)", async (state) => {
     const f = await fixture();
     const input = { repoDir: f.repo, workspaceRoot: f.worktrees, taskId: "lineage", generation: 1, baseBranch: "dev" };
