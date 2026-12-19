@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -44,16 +44,40 @@ function sourceFiles(dir: string): string[] {
   return files;
 }
 
-export function importSpecifiers(path: string): string[] {
+const reconciliationExports = new Set([
+  "TaskReconcileResult", "TaskReconcileState", "TaskReconcileAdmission",
+  "taskReconcileResultSchema", "taskAgentResultSchema", "admitTaskReconcileResult", "admitTaskResultForSchema",
+  "TaskChanges", "taskChangesSchema", "admitTaskChanges",
+]);
+
+// workflow.ts declares coordinator APIs alongside shared execution types; guard their consumers instead.
+const executionSource = /^packages\/sdk\/src\/(?:runtime\/|(?:workflow-kernel|workflow-result|command|execution|callable|agent-context|standalone)\.)/;
+
+export function importSpecifiers(path: string, execution = false): string[] {
   const text = readFileSync(path, "utf8");
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const specifiers: string[] = [];
-  const addLiteral = (node: ts.Expression | undefined) => {
-    if (node && ts.isStringLiteralLike(node)) specifiers.push(node.text);
+  const addLiteral = (node: ts.Expression | undefined, names: string[] = ["*"]) => {
+    if (!node || !ts.isStringLiteralLike(node)) return;
+    specifiers.push(node.text);
+    if (!execution) return;
+    const module = posix.normalize(node.text).replace(sourcePattern, "");
+    const forbidden = names.find((name) => reconciliationExports.has(name));
+    const hostTask = /(?:^|\/)app\/core\/tasks\//.test(module) ||
+      /(?:^|\/)(?:app-task-reconciler|hosted-result-settlement|task-contract)$/.test(module);
+    const wholeBarrel = names.includes("*") && /(?:^|\/)(?:app|task)$/.test(module);
+    if (forbidden || hostTask || wholeBarrel) {
+      const dependency = forbidden ? `${forbidden} from ${node.text}` : node.text;
+      errors.push(`${relative(runtimeRoot, path)}: SDK execution cannot depend on Task reconciliation: ${dependency}`);
+    }
   };
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-      addLiteral(node.moduleSpecifier);
+      const bindings = ts.isImportDeclaration(node) ? node.importClause?.namedBindings : node.exportClause;
+      const names = bindings && (ts.isNamedImports(bindings) || ts.isNamedExports(bindings))
+        ? bindings.elements.map((item) => (item.propertyName ?? item.name).text)
+        : undefined;
+      addLiteral(node.moduleSpecifier, names);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
       addLiteral(node.moduleReference.expression);
     } else if (
@@ -61,7 +85,7 @@ export function importSpecifiers(path: string): string[] {
       ts.isLiteralTypeNode(node.argument) &&
       ts.isStringLiteralLike(node.argument.literal)
     ) {
-      specifiers.push(node.argument.literal.text);
+      addLiteral(node.argument.literal, node.qualifier ? [node.qualifier.getText(source)] : undefined);
     } else if (
       ts.isCallExpression(node) &&
       (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
@@ -135,7 +159,11 @@ for (const dir of [
   join(runtimeRoot, "src", "app"),
   join(runtimeRoot, "src", "lib"),
 ]) {
-  for (const path of sourceFiles(dir)) rejectRetiredAuthoring(path, runtimeRoot);
+  for (const path of sourceFiles(dir)) {
+    rejectRetiredAuthoring(path, runtimeRoot);
+    const file = relative(runtimeRoot, path).replaceAll("\\", "/");
+    if (executionSource.test(file) && !file.includes(".test.")) importSpecifiers(path, true);
+  }
 }
 
 for (const dir of [join(runtimeRoot, "src"), join(runtimeRoot, "test")]) {
