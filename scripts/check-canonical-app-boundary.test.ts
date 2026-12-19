@@ -31,7 +31,14 @@ test("canonical boundary recognizes import-type expressions and preserves allowe
   const appDir = join(appsRoot, "sample.app");
   const workflowDir = join(appDir, "agents", "worker", "workflows");
   const nestedWorkflowDir = join(appDir, "agents", "group", "worker", "workflows");
-  mkdirSync(join(runtimeRoot, "packages", "sdk", "src"), { recursive: true });
+  const sdk = join(runtimeRoot, "packages", "sdk", "src");
+  mkdirSync(sdk, { recursive: true });
+  writeFileSync(join(sdk, "workflow.ts"), 'import type { TaskReconcileResult } from "./task.js";');
+  writeFileSync(join(sdk, "workflow-kernel.ts"), `
+    import type { ExecutionResult } from "./workflow.js";
+    type Request = import("./task.js").TaskAppRequest;
+    export type { TaskStatus as Status } from "@may-agent/sdk/app";
+  `);
   mkdirSync(join(runtimeRoot, "src"), { recursive: true });
   mkdirSync(join(runtimeRoot, "test"), { recursive: true });
   mkdirSync(workflowDir, { recursive: true });
@@ -89,5 +96,35 @@ test("canonical boundary recognizes import-type expressions and preserves allowe
   );
   await expect(runBoundary(runtimeRoot, appsRoot)).rejects.toMatchObject({
     stderr: expect.stringContaining("App runtime declarations cannot import @may-agent/sdk/standalone"),
+  });
+});
+
+test("SDK execution rejects Host reconciliation dependencies and renamed contracts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "execution-boundary-"));
+  roots.push(root);
+  const sdk = join(root, "packages", "sdk", "src");
+  mkdirSync(join(sdk, "runtime", "lib"), { recursive: true });
+  writeFileSync(join(sdk, "..", "package.json"), "{}");
+  writeFileSync(join(sdk, "workflow-kernel.ts"), `
+    import type { TaskReconcileResult as Output } from "./task.js";
+    type Admission = import("@may-agent/sdk/app").TaskReconcileAdmission;
+    export { taskReconcileResultSchema as schema } from "./app.js";
+    export type { TaskReconcileState as State } from "./task.js";
+    export * from "./task-contract.js";
+    export { taskAgentResultSchema as result } from "./task.js";
+    import { admitTaskReconcileResult as admit } from "./app.js";
+    import { admitTaskChanges as changes } from "@may-agent/sdk/app";
+    import { taskChangesSchema as changesSchema } from "./app.js";
+    import type { TaskChanges as Changes } from "./task.js";
+  `);
+  writeFileSync(join(sdk, "command.ts"), `import { admitTaskReconcileResult } from "./app.js";`);
+  writeFileSync(join(sdk, "runtime/lib/agent-execution.ts"), `
+    import type { Handler } from "../../../../../src/app/core/tasks/result.js";
+    import { admitTaskResultForSchema as check } from "@may-agent/sdk/app";
+    import * as contracts from "../../task.js";
+  `);
+  await expect(runBoundary(root, root)).rejects.toMatchObject({
+    stdout: expect.stringContaining("Canonical App boundary: 14 error(s)"),
+    stderr: expect.stringContaining("SDK execution cannot depend on Task reconciliation"),
   });
 });

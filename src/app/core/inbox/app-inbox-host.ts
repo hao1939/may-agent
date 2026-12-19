@@ -11,6 +11,7 @@ import {
   type EventSelector,
   type ResourceCreator,
 } from "@may-agent/sdk/app";
+import { DUE_DELIVERY_REVIEWS, isAdmissionReview } from "../state/terminal-delivery.js";
 import { createHash } from "node:crypto";
 import { Check } from "typebox/value";
 import type { SqliteDb } from "../../../lib/db.js";
@@ -389,6 +390,7 @@ export class AppInboxHost {
     if (!item || !this.#apps.has(item.appId)) return;
     if (item.waitingOn?.kind === "task" && !item.lease) return;
     if (item.status === "done") {
+      if (item.handling?.phase === "undelivered") return this.#notifyDeliveryReview(item);
       if (item.reviewAt === undefined || item.reviewAt <= this.#now()) this.#reportRejection(item);
     } else this.#admitTask(item);
   }
@@ -449,7 +451,7 @@ export class AppInboxHost {
       evidence &&
       stage === "input-admission" &&
       evidence.reportedAt === undefined &&
-      this.#onRequestUpdated
+      this.#onRequestUpdated && !isAdmissionReview(this.#db, item)
     ) {
       const result: AppResult = {
         summary: `App input ${item.id} could not complete ${stage}: ${message}`,
@@ -541,6 +543,8 @@ export class AppInboxHost {
         topicId: item.topicId,
       });
       try {
+        const receipt = this.get(item.id);
+        if (receipt?.handling?.phase === "undelivered") this.#notifyDeliveryReview(receipt);
         resolveAppInboxRecovery(this.#db, item.id, "input-admission", now);
       } catch {
         // The committed Task link is authoritative; recovery bookkeeping
@@ -550,7 +554,9 @@ export class AppInboxHost {
       if (error instanceof AppTaskAdmissionError) {
         const result = stateTransaction(this.#db, () => {
           recordAppInboxRecoveryFailure(this.#db, item.id, "input-admission", error.message, this.#now());
-          return rejectTaskInput(this.#db, item, error, this.#now());
+          const rejection = rejectTaskInput(this.#db, item, error, this.#now());
+          if (rejection && isAdmissionReview(this.#db, item)) this.#suppressRejection(item);
+          return rejection;
         });
         if (result) this.#reportRejection(this.get(item.id)!);
         return;
@@ -559,9 +565,38 @@ export class AppInboxHost {
     }
   }
 
+  #notifyDeliveryReview(item: AppInboxItem): void {
+    const now = this.#now();
+    if (!item.result || item.reviewAt === undefined || item.reviewAt > now || !this.#onRequestUpdated) return;
+    // Claim a bounded retry before publication. Replay after a lost acknowledgment
+    // uses the same notice key; notification never settles the subject.
+    const retry = now + 300_000;
+    if (!this.#db.prepare("UPDATE app_inbox_items SET review_at = ? WHERE id = ? AND review_at = ?")
+      .run(retry, item.id, item.reviewAt).changes) return;
+    try {
+      if (this.#onRequestUpdated(item, item.result, "done") === true)
+        this.#db.prepare("UPDATE app_inbox_items SET review_at = NULL WHERE id = ? AND review_at = ?")
+          .run(item.id, retry);
+    } catch {
+      // The receipt is independently visible through task_inspect.
+    }
+  }
+
+  #suppressRejection(item: AppInboxItem): void {
+    const now = this.#now();
+    this.#db.prepare(`UPDATE app_inbox_items SET recovery_json =
+      json_set(recovery_json, '$."input-admission".suppressedAt', ?), changed_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'done' AND json_extract(handling, '$.phase') = 'failed'
+        AND json_extract(recovery_json, '$."input-admission".reportedAt') IS NULL`)
+      .run(now, now, now, item.id);
+  }
+
   #reportRejection(item: AppInboxItem): void {
     const evidence = item.recovery?.["input-admission"];
     if (!item.result || !evidence || evidence.reportedAt !== undefined) return;
+    if (evidence.suppressedAt !== undefined) return;
+    // Repair receipts rejected before suppression was recorded atomically.
+    if (isAdmissionReview(this.#db, item)) return this.#suppressRejection(item);
     try {
       const result = { ...item.result, facts: [
         ...(item.result.facts ?? []), `recovery-fingerprint:${evidence.fingerprint}`,
@@ -591,17 +626,20 @@ export class AppInboxHost {
         AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
         AND (available_at IS NULL OR available_at <= ?)
         UNION ALL
-        SELECT id FROM app_inbox_items INDEXED BY idx_app_inbox_rejected_feedback
+        SELECT id FROM app_inbox_items INDEXED BY idx_app_inbox_rejected_feedback_pending
         WHERE execution_task_id IS NULL AND status = 'done' AND waiting_on_kind IS NULL
           AND json_extract(handling, '$.phase') = 'failed'
           AND json_extract(recovery_json, '$."input-admission".fingerprint') IS NOT NULL
           AND json_extract(recovery_json, '$."input-admission".reportedAt') IS NULL
-          AND (review_at IS NULL OR review_at <= ?))
+          AND json_extract(recovery_json, '$."input-admission".suppressedAt') IS NULL
+          AND (review_at IS NULL OR review_at <= ?)
+        UNION ALL
+        ${DUE_DELIVERY_REVIEWS})
         WHERE 1 = 1
         ${this.#admissionCursor ? "AND id > ?" : ""}
       ORDER BY id LIMIT 64`,
         )
-        .all(now, now, now, ...(this.#admissionCursor ? [this.#admissionCursor] : []));
+        .all(now, now, now, now, ...(this.#admissionCursor ? [this.#admissionCursor] : []));
     let rows = readPage();
     if (!rows.length && this.#admissionCursor) {
       this.#admissionCursor = undefined;

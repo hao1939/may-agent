@@ -399,6 +399,20 @@ for (const [source, kind] of [
   });
 }
 
+it("keeps Telegram questions as feedback and records an exact rejection only once", async () => {
+  const f = fixture();
+  await inputRuntime(f);
+  const context = { source: "telegram", approvalAuthorization: authorization("human") };
+  const question = f.events.publish(humanReply(f, "What happens if I reject?", "question"), context);
+  expect(question.delivery).toBe("accepted");
+  expect(question.approval).toBeUndefined();
+  const rejection = humanReply(f, "reject", "rejection");
+  const receipt = f.events.publish(rejection, context);
+  expect(receipt.approval).toMatchObject({ decision: "reject" });
+  expect(f.events.publish(rejection, context)).toEqual(receipt);
+  expect(f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE event_type = 'project.approval.submitted'").get()?.n).toBe(1);
+});
+
 it("preserves stale, unauthorized and unbound input without approving a replacement", async () => {
   const f = fixture();
   await inputRuntime(f);

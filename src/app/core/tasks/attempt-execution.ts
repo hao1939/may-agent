@@ -18,6 +18,7 @@ import { createRuntimeAppRead, readRuntimeTaskView } from "../reads/app-read.js"
 import { boundedAppRequestConversation } from "../reads/conversation-context.js";
 import { readTaskWorkload, runtimeWorkloadSource } from "../reads/task-workload.js";
 import { listConversationInputRequests } from "../state/conversation-requests.js";
+import { attemptSessionIds } from "./app-task-state.js";
 import { readAppConversationResource, readConversationContext } from "../state/conversations.js";
 import {
   readAppTaskLiveEvent,
@@ -30,7 +31,8 @@ import {
   type AppTaskEmission,
   type AppTaskEvents,
 } from "./app-task-emitter.js";
-import { readTaskInputs } from "./app-task-inputs.js";
+import { readTaskInputs, taskInputAdmissionKeys } from "./app-task-inputs.js";
+import { loadPersistedEvent } from "../events/persisted.js";
 import { type AppTaskExecutionPaths } from "./app-task-output-paths.js";
 import {
   APP_TASK_ATTEMPT_LEASE_DURATION_MS,
@@ -43,7 +45,7 @@ import {
   type AppTaskLiveSnapshot,
 } from "./app-task-reconciler.js";
 import { ResourceTaskMutationStaleError } from "./app-task-store.js";
-import type { WorkflowCapability } from "./execution.js";
+import type { TaskAgentInput, WorkflowCapability } from "./execution.js";
 import { normalizeTaskHandlerResult, type TaskCapabilityRun } from "./result.js";
 import { appTaskConfig, configuredRegistryEntries, type AppTaskRuntimeDescriptor } from "./runtime-definition.js";
 import type { AppTaskRuntimeOptions } from "./runtime-options.js";
@@ -564,7 +566,7 @@ export async function runTaskExecutorAttempt(
   }
 }
 
-export async function runTaskAgent(input: TaskHandlerInput): Promise<TaskCapabilityRun> {
+export async function runTaskAgent(input: TaskHandlerInput, retryTask?: TaskAgentInput["retryTask"]): Promise<TaskCapabilityRun> {
   const { opts, descriptor, claim, ...execution } = input;
   const agentRunner = opts.agents ?? opts.runner;
   const taskAgent = claim.agent.includes("/") ? claim.agent : `${descriptor.id}/${claim.agent}`;
@@ -595,7 +597,22 @@ export async function runTaskAgent(input: TaskHandlerInput): Promise<TaskCapabil
   let preflightReviewAt: number | undefined;
   const report = await agentRunner.execute({
     ...execution,
+    retryTask,
     attempt: { ...execution.attempt, role: agentRunner.role(taskAgent) },
+    priorExecution() {
+      const prior = descriptor.resourceStore.lastSessionAttempt(claim.taskId, claim.attemptId);
+      if (!prior) return;
+      const live = (prior.acceptedResult?.acceptedLiveEventIds ?? []).flatMap(eventId => {
+        const event = loadPersistedEvent(descriptor.resourceStore.db, eventId, opts.persistDir);
+        return event ? [{ observedAt: prior.startedAt, event: { ...event } }] : [];
+      });
+      return {
+        sessions: attemptSessionIds(prior),
+        attemptId: prior.metadata.id,
+        running: prior.state === "running",
+        assignedKeys: taskInputAdmissionKeys([...(prior.events ?? []), ...live], prior.continuedInputKeys),
+      };
+    },
     executionTimeoutMs: input.attempt.maxAttemptMs ?? APP_TASK_AGENT_TIMEOUT_MS,
     descriptor: {
       id: descriptor.id,

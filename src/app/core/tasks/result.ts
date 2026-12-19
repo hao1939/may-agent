@@ -24,7 +24,7 @@ export type TaskCapabilityRun = {
   handlerBlocked?: true;
   /** Host provenance: a Task-blind public run explicitly returned done. */
   hostCompletion?: "finite-done";
-  workspacePreparationFailed?: boolean;
+  workspacePreparationFailed?: "WorkspacePreparationFailed" | "UnsafeTaskWorkspace";
   workspaceFinalizationFailed?: boolean;
   settlementFailed?: boolean;
 };

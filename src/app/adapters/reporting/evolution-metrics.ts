@@ -43,6 +43,7 @@ export function terminalAttemptWindowPredicateSql(startSql: string, endSql: stri
 export const HOST_ATTEMPT_FAILURE_REASONS = [
   "HandlerResultSettlementFailed",
   "WorkspacePreparationFailed",
+  "UnsafeTaskWorkspace",
   "WorkspaceFinalizationFailed",
   "HandlerUnavailable",
   "terminal-agent-session-expired-lease-requeued",

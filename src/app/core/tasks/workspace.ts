@@ -15,6 +15,8 @@ export type TaskWorkspaceConstraint = {
   retryAt: number;
 };
 
+export class UnsafeTaskWorkspaceError extends Error {}
+
 export class TaskWorkspaceDeferredError extends Error {
   constructor(readonly constraint: TaskWorkspaceConstraint) {
     super(`Insufficient worktree capacity for ${constraint.repoDir}: ${constraint.availableBytes} bytes available, ${constraint.requiredBytes} bytes required for ${constraint.commit}`);

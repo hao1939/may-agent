@@ -31,6 +31,22 @@ event emission and output-path helpers live beside their lifecycle callers.
 `execution.ts` and `workspace.ts` are private contracts; concrete implementations
 live in `adapters/` and `conversations/`, selected in `composition/task-execution.ts`.
 
+Git Apps can return `false` from the pure `tasks.refreshAgentRemote(task)`
+policy for direct managed work that can start from local refs. Both admission
+and preparation still require an isolated worktree and enforce capacity and
+lineage. This is not a retry on a stale copy after an error. The owner must
+verify current upstream state before relying on it. Workflows, registered
+executors and the default direct path keep their existing refresh rules.
+
+`tasks.ownerRetry: true` binds `task_retry` only to the App-local owner in a
+direct managed Task, not to helpers or workflows. Use `task_inspect` to read
+the target's exact App, Task, generation and resource version. The running
+owner may requeue another exhausted Task in that active App. A durable control
+receipt permits one owner renewal per target generation, not per caller.
+Replay of the same request returns the original receipt. The ordinary retry
+policy then applies. A second exhaustion needs operator attention. Requeue
+is not completion: verify the outcome and outstanding caller returns.
+
 ## Worker supervision
 
 Execution adapters enforce the effective App `tasks.maxAttemptMs`, their bounded

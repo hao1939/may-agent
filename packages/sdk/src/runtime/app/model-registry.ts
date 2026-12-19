@@ -61,20 +61,94 @@ export type ProviderJsonEntry = {
   models?: ModelJsonEntry[];
 };
 
-/** Pi-style declarative models.json schema (`providers.<id>.models[]`). */
+/** Pi-style declarative models.json schema (`providers.<id>.models[]`, direct `defaultModel`/`agents` bindings, and optional legacy `roles`). */
 export type ModelsJsonConfig = {
-  providers: Record<string, ProviderJsonEntry>;
+  providers?: Record<string, ProviderJsonEntry>;
+  /** Deployment-wide default model ID used for any agent without a more specific binding. */
+  defaultModel?: string;
+  /** Direct runtime agent-to-model bindings (`"<agent>"` or `"<appId>/<agent>"` -> concrete model ID). */
+  agents?: Record<string, string>;
+  /** Legacy logical role aliases (e.g. `strong`, `coding`, `fast`) mapped to concrete model IDs in the registry. */
+  roles?: Record<string, string>;
 };
 
+export type AgentModelBindings = {
+  defaultModel?: string;
+  agents: Record<string, string>;
+};
+
+const AGENT_MODEL_BINDINGS_SYMBOL = Symbol.for("may-agent.modelRegistry.bindings");
+const FORBIDDEN_BINDING_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+export function getModelRegistryBindings(
+  models: Record<string, ModelWithApiKey>,
+): AgentModelBindings | undefined {
+  return (models as Record<symbol, AgentModelBindings | undefined>)[AGENT_MODEL_BINDINGS_SYMBOL];
+}
+
+export function copyModelRegistryBindings(
+  target: Record<string, ModelWithApiKey>,
+  source: Record<string, ModelWithApiKey>,
+): void {
+  const bindings = getModelRegistryBindings(source);
+  if (bindings) {
+    Object.defineProperty(target, AGENT_MODEL_BINDINGS_SYMBOL, {
+      value: { defaultModel: bindings.defaultModel, agents: { ...bindings.agents } } satisfies AgentModelBindings,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  } else {
+    delete (target as Record<symbol, unknown>)[AGENT_MODEL_BINDINGS_SYMBOL];
+  }
+}
+
+/**
+ * Resolve the concrete model for an agent using runtime bindings first:
+ *   1. `models.json` `agents["<appId>/<name>"]` (App-scoped binding)
+ *   2. `models.json` `agents["<name>"]` (agent-name binding)
+ *   3. `agent.json` `model` (optional explicit declaration / legacy role)
+ *   4. `models.json` `defaultModel` (deployment fallback)
+ */
+export function resolveAgentModel(
+  models: Record<string, ModelWithApiKey>,
+  target: { name: string; appId?: string; configModel?: string },
+): { modelId: string; model: ModelWithFallback } | null {
+  const bindings = getModelRegistryBindings(models);
+  const candidates: string[] = [];
+  if (bindings) {
+    if (target.appId) {
+      const scoped = bindings.agents[`${target.appId}/${target.name}`];
+      if (scoped) candidates.push(scoped);
+    }
+    const named = bindings.agents[target.name];
+    if (named) candidates.push(named);
+  }
+  if (target.configModel?.trim()) {
+    candidates.push(target.configModel.trim());
+  }
+  if (bindings?.defaultModel) {
+    candidates.push(bindings.defaultModel);
+  }
+  for (const key of candidates) {
+    if (Object.prototype.hasOwnProperty.call(models, key) && models[key]) {
+      return { modelId: key, model: models[key] as ModelWithFallback };
+    }
+  }
+  return null;
+}
+
 export type CreateModelRegistryOptions = {
-  /** Explicit path to a pi-style models.json overlay file. */
+  /** Explicit path to a single deployment-local models.json file (loaded standalone, no overlay). */
   modelsFile?: string;
-  /** Shared definition root containing optional `models.json`. Takes precedence over `env.MAY_MODELS_FILE` so pinned releases never read mutable external files. */
+  /** Legacy shared definition root containing optional `models.json` (used only when no deployment-local models.json is configured). */
   sharedRoot?: string;
-  /** Inline pi-style overlay config (useful for isolated tests without temporary files). */
+  /** Inline pi-style config (useful for isolated tests without temporary files). */
   config?: ModelsJsonConfig;
-  /** Initial caller-supplied models merged before the overlay so `enabled: false` removes matching entries. */
+  /** Initial caller-supplied models merged before legacy/inline overlays so `enabled: false` removes matching entries. */
   baseModels?: Record<string, ModelWithApiKey>;
+  /** Caller-supplied model overrides applied after file loading and before fallback linking and role resolution. */
+  overrideModels?: Record<string, ModelWithApiKey>;
 };
 
 const UNPRICED_COST = {
@@ -128,15 +202,22 @@ export function applyModelsJsonConfig(
   config: ModelsJsonConfig,
   env: NodeJS.ProcessEnv,
   pendingFallbacks: Map<string, string>,
+  pendingRoles?: Map<string, string>,
+  pendingBindings?: { defaultModel?: string; agents: Map<string, string> },
 ): void {
   const defaultBaseUrl = env.MODEL_BASE_URL || "http://localhost:4000";
   const defaultApiKey = env.MODEL_API_KEY || "not-needed";
 
-  if (!config || typeof config !== "object" || !config.providers || typeof config.providers !== "object") {
-    throw new Error("models.json requires a top-level 'providers' object");
+  const hasProviders = Boolean(config && typeof config === "object" && config.providers && typeof config.providers === "object");
+  const hasRoles = Boolean(config && typeof config === "object" && config.roles && typeof config.roles === "object");
+  const hasBindings = Boolean(
+    config && typeof config === "object" && (config.defaultModel !== undefined || (config.agents && typeof config.agents === "object")),
+  );
+  if (!hasProviders && !hasRoles && !hasBindings) {
+    throw new Error("models.json requires a top-level 'providers', 'defaultModel', 'agents', or 'roles' entry");
   }
 
-  for (const [providerId, provider] of Object.entries(config.providers)) {
+  for (const [providerId, provider] of Object.entries(config.providers ?? {})) {
     if (!provider || typeof provider !== "object") continue;
     const endpoint = resolveProviderEndpoint(providerId, provider, env, defaultBaseUrl, defaultApiKey);
     if (!endpoint) continue;
@@ -219,12 +300,45 @@ export function applyModelsJsonConfig(
       }
     }
   }
+
+  if (pendingRoles && config.roles) {
+    for (const [rawRole, rawTarget] of Object.entries(config.roles)) {
+      const role = rawRole.trim();
+      const target = typeof rawTarget === "string" ? rawTarget.trim() : "";
+      if (!role || !target) {
+        throw new Error(`Role '${rawRole}' in models.json requires a non-empty target model ID`);
+      }
+      pendingRoles.set(role, target);
+    }
+  }
+
+  if (pendingBindings) {
+    if (config.defaultModel !== undefined) {
+      const target = typeof config.defaultModel === "string" ? config.defaultModel.trim() : "";
+      if (!target) {
+        throw new Error("defaultModel in models.json must be a non-empty model ID");
+      }
+      pendingBindings.defaultModel = target;
+    }
+    if (config.agents) {
+      for (const [rawAgent, rawTarget] of Object.entries(config.agents)) {
+        const agentKey = rawAgent.trim();
+        const target = typeof rawTarget === "string" ? rawTarget.trim() : "";
+        if (!agentKey || FORBIDDEN_BINDING_KEYS.has(agentKey) || !target) {
+          throw new Error(`Agent binding '${rawAgent}' in models.json requires a valid agent name and non-empty model ID`);
+        }
+        pendingBindings.agents.set(agentKey, target);
+      }
+    }
+  }
 }
 
 /**
- * Build the active model registry from the SDK's declarative `default-models.json`
- * baseline plus an optional `pi-agent`-style `shared/models.json` overlay
- * (`options.config`, `options.modelsFile`, `env.MAY_MODELS_FILE`, or `options.sharedRoot/models.json`).
+ * Build the active model registry from a single deployment-local `models.json` file
+ * (`options.modelsFile` or `env.MAY_MODELS_FILE`) with zero multi-file overlaying.
+ * Falls back to the SDK's `default-models.json` (optionally with legacy
+ * `options.sharedRoot/models.json` or inline `options.config`) only when no
+ * deployment-local `models.json` is configured.
  */
 export function createModelRegistry(
   env: NodeJS.ProcessEnv = process.env,
@@ -232,57 +346,123 @@ export function createModelRegistry(
 ): ModelRegistry {
   const registry: ModelRegistry = {};
   const pendingFallbacks = new Map<string, string>();
+  const pendingRoles = new Map<string, string>();
+  const pendingBindings: { defaultModel?: string; agents: Map<string, string> } = { agents: new Map() };
 
-  applyModelsJsonConfig(registry, defaultModels as unknown as ModelsJsonConfig, env, pendingFallbacks);
+  const explicitFile = options?.modelsFile?.trim();
+  const envFile = env.MAY_MODELS_FILE?.trim();
+  const localFile = options?.config ? undefined : (explicitFile || envFile);
 
-  if (options?.baseModels) {
-    for (const [id, model] of Object.entries(options.baseModels)) {
-      pendingFallbacks.delete(id);
-      const copy = { ...model } as ModelWithFallback;
-      if (copy.fallbackModel?.id) {
-        pendingFallbacks.set(id, copy.fallbackModel.id);
-        delete copy.fallbackModel;
+  let sourceLabel = "default-models.json";
+  if (localFile) {
+    // Single deployment-local models.json: load standalone with zero cloud-default leakage or overlaying.
+    const parsed = JSON.parse(readFileSync(localFile, "utf8")) as ModelsJsonConfig;
+    sourceLabel = localFile;
+    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks, pendingRoles, pendingBindings);
+  } else {
+    applyModelsJsonConfig(registry, defaultModels as unknown as ModelsJsonConfig, env, pendingFallbacks, pendingRoles, pendingBindings);
+
+    if (options?.baseModels) {
+      const inherited = getModelRegistryBindings(options.baseModels);
+      if (inherited?.defaultModel) pendingBindings.defaultModel = inherited.defaultModel;
+      if (inherited?.agents) {
+        for (const [k, v] of Object.entries(inherited.agents)) pendingBindings.agents.set(k, v);
       }
-      registry[id] = copy;
+      for (const [key, model] of Object.entries(options.baseModels)) {
+        // Ignore previously resolved role aliases when a registry is round-tripped.
+        if (model.id !== key && options.baseModels[model.id] === model) continue;
+        pendingFallbacks.delete(key);
+        const copy = { ...model } as ModelWithFallback;
+        if (copy.fallbackModel?.id) {
+          pendingFallbacks.set(key, copy.fallbackModel.id);
+          delete copy.fallbackModel;
+        }
+        registry[key] = copy;
+      }
+    }
+
+    if (options?.config) {
+      sourceLabel = "inline models config";
+      applyModelsJsonConfig(registry, options.config, env, pendingFallbacks, pendingRoles, pendingBindings);
+    } else if (options?.sharedRoot !== undefined) {
+      const sharedModelsFile = join(options.sharedRoot, "models.json");
+      if (existsSync(sharedModelsFile)) {
+        const parsed = JSON.parse(readFileSync(sharedModelsFile, "utf8")) as ModelsJsonConfig;
+        sourceLabel = sharedModelsFile;
+        applyModelsJsonConfig(registry, parsed, env, pendingFallbacks, pendingRoles, pendingBindings);
+      }
     }
   }
 
-  let overlayLabel = "default-models.json";
-  if (options?.config) {
-    overlayLabel = "inline models config";
-    applyModelsJsonConfig(registry, options.config, env, pendingFallbacks);
-  } else if (options?.modelsFile?.trim()) {
-    const explicitFile = options.modelsFile.trim();
-    const parsed = JSON.parse(readFileSync(explicitFile, "utf8")) as ModelsJsonConfig;
-    overlayLabel = explicitFile;
-    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
-  } else if (options?.sharedRoot !== undefined) {
-    const sharedModelsFile = join(options.sharedRoot, "models.json");
-    if (existsSync(sharedModelsFile)) {
-      const parsed = JSON.parse(readFileSync(sharedModelsFile, "utf8")) as ModelsJsonConfig;
-      overlayLabel = sharedModelsFile;
-      applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
+  // Apply caller overrides before fallback linking and role/binding resolution so both
+  // fallbacks and bindings see caller-only models and overridden concrete endpoints.
+  if (options?.overrideModels) {
+    const overrideBindings = getModelRegistryBindings(options.overrideModels);
+    if (overrideBindings?.defaultModel) pendingBindings.defaultModel = overrideBindings.defaultModel;
+    if (overrideBindings?.agents) {
+      for (const [k, v] of Object.entries(overrideBindings.agents)) pendingBindings.agents.set(k, v);
     }
-  } else if (env.MAY_MODELS_FILE?.trim()) {
-    const envModelsFile = env.MAY_MODELS_FILE.trim();
-    const parsed = JSON.parse(readFileSync(envModelsFile, "utf8")) as ModelsJsonConfig;
-    overlayLabel = envModelsFile;
-    applyModelsJsonConfig(registry, parsed, env, pendingFallbacks);
+    for (const [key, model] of Object.entries(options.overrideModels)) {
+      if (model.id !== key && options.overrideModels[model.id] === model) continue;
+      pendingFallbacks.delete(key);
+      registry[key] = model as ModelWithFallback;
+    }
   }
+
+  const concreteIds = new Set(Object.keys(registry));
 
   for (const [modelId, fallbackId] of pendingFallbacks.entries()) {
-    const source = registry[modelId];
-    if (!source) continue;
-    const target = registry[fallbackId];
-    if (!target) {
-      throw new Error(`Model '${modelId}' in ${overlayLabel} references unknown fallback '${fallbackId}'`);
+    if (!concreteIds.has(modelId)) continue;
+    const source = registry[modelId]!;
+    if (!concreteIds.has(fallbackId)) {
+      throw new Error(`Model '${modelId}' in ${sourceLabel} references unknown fallback '${fallbackId}'`);
     }
+    const target = registry[fallbackId]!;
     if (target.baseUrl !== source.baseUrl || target.apiKey !== source.apiKey) {
       throw new Error(
-        `Model '${modelId}' in ${overlayLabel} cannot use fallback '${fallbackId}' across different baseUrl or apiKey credentials`,
+        `Model '${modelId}' in ${sourceLabel} cannot use fallback '${fallbackId}' across different baseUrl or apiKey credentials`,
       );
     }
     source.fallbackModel = target;
   }
+
+  for (const [role, targetId] of pendingRoles.entries()) {
+    if (concreteIds.has(role)) {
+      throw new Error(`Role '${role}' in ${sourceLabel} conflicts with existing concrete model ID '${role}'`);
+    }
+    if (!concreteIds.has(targetId)) {
+      throw new Error(`Role '${role}' in ${sourceLabel} references unknown target model '${targetId}'`);
+    }
+    // Map the logical role directly to the concrete ModelWithFallback so runtime
+    // context, transcripts, and execution_usage always record the true provider/id.
+    registry[role] = registry[targetId]!;
+  }
+
+  if (pendingBindings.defaultModel !== undefined && !concreteIds.has(pendingBindings.defaultModel)) {
+    throw new Error(
+      `defaultModel '${pendingBindings.defaultModel}' in ${sourceLabel} references unknown concrete model`,
+    );
+  }
+  const validatedAgents: Record<string, string> = Object.create(null);
+  for (const [agentKey, targetId] of pendingBindings.agents.entries()) {
+    if (!concreteIds.has(targetId)) {
+      throw new Error(
+        `Agent binding '${agentKey}' in ${sourceLabel} references unknown concrete model '${targetId}'`,
+      );
+    }
+    validatedAgents[agentKey] = targetId;
+  }
+  if (pendingBindings.defaultModel !== undefined || Object.keys(validatedAgents).length > 0) {
+    Object.defineProperty(registry, AGENT_MODEL_BINDINGS_SYMBOL, {
+      value: {
+        ...(pendingBindings.defaultModel !== undefined ? { defaultModel: pendingBindings.defaultModel } : {}),
+        agents: validatedAgents,
+      } satisfies AgentModelBindings,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+
   return registry;
 }

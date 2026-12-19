@@ -6,9 +6,11 @@ import {
   agentsRootForAgentDir,
   buildAgentDefinition,
   canonicalCallableName,
+  copyModelRegistryBindings,
   createModelRegistry,
   listRuntimeAgentDirectories,
   readFileWritePolicy,
+  resolveAgentModel,
 } from "@may-agent/sdk/runtime";
 import type { ModelWithApiKey, SubagentDefinition } from "@may-agent/sdk/runtime";
 import type { AppRegistry } from "../core/apps/registry.js";
@@ -22,6 +24,7 @@ function getStableBaseModels(target: Record<string, ModelWithApiKey>): Record<st
   let base = baseModelsByTarget.get(target);
   if (!base) {
     base = { ...target };
+    copyModelRegistryBindings(base, target);
     baseModelsByTarget.set(target, base);
   }
   return base;
@@ -120,10 +123,12 @@ export async function prepareAgents(
   const allErrors: ValidationError[] = [];
   let models: Record<string, ModelWithApiKey>;
   try {
-    models =
-      hasReleaseModelsFile || !hasCustomBaseModels
-        ? createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels })
-        : { ...baseModels };
+    if (hasReleaseModelsFile || !hasCustomBaseModels) {
+      models = createModelRegistry(process.env, { sharedRoot: effectiveSharedRoot, baseModels });
+    } else {
+      models = { ...baseModels };
+      copyModelRegistryBindings(models, baseModels);
+    }
   } catch (error) {
     allErrors.push({
       agent: "shared/models.json",
@@ -148,7 +153,7 @@ export async function prepareAgents(
     const config = readCandidate(source.dir, source.name, allErrors);
     if (!config) continue;
     if (requestedNames && !requestedNames.has(config.name)) continue;
-    allErrors.push(...validateAgentConfig(config, models, agentsRoot));
+    allErrors.push(...validateAgentConfig(config, models, agentsRoot, source.projectId));
 
     const canonicalName = canonicalCallableName(source.projectId, config.name);
     const prior = selected.get(canonicalName);
@@ -178,10 +183,18 @@ export async function prepareAgents(
           throw new Error("cron.json handlers are retired; move App duties to schedules/observers before upgrading");
       }
       const effectiveProjectRoot = agentProjectRoot(source, projectRoot);
+      const resolvedModel = resolveAgentModel(models, {
+        name: config.name,
+        appId: source.projectId,
+        configModel: config.model,
+      });
+      if (!resolvedModel) {
+        throw new Error(`No model resolved for agent "${config.name}"`);
+      }
       const definition = await buildAgentDefinition({
         config,
         source,
-        model: models[config.model],
+        model: resolvedModel.model,
         tools: await buildTools(config, {
           ...opts,
           fileWritePolicy,
@@ -244,6 +257,7 @@ export function publishAgentGeneration(
       .filter((entry): entry is readonly [string, SubagentDefinition] => Boolean(entry[1])),
   );
   const previousModels = generation.models ? { ...opts.models } : undefined;
+  if (previousModels) copyModelRegistryBindings(previousModels, opts.models);
   const nextNames = new Set(
     generation.definitions.map((definition) => canonicalCallableName(definition.projectId, definition.name)),
   );
@@ -253,6 +267,7 @@ export function publishAgentGeneration(
         if (!(key in generation.models)) delete opts.models[key];
       }
       Object.assign(opts.models, generation.models);
+      copyModelRegistryBindings(opts.models, generation.models);
     }
     for (const name of agentNames()) {
       if (!nextNames.has(name)) unregister(name);
@@ -262,6 +277,7 @@ export function publishAgentGeneration(
     if (previousModels) {
       for (const key of Object.keys(opts.models)) delete opts.models[key];
       Object.assign(opts.models, previousModels);
+      copyModelRegistryBindings(opts.models, previousModels);
     }
     for (const name of agentNames()) {
       if (!previous.has(name)) unregister(name);
@@ -278,6 +294,7 @@ export function publishAgentGeneration(
       if (previousModels) {
         for (const key of Object.keys(opts.models)) delete opts.models[key];
         Object.assign(opts.models, previousModels);
+        copyModelRegistryBindings(opts.models, previousModels);
       }
       for (const name of agentNames()) {
         if (!previous.has(name)) unregister(name);

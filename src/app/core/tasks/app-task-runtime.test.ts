@@ -76,6 +76,7 @@ import {
   completeAppTask,
   deferAppTask,
   failAppTaskAttempt,
+  retryFailedAppTask,
   observeAppTaskIntent,
   readAppTaskAdmissionOutcome,
   readAppTaskIntent,
@@ -5415,10 +5416,24 @@ describe("canonical App task runtime", () => {
   });
 
   it.each([
+    ...["may", "alex"].map(detached => ({ name: `${detached} detached retry`, detached,
+      agent: true, git: true, branch: "main", expectedBase: "main" })),
     { name: "executor uses App branch", git: true, branch: "main", expectedBase: "main" },
     { name: "executor defaults to dev", git: true, expectedBase: "dev" },
     { name: "local executor needs no worktree", git: false },
     { name: "local executor needs no workspace backend", git: false, withoutBackend: true },
+    {
+      name: "direct agent acts in isolation with an unavailable origin",
+      agent: true, git: true, branch: "main", missingRemote: true, localStart: true, expectedBase: "main",
+    },
+    {
+      name: "direct agent requires a reachable origin by default",
+      agent: true, git: true, branch: "main", missingRemote: true, preparationFails: true,
+    },
+    {
+      name: "agent refresh policy does not change workflow checkout",
+      workspace: "task", git: true, branch: "main", missingRemote: true, localStart: true, preparationFails: true,
+    },
     {
       name: "agent does not run until its workspace backend is restored",
       agent: true,
@@ -5493,6 +5508,15 @@ describe("canonical App task runtime", () => {
     const runtimeOptions: Parameters<typeof installAppTaskRuntimes>[0] = {
       ...options(f, bus),
       ...(scenario.withoutBackend ? { workspaces: undefined } : {}),
+      ...(scenario.detached === "alex" ? { workspaces: {
+        ...gitTaskWorkspaces,
+        async prepare(input: Parameters<typeof gitTaskWorkspaces.prepare>[0]) {
+          try { return await gitTaskWorkspaces.prepare(input); }
+          catch (error) {
+            throw new AggregateError([error, new Error("rollback failed")], `Preparation and rollback failed: ${String(error)}`);
+          }
+        },
+      } } : {}),
       agentsRoot,
       sharedRoot: join(f.root, "shared"),
       installControllers: false,
@@ -5505,6 +5529,11 @@ describe("canonical App task runtime", () => {
               snapshot() { return this; },
               async execute({ attempt }: Parameters<TaskAgentRunner["execute"]>[0]) {
                 executorCwd = attempt.cwd;
+                if (scenario.localStart) {
+                  writeFileSync(join(attempt.cwd, "probe.txt"), "owner action");
+                  expect(existsSync(join(f.appDir, "probe.txt"))).toBe(false);
+                  rmSync(join(attempt.cwd, "probe.txt"));
+                }
                 return {
                   handlerResult: {
                     state: "converged" as const,
@@ -5532,6 +5561,7 @@ describe("canonical App task runtime", () => {
             appDir: f.appDir,
             definition: {
               ...definition(),
+              ...(scenario.localStart ? { tasks: { refreshAgentRemote: () => false } } : {}),
               workspace: scenario.git
                 ? { kind: "git", localPath: ".", ...(scenario.branch ? { branch: scenario.branch } : {}) }
                 : { kind: "local", localPath: "." },
@@ -5542,7 +5572,7 @@ describe("canonical App task runtime", () => {
     };
     await installAppTaskRuntimes(runtimeOptions);
     const config = loadedTaskConfig(f);
-    const taskId = "work/workspace-admission";
+    const taskId = `work/${scenario.detached ?? "workspace-admission"}`;
     observeAppTaskIntent(config, {
       appAgent: "sample-owner",
       intent: {
@@ -5555,13 +5585,31 @@ describe("canonical App task runtime", () => {
       },
     });
     setSystemTime(new Date());
-    const reconciliation = reconcileLoadedAppTaskOnce({
+    const reconcile = () => reconcileLoadedAppTaskOnce({
       bus,
       appId: "sample",
       taskId,
       dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" },
     });
-    await reconciliation;
+    if (scenario.detached) {
+      const { metadata } = await gitTaskWorkspaces.prepare({ repoDir: f.appDir,
+        workspaceRoot: join(f.root, "worktrees", "sample"), taskId, generation: 1, baseBranch: "main" });
+      const git = (...args: string[]) => promisify(execFile)("git", ["-C", metadata.path, ...args], { timeout: 10_000 });
+      await git("switch", "--detach");
+      await git("branch", "-d", metadata.branch);
+      await reconcile();
+      const failed = config.resourceStore.readTask(taskId)!;
+      expect(executorCwd).toBeUndefined();
+      expect(failed.status.summary).toContain(metadata.branch);
+      expect(failed.status).toMatchObject({ phase: "attention", retryExhausted: { failures: 1 } });
+      expect(failed.status.executionRetryAt).toBeUndefined();
+      await reconcile();
+      expect(Object.keys(readTaskSnapshot(config).attempts ?? {})).toHaveLength(1);
+      await git("switch", "-c", metadata.branch);
+      retryFailedAppTask(config, { appId: "sample", taskId, expectedGeneration: failed.metadata.generation,
+        expectedResourceVersion: failed.metadata.resourceVersion });
+    }
+    await reconcile();
     const tree = readTaskSnapshot(config);
     if (scenario.preparationFails) {
       expect(tree.resources?.[taskId]?.status).toMatchObject({
@@ -5624,9 +5672,14 @@ describe("canonical App task runtime", () => {
           dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" },
         });
         const recovered = readTaskSnapshot(config);
-        expect(readAcceptedRuntimeAttempt(config, taskId)?.acceptedResult?.summary).toBe("Fixture executor ran");
+        expect(readAcceptedRuntimeAttempt(config, taskId)?.acceptedResult?.summary).toBe(
+          scenario.workspace ? "Fixture workflow ran" : "Fixture executor ran",
+        );
         expect(Object.keys(recovered.attempts ?? {})).toHaveLength(2);
-        expect(executorCwd).toBeDefined();
+        if (scenario.workspace) {
+          const attempt = readAcceptedRuntimeAttempt(config, taskId)!;
+          expect(attempt.acceptedResult?.facts).toContain(attempt.workspace!.path);
+        } else expect(executorCwd).toBeDefined();
         expect((await privateRefs()).stdout.trim()).toBe("");
       }
       return;

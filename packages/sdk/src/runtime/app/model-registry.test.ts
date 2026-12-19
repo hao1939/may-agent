@@ -95,10 +95,7 @@ describe("model registry", () => {
   it("loads the declarative default-models.json baseline when shared/models.json is absent, and allows enabled:false removal", () => {
     const emptyShared = mkdtempSync(join(tmpdir(), "may-empty-models-"));
     try {
-      const baseline = createModelRegistry(
-        { MAY_MODELS_FILE: join(emptyShared, "conflicting-external-models.json") },
-        { sharedRoot: emptyShared },
-      );
+      const baseline = createModelRegistry({}, { sharedRoot: emptyShared });
       expect(baseline["gemini-4-neon"]?.id).toBe("gemini-4-neon");
       expect(baseline["gpt-6.1-sol"]?.id).toBe("gpt-6.1-sol");
       expect(baseline["claude-opus-5"]?.id).toBe("claude-opus-5");
@@ -352,6 +349,188 @@ describe("model registry", () => {
     } finally {
       rmSync(sharedRoot, { recursive: true, force: true });
     }
+  });
+
+  it("loads a single deployment-local models.json (MAY_MODELS_FILE) standalone with zero cloud-default leakage and resolves logical roles", () => {
+    const dir = mkdtempSync(join(tmpdir(), "may-roles-"));
+    try {
+      const envFile = join(dir, "local-models.json");
+      const localConfig = {
+        providers: {
+          "local-llama": {
+            baseUrl: "http://127.0.0.1:8081/v1",
+            api: "openai-completions",
+            models: [
+              { id: "qwen3-coder-30b", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+              { id: "qwen3-8b", contextWindow: 32_768, maxTokens: 4_096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+            ],
+          },
+        },
+        roles: {
+          strong: "qwen3-coder-30b",
+          coding: "qwen3-coder-30b",
+          fast: "qwen3-8b",
+        },
+      };
+      writeFileSync(envFile, JSON.stringify(localConfig));
+
+      const sharedDir = mkdtempSync(join(tmpdir(), "may-shared-roles-"));
+      try {
+        writeFileSync(
+          join(sharedDir, "models.json"),
+          JSON.stringify({ roles: { strong: "gpt-6.2-sol" } }),
+        );
+        // MAY_MODELS_FILE loads standalone (no cloud defaults or sharedRoot models leak in).
+        const envRegistry = createModelRegistry({ MAY_MODELS_FILE: envFile }, { sharedRoot: sharedDir });
+        expect(envRegistry["strong"]).toBe(envRegistry["qwen3-coder-30b"]);
+        expect(envRegistry["strong"]?.provider).toBe("local-llama");
+        expect(envRegistry["strong"]?.id).toBe("qwen3-coder-30b");
+        expect(envRegistry["fast"]?.id).toBe("qwen3-8b");
+        expect(envRegistry["gpt-6.2-sol"]).toBeUndefined();
+        expect(envRegistry["claude-opus-5"]).toBeUndefined();
+
+        // Round-tripping the returned registry through overrideModels or baseModels ignores role aliases without collision.
+        const roundTripOverride = createModelRegistry(
+          { MAY_MODELS_FILE: envFile },
+          { sharedRoot: sharedDir, overrideModels: envRegistry },
+        );
+        expect(roundTripOverride["strong"]?.id).toBe("qwen3-coder-30b");
+        const roundTripBase = createModelRegistry(
+          {},
+          { baseModels: envRegistry, config: { roles: { strong: "qwen3-coder-30b" } } },
+        );
+        expect(roundTripBase["strong"]?.id).toBe("qwen3-coder-30b");
+      } finally {
+        rmSync(sharedDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves direct runtime defaultModel and agents bindings with app-scoped precedence and allows omitting agent.json model", async () => {
+    const { resolveAgentModel } = await import("./model-registry.js");
+    const { validateAgentConfig } = await import("./loader/agent-config.js");
+    const registry = createModelRegistry(
+      {},
+      {
+        config: {
+          providers: {
+            "local-llama": {
+              baseUrl: "http://127.0.0.1:8081/v1",
+              api: "openai-completions",
+              models: [
+                { id: "m-default", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+                { id: "m-bob", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+                { id: "m-eval", contextWindow: 65_536, maxTokens: 8_192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+              ],
+            },
+          },
+          defaultModel: "m-default",
+          agents: {
+            bob: "m-bob",
+            "alex/evaluator": "m-eval",
+          },
+        },
+      },
+    );
+
+    // Precedence: app-scoped agents["alex/evaluator"] > agents["bob"] > configModel > defaultModel.
+    expect(resolveAgentModel(registry, { name: "evaluator", appId: "alex" })?.model.id).toBe("m-eval");
+    expect(resolveAgentModel(registry, { name: "evaluator", appId: "other" })?.model.id).toBe("m-default");
+    expect(resolveAgentModel(registry, { name: "bob", appId: "alex", configModel: "m-default" })?.model.id).toBe("m-bob");
+    expect(resolveAgentModel(registry, { name: "may" })?.model.id).toBe("m-default");
+
+    // Agent config omitting `model` validates cleanly when defaultModel or agents binding exists.
+    expect(
+      validateAgentConfig(
+        { name: "may", description: "deputy", domain: "ops", tools: ["finish"] },
+        registry,
+        "/tmp",
+        "may",
+      ),
+    ).toEqual([]);
+
+    // Round-tripping through overrideModels preserves defaultModel and agents bindings.
+    const roundTripped = createModelRegistry({}, { overrideModels: registry });
+    expect(resolveAgentModel(roundTripped, { name: "evaluator", appId: "alex" })?.model.id).toBe("m-eval");
+    expect(resolveAgentModel(roundTripped, { name: "may" })?.model.id).toBe("m-default");
+
+    // Rejects unknown defaultModel, unknown agent binding target, and prototype keys.
+    expect(() => createModelRegistry({}, { config: { defaultModel: "missing-model" } })).toThrow(/defaultModel/);
+    expect(() => createModelRegistry({}, { config: { agents: { bob: "missing-model" } } })).toThrow(/Agent binding 'bob'/);
+    expect(() =>
+      createModelRegistry({}, { config: { agents: JSON.parse('{"__proto__":"m-default"}') } }),
+    ).toThrow(/Agent binding/);
+  });
+
+  it("rejects logical roles pointing to an unknown target, inherited prototype name, or another role", () => {
+    for (const roles of [
+      { strong: "does-not-exist" },
+      { strong: "toString" },
+      { strong: "constructor" },
+      { first: "gpt-6.1-sol", second: "first" },
+    ]) {
+      expect(() => createModelRegistry({}, { config: { roles } })).toThrow("unknown target model");
+    }
+  });
+
+  it("rejects logical roles that collide with an existing concrete model ID", () => {
+    expect(() =>
+      createModelRegistry(
+        {},
+        {
+          config: {
+            roles: {
+              "gpt-6.2-sol": "claude-opus-5",
+            },
+          },
+        },
+      ),
+    ).toThrow("conflicts with existing concrete model ID");
+  });
+
+  it("applies overrideModels before fallback linking and role resolution", () => {
+    const customModel = {
+      id: "caller-only-model",
+      name: "Caller Only",
+      api: "openai-completions" as const,
+      provider: "custom-caller" as never,
+      reasoning: false,
+      input: ["text"] as Array<"text" | "image">,
+      contextWindow: 32_768,
+      maxTokens: 4_096,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      baseUrl: "http://localhost:4000",
+      apiKey: "not-needed",
+    };
+    const overriddenFallback = {
+      ...customModel,
+      id: "claude-opus-5",
+      name: "Overridden Fallback",
+    };
+    const registry = createModelRegistry(
+      {},
+      {
+        config: {
+          providers: {
+            "github-copilot": {
+              models: [{ id: "gpt-6.1-sol", fallback: "claude-opus-5" }],
+            },
+          },
+          roles: {
+            custom: "caller-only-model",
+            coding: "gpt-6.1-sol",
+          },
+        },
+        overrideModels: {
+          "caller-only-model": customModel,
+          "claude-opus-5": overriddenFallback,
+        },
+      },
+    );
+    expect(registry["custom"]).toBe(customModel);
+    expect(registry["coding"]?.fallbackModel).toBe(overriddenFallback);
   });
 
   it.each([

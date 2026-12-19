@@ -20,6 +20,20 @@ function finishResult(id: string, text: string, isError = false) {
 }
 
 describe("finish result extraction", () => {
+  it("keeps an explicit blocked checkpoint distinct from a flat incomplete Task result", () => {
+    const task = { state: "incomplete", summary: "Awaiting approval", facts: ["Draft saved"], result: { count: 0 } };
+    const extract = (args: Record<string, unknown>) => extractFinishParams([
+      finishCall("checkpoint", args),
+      finishResult("checkpoint", "Recorded"),
+    ]);
+    expect(extract({ status: "blocked", ...task })).toEqual({
+      status: "blocked", summary: task.summary, facts: task.facts, output: task.result,
+    });
+    expect(extract(task)).toEqual({
+      status: "done", summary: task.summary, facts: task.facts, output: task,
+    });
+  });
+
   it("extracts only canonical finish fields and ignores retired legacy properties", () => {
     const messages = [
       finishCall("finish-saved", {

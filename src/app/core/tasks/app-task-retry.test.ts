@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { defineApp, Type } from "@may-agent/sdk/app";
 import { EventBus } from "../events/bus.js";
 import { runTaskAttempt } from "./attempt-runner.js";
+import type { TaskAgentInput } from "./execution.js";
 import { matchingAppTaskConditionTaskIds, trackAppTaskConditionEventForTasks } from "./app-task-condition-tracker.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import { readRuntimeTaskView } from "../reads/app-read.js";
@@ -94,6 +95,65 @@ function runWithoutExecution(f: ReturnType<typeof fixture>) {
     reportTiming: () => { throw new Error("Recovery must not start another attempt"); },
   });
 }
+
+it("binds a single durable retry to the active direct App owner and returns the target to the controller", async () => {
+  const f = fixture(1);
+  failAppTaskAttempt(f.config, f.claim(), "Origin unavailable");
+  const store = f.config.resourceStore;
+  const root = f.config.appDir;
+  const target = () => ({
+    taskId: "work", expectedGeneration: 1, expectedResourceVersion: store.readTask("work")!.metadata.resourceVersion,
+  });
+  const first = target();
+  let retry: TaskAgentInput["retryTask"];
+  const run = async (taskId: string, agent: string, ownerRetry: boolean, act?: (fn: NonNullable<TaskAgentInput["retryTask"]>) => void) => {
+    observeAppTaskIntent(f.config, { appAgent: "owner", intent: { ...f.intent, id: taskId, agent } });
+    retry = undefined;
+    return runTaskAttempt({
+      taskId,
+      descriptor: { id: "sample", appDir: root, projectDir: root, agent: "owner", reconciliationPaused: false,
+        resourceStore: store, app: defineApp({ id: "sample", version: 1, agent: "owner", inputSchema: Type.Object({}),
+          tasks: { ownerRetry, maxConsecutiveFailures: 1 } }) },
+      opts: { projectsRoot: root, projectRoot: root, persistDir: root, bus: new EventBus(), hostCapacity: new HostCapacity(1),
+        agents: { available: () => true, prepare: async () => true, role: (agent) => ({ agent, instructions: "" }),
+          snapshot() { return this; },
+          execute: async (input) => {
+            retry = input.retryTask;
+            if (act) act(retry!);
+            return { handlerResult: { state: "converged", summary: "Checked", facts: [], actions: [] }, runId: taskId };
+          } } },
+      dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" },
+      reportTiming() {},
+    });
+  };
+  for (const [id, agent, enabled] of [["off", "owner", false], ["helper", "helper", true], ["foreign", "global/owner", true]] as const) {
+    await run(id, agent, enabled);
+    expect(store.readTask(id)?.status.phase).toBe("converged");
+    expect(retry).toBeUndefined();
+  }
+  const queued = await run("rescue", "owner", true, (fn) => {
+    expect(() => fn({ ...first, taskId: "rescue" })).toThrow("own");
+    expect(() => fn({ ...first, expectedResourceVersion: first.expectedResourceVersion + 1 })).toThrow("version changed");
+    store.setProjectLifecycle("paused");
+    expect(() => fn(first)).toThrow("paused");
+    store.setProjectLifecycle("active");
+    const receipt = fn(first);
+    expect(receipt.disposition).toBe("requeued");
+    expect(fn(first)).toEqual(receipt);
+  });
+  expect(store.readTask("rescue")?.status.phase).toBe("converged");
+  expect(queued).toContain("work");
+  expect(store.readTask("work")?.status.phase).toBe("pending");
+  expect(() => retry!(first)).toThrow("no longer current");
+  const next = f.claim();
+  expect(next.events.length).toBeGreaterThan(0);
+  failAppTaskAttempt(f.config, next, "Origin still unavailable");
+  await run("another", "owner", true, fn => {
+    expect(() => fn(target())).toThrow("already used");
+  });
+  expect(store.readTask("another")?.status.phase).toBe("converged");
+  expect(store.readTask("work")?.status.phase).toBe("attention");
+});
 
 it.each([false, true])("exhausts the current caller after success and clock rollback (legacy=%s)", (legacy) => {
   setSystemTime(new Date("2026-10-15T00:00:00Z"));

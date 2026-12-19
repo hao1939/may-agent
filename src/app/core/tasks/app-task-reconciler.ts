@@ -4,6 +4,7 @@ import type { PendingTaskSettlement } from "./result.js";
 import { attemptSessionIds, pendingTaskWorkspaceConstraint } from "./app-task-state.js";
 import type { TaskWorkspaceConstraint } from "./workspace.js";
 import { isDeepStrictEqual } from "node:util";
+import { applyDeliveryJudgment } from "../state/terminal-delivery.js";
 import { stateTransaction } from "../../../lib/db/transaction.js";
 import { CONDITION_RECOVERY_INTERVAL_MS, taskEventPredatesReopening } from "./app-task-state.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -2468,7 +2469,8 @@ function failedExecutionState(
 ): Partial<AppTaskResource["status"]> {
   // Spec changes are not evidence that the failed operation recovered.
   const failures = (executionFailureSequence(config, resource).executionFailures ?? 0) + 1;
-  const limit = resource.status.retryExhausted?.limit ?? config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
+  const limit = attempt.failureReason === "UnsafeTaskWorkspace" ? 1
+    : resource.status.retryExhausted?.limit ?? config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
   const exhausted = limit !== "unlimited" && failures >= limit;
   if (exhausted) attempt.retryExhausted = {
     generation: attempt.taskGeneration, attemptId: attempt.metadata.id,
@@ -3241,6 +3243,7 @@ export function failAppTaskAttempt(
   const { resource, attempt } = match;
   const mutationScope = beginResourceMutationScope(tree, claim, []);
   const now = new Date().toISOString();
+  attempt.failureReason = details.reason ?? "HandlerExecutionFailed";
   const retry = failedExecutionState(config, resource, attempt, now);
   const admissions = inputOutcomeAdmissions(config, tree, claim,
     attempt.retryExhausted ? { report: true } : {}, "failure").writes;
@@ -3248,7 +3251,6 @@ export function failAppTaskAttempt(
     ? `Automatic retries exhausted; owner repair or explicit retry required. ${failure}` : failure;
   restoreAttemptEvents(tree, claim.taskId, resource, attempt, now);
   finishAttempt(tree, resource, "failed", failure, now);
-  attempt.failureReason = details.reason ?? "HandlerExecutionFailed";
   if (details.unacceptedResult) attempt.unacceptedResult = structuredClone(details.unacceptedResult);
   touchResource(resource, {
     ...retry,
@@ -4081,11 +4083,18 @@ export function completeAppTask(
     hostCompletion: input.hostCompletion,
     conversation: input.conversation === true,
   });
-  commitTaskMutation(config, tree, { resourceMutation: {
+  const commit = () => commitTaskMutation(config, tree, { resourceMutation: {
     ...resourceMutation,
     admissions,
     ...(closure ? { cancellations: [closure] } : {}),
   } });
+  const judgment = match.attempt.acceptedResult.result?.deliveryJudgment;
+  if (judgment && match.attempt.owner === config.agent) {
+    stateTransaction(config.resourceStore.db, () => {
+      commit();
+      applyDeliveryJudgment(config, claim.attemptId, judgment);
+    });
+  } else commit();
   return {
     status: "applied",
     actionsApplied,

@@ -1,3 +1,5 @@
+import { listDeliveryReviews } from "../core/state/terminal-delivery.js";
+import { createTaskInspectTool } from "../../lib/tools/task-inspect.js";
 import { Type, defineApp } from "@may-agent/sdk/app";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -11,7 +13,7 @@ import { getEventView } from "../core/events/interface.js";
 import { getAppEventAdmissionPlan } from "../core/state/app-event-admission-store.js";
 import { AppTaskResourceStore } from "../core/state/app-task-resource-store.js";
 import { admitTaskInput } from "../core/state/inbox.js";
-import { appTaskContext } from "../core/tasks/app-task-reconciler.js";
+import { appTaskContext, cancelAppTask, observeAppTaskIntent, recordAppTaskTrigger } from "../core/tasks/app-task-reconciler.js";
 import { startAppInboxRuntime, type AppInboxRuntime } from "./app-inbox-runtime.js";
 
 async function until(predicate: () => boolean) {
@@ -760,6 +762,79 @@ test("regular recovery skips an event with an active dispatch and retries it on 
   } finally {
     holdHealthyWorker = false;
     releaseHealthyWorker.resolve();
+    runtime?.close();
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("frozen dispatch after cancellation wakes peers and keeps owner evidence when the review route is terminal", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-frozen-review-"));
+  const db = getDb(root);
+  const bus = new EventBus();
+  const writer = new DbWriter(root);
+  bus.setPersistenceSubscriber(writer.handler);
+  bus.setDeliveryRecorder(writer.recordDelivery);
+  const store = AppTaskResourceStore.fromDb(db, "sample");
+  store.bootstrapSnapshot({ project: "sample", root_task_id: "root", project_lifecycle: "active",
+    groups: { root: { id: "root", parent_id: null } } }, "fixture");
+  const config = appTaskContext({ appDir: root, projectDir: root, agent: "owner", resourceStore: store });
+  for (const id of ["work", "peer", "review"]) {
+    observeAppTaskIntent(config, { appAgent: "owner", intent: { id, parentId: "root", outcome: id, acceptance: ["checked"] } });
+  }
+  function cancel(taskId: string) {
+    const { generation, resourceVersion } = store.readTask(taskId)!.metadata;
+    cancelAppTask(config, { appId: "sample", taskId, expectedGeneration: generation,
+      expectedResourceVersion: resourceVersion, reason: "withdrawn" });
+  }
+  cancel("review");
+  let mappings = 0;
+  let frozen = false;
+  let eventId = 0;
+  const registry = new AppRegistry(async () => [{ appDir: root, definition: defineApp({
+    id: "sample", agent: "owner", version: 1, inputSchema: Type.Unknown(), tasks: {},
+    task({ input }) {
+      mappings++;
+      if (input.kind === "probe") {
+        frozen = getAppEventAdmissionPlan(db, eventId)?.commands[0]?.kind === "inbox";
+        cancel("work");
+      }
+      return { kind: "existing", taskId: input.kind === "probe" ? "work" : "review" };
+    },
+    subscriptions: [
+      { id: "probe", event: "probe.changed", toInput: () => ({ kind: "probe", data: { subject: "sensor-1" } }) },
+      { id: "review", event: { type: "app.input.admission.failed", target: { appId: "sample" } },
+        toInput: event => ({ kind: "review", data: event.data }) },
+    ],
+  }) }]);
+  let runtime: AppInboxRuntime | undefined;
+  try {
+    await registry.reload();
+    const wakes: string[] = [];
+    runtime = await startAppInboxRuntime({ db, bus, registry, persistDir: root, schedulesEnabled: false,
+      attachTask: input => admitTaskInput(config, input),
+      previewTaskEvent: ({ event }) => event.type === "probe.changed" ? ["peer"] : [],
+      admitTaskEvent: ({ conditionTaskIds, event }) => {
+        for (const id of conditionTaskIds ?? []) wakes.push(recordAppTaskTrigger(config, id, { ...event, eventId }).kind);
+        return { accepted: true, by: "fixture" };
+      },
+    });
+    const event = bus.emit({ type: "probe.changed", source: "fixture", owner: "fixture", data: { value: "x" } });
+    eventId = event[EVENT_ROW_ID]!;
+    await until(() => listDeliveryReviews(db, "sample").length >= 2);
+    expect(frozen).toBe(true);
+    expect(wakes).toEqual(["recorded"]);
+    expect(getAppEventAdmissionPlan(db, eventId)?.status).toBe("completed");
+    bus.redeliverPersisted(event, eventId);
+    await runtime.reload();
+    await runtime.host.recoverAdmissions();
+    expect(mappings).toBe(2);
+    expect(db.prepare("SELECT count(*) n FROM events WHERE event_type = 'app.input.admission.failed'").get()?.n).toBe(1);
+    const listed = await createTaskInspectTool({ persistDir: root }).execute("read", { action: "list", appId: "sample" });
+    const reviews = JSON.parse((listed.content[0] as { text: string }).text).deliveryReviews;
+    expect(reviews).toHaveLength(2);
+    expect(reviews).toContainEqual(expect.objectContaining({ eventId, targetTaskId: "work", review: "unresolved" }));
+  } finally {
     runtime?.close();
     closeDb(root);
     rmSync(root, { recursive: true, force: true });
