@@ -355,10 +355,10 @@ export function selectPiSession(
   const { persistDir } = manager.registryStore;
   const { task, role, events, previousAttempt: prior } = input.attempt;
   const mode = request.choose(structuredClone({ task, role, events, previousAttempt: prior }));
-  // An App may opt in one Task while all other Tasks retain fresh B1.
-  if (mode === undefined) return;
-  if (mode !== "reset" && mode !== "resume")
+  if (mode !== undefined && mode !== "reset" && mode !== "resume")
     throw new Error("App piSession.choose must return resume, reset or undefined");
+  // Cleanup is independent of history reuse. Fresh B1 must never bypass
+  // a live predecessor or an undrained process group.
   const previous = input.priorExecution?.();
   if (previous?.running) throw new Error("Previous Task execution is still running");
   for (const id of previous?.sessions ?? []) {
@@ -366,6 +366,8 @@ export function selectPiSession(
       throw new Error("Previous Task execution cleanup is not confirmed");
     }
   }
+  // Only history selection is optional; predecessor cleanup is mandatory.
+  if (mode === undefined) return;
   const recipient = definition && resolvedExecutionRecipient(definition);
   if (!definition || !recipient || !request.scope.trim() || request.retention !== "session" ||
       definition.contextPreparation || events.communication?.length || events.inputs?.some(i => i.communication) ||
