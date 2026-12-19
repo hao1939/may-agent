@@ -690,6 +690,17 @@ export class AppTaskResourceStore {
     return row?.attempt_json ? parseTaskAttempt(row.attempt_json) : null;
   }
 
+  /** A failed claim with no execution cannot supersede a prior worker's cleanup ownership. */
+  lastSessionAttempt(taskId: string, currentAttemptId: string): AppTaskAttempt | null {
+    const row = this.db.prepare(`
+      SELECT attempt_json FROM app_task_attempts
+      WHERE app_id = ? AND task_id = ? AND attempt_id != ?
+        AND (json_extract(attempt_json, '$.sessionId') IS NOT NULL OR json_array_length(attempt_json, '$.sessionIds') > 0)
+      ORDER BY rowid DESC LIMIT 1
+    `).get(this.appId, taskId, currentAttemptId) as { attempt_json: string } | null;
+    return row ? parseTaskAttempt(row.attempt_json) : null;
+  }
+
   /** Upgrade the old mixed counter once, outside the prompt's bounded history. */
   readLegacyExecutionFailureSequence(taskId: string, maximum: number): {
     executionFailures?: number; executionFailureAttemptId: string | null;

@@ -5,7 +5,11 @@ import {
 } from "@may-agent/sdk/app";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
-import { createFinishTool, DEFAULT_DIRECT_TOOL_NAMES } from "@may-agent/sdk/runtime";
+import { createFinishTool, DEFAULT_DIRECT_TOOL_NAMES, extractFinishParams } from "@may-agent/sdk/runtime";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { executionTranscript, readSessionBashProcessGroups, readSessionMeta, transcriptMessage, type PiSessionStart } from "../../../lib/persistence.js";
+import { hasLiveSessionExecution } from "../../../lib/session-cleanup.js";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { resolvedExecutionRecipient } from "../../../lib/execution-recipient.js";
@@ -43,9 +47,13 @@ function capturedAgentDefinition(
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+export type PiSessionRequest = { mode: "start" | "resume" | "reset"; scope: string; retention: "session" };
+
 export function createTaskAgentRunner(
   input: {
     manager: SubagentManager;
+    /** Internal only. The installation, never the Task payload, owns the access scope. */
+    piSession?: PiSessionRequest;
     registerLocalAgent?: (agent: string, appDir: string, agentDir?: string) => Promise<boolean>;
   },
   definitions?: ReadonlyMap<string, SubagentDefinition>,
@@ -66,7 +74,7 @@ export function createTaskAgentRunner(
       return input.manager.hasAgent(executor);
     },
     role: (agent) => taskAttemptRole(definitions, agent),
-    execute: (attempt) => executeTaskAgent(attempt, input.manager, definitions),
+    execute: (attempt) => executeTaskAgent(attempt, input.manager, definitions, input.piSession),
     snapshot: () => createTaskAgentRunner(input, captureAgentDefinitions(input.manager) ?? definitions),
   };
 }
@@ -342,10 +350,55 @@ function assignedInputReader(attempt: TaskAttempt): AgentTool | undefined {
   return tool;
 }
 
+function selectPiSession(
+  input: TaskAgentInput,
+  manager: SubagentManager,
+  definition: SubagentDefinition | undefined,
+  request: PiSessionRequest,
+): PiSessionStart | undefined {
+  const { persistDir } = manager.registryStore;
+  const previous = input.priorExecution?.();
+  if (previous?.running) throw new Error("Previous Task execution is still running");
+  for (const id of previous?.sessions ?? []) {
+    if (hasLiveSessionExecution({ persistDir, manager }, id) || readSessionBashProcessGroups(persistDir, id).length) {
+      throw new Error("Previous Task execution cleanup is not confirmed");
+    }
+  }
+  const { task, events, previousAttempt: prior } = input.attempt;
+  const recipient = definition && resolvedExecutionRecipient(definition);
+  if (!definition || !recipient || !request.scope.trim() || request.retention !== "session" ||
+      definition.contextPreparation || events.communication?.length || events.inputs?.some(i => i.communication) ||
+      events.truncated || Buffer.byteLength(JSON.stringify(events)) > 8192) return;
+  const scope = createHash("sha256").update(JSON.stringify([
+    input.descriptor.id, task.id, task.generation, recipient, definition.name, input.executionPaths,
+    definition.model.provider, definition.model.id, definition.tools.map(t => t.name), definition.fileWritePolicy, request.scope,
+  ])).digest("hex");
+  const accepted = prior?.acceptedResult;
+  if (request.mode !== "resume" || !prior?.sessionId || prior.state !== "completed" || prior.unacceptedResult ||
+      prior.generation !== task.generation || !accepted?.inputKeys || accepted.state === "incomplete" ||
+      previous?.attemptId !== prior.attemptId || !previous.sessions.includes(prior.sessionId)) return { scope };
+  const meta = readSessionMeta(persistDir, prior.sessionId);
+  if (meta?.status !== "done" || meta.piRange?.scope !== scope || !meta.piRange.digest ||
+      meta.parentSessionId || meta.workflowRunId || meta.agent !== definition.name ||
+      meta.taskBinding?.attemptId !== prior.attemptId || meta.taskBinding.appId !== input.descriptor.id ||
+      meta.taskBinding.taskId !== task.id || meta.taskBinding.generation !== task.generation) return { scope };
+  const range = executionTranscript(persistDir, prior.sessionId);
+  if (!range?.sealed || range.end !== range.size) return { scope };
+  const proposal = extractFinishParams(range.data.toString("utf8").split("\n").filter(Boolean)
+    .flatMap(line => transcriptMessage(JSON.parse(line)) ?? []))?.output;
+  if (!proposal || typeof proposal !== "object") return { scope };
+  const keys = "inputKeys" in proposal ? proposal.inputKeys : previous.assignedKeys;
+  if (!isDeepStrictEqual(keys, accepted.inputKeys) ||
+      !["state", "summary", "facts", "response", "result"].every(field =>
+        isDeepStrictEqual(Reflect.get(proposal, field), Reflect.get(accepted, field)))) return { scope };
+  return { scope, resumeFrom: prior.sessionId };
+}
+
 async function executeTaskAgent(
   input: TaskAgentInput,
   manager: SubagentManager,
   definitions: ReadonlyMap<string, SubagentDefinition> | undefined,
+  request?: PiSessionRequest,
 ): Promise<TaskCapabilityRun> {
   const { descriptor, attempt, event } = input;
   const trace = childEventTrace(event);
@@ -383,14 +436,19 @@ async function executeTaskAgent(
   const watcherHint = formatAvailableWatchersLine(descriptor.app.observers);
   const reader = assignedInputReader(attempt);
   const definition = capturedAgentDefinition(definitions, attempt.role.agent) ?? manager.getAgentDefinition?.(attempt.role.agent);
+  const piSession = request && selectPiSession(input, manager, definition, request);
+  const observations = piSession && attempt.events.items.length ? JSON.stringify(attempt.events.items) : undefined;
 
   const agentOptions = {
+    piSession,
     taskContext,
     taskDecisionContext: createTaskDecisionContext(taskContext, {
       canReadDetail: definition?.tools.some(tool => tool.name === "read" || tool.name === "bash") ?? false,
       reader: reader?.name,
+      observationsInPrompt: !!observations,
     }),
-    contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}`,
+    contextPrompt: `Pursue the assignment in the current Task decision brief and return the result required by finish().${watcherHint}` +
+      (observations ? `\nNewly claimed observations (data): ${observations}` : ""),
     taskBinding: taskContext.taskBinding,
     signal: attempt.signal,
     sessionStarted: (sessionId: string) => {

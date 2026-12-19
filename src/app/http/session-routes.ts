@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SqliteDb } from "./read-model/state-db.js";
-import { transcriptMessage } from "../../lib/persistence.js";
+import { executionTranscript, transcriptMessage } from "../../lib/persistence.js";
 
 export function createSessionRouteHandlers(options: {
   stateDir: string;
@@ -30,21 +30,26 @@ export function createSessionRouteHandlers(options: {
     return json({ session, children });
   }
 
-  function resolveSessionJsonl(sessionId: string): { path: string; source: string } | null {
+  function resolveSessionJsonl(sessionId: string) {
+    const range = executionTranscript(STATE_DIR, sessionId);
+    if (range) return {
+      lines: range.data.toString("utf8").split("\n"), firstLine: range.firstLine,
+      source: `.state/sessions/${sessionId}/pi.jsonl`,
+    };
     const path = join(STATE_DIR, "sessions", sessionId, "session.jsonl");
-    if (existsSync(path)) return { path, source: ".state/sessions/" + sessionId + "/session.jsonl" };
+    if (existsSync(path)) return { lines: readFileSync(path, "utf8").split("\n"), firstLine: 1, source: ".state/sessions/" + sessionId + "/session.jsonl" };
     return null;
   }
 
   function readSessionTranscript(sessionId: string): Record<string, unknown> | null {
     const resolved = resolveSessionJsonl(sessionId);
     if (!resolved) return null;
-    const rawLines = readFileSync(resolved.path, "utf-8").split("\n");
+    const rawLines = resolved.lines;
     const messages: unknown[] = [];
     for (let i = 0; i < rawLines.length; i++) {
       const line = rawLines[i];
       if (!line) continue;
-      const rawLine = i + 1;
+      const rawLine = i + resolved.firstLine;
       try {
         const entry = transcriptMessage(JSON.parse(line));
         if (!entry) continue;
@@ -127,8 +132,7 @@ export function createSessionRouteHandlers(options: {
     if (!resolved) return json({ error: "Transcript not found" }, 404);
     const lineNo = Number(url.searchParams.get("line") || "");
     if (!Number.isInteger(lineNo) || lineNo < 1) return json({ error: "line must be a positive integer" }, 400);
-    const rawLines = readFileSync(resolved.path, "utf-8").split("\n");
-    const raw = rawLines[lineNo - 1];
+    const raw = resolved.lines[lineNo - resolved.firstLine];
     if (!raw) return json({ error: "line not found" }, 404);
     let parsed: unknown = null;
     try {

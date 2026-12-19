@@ -8,14 +8,16 @@ import {
   mkdirSync,
   openSync,
   existsSync,
+  linkSync,
   readSync,
   renameSync,
   rmSync,
   readdirSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { CURRENT_SESSION_VERSION, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { CompactionInfo } from "@may-agent/sdk/runtime";
 
 import {
@@ -51,6 +53,7 @@ export interface PersistedSession {
   agent: string;
   /** Native file header identity; absent for historical raw-message transcripts. */
   piSessionId?: string;
+  piRange?: { scope: string; start: number; end?: number; digest?: string };
   /** Selected installation-relative folder; null is programmatic, absent is legacy/unknown. */
   agentRelativeDir?: string | null;
   /** Explicit programmatic installation owner; absent on legacy sessions. */
@@ -242,16 +245,78 @@ export function appendSessionMessage(persistDir: string, sessionId: string, mess
   appendFileSync(sessionJsonlPath(persistDir, sessionId), line, "utf-8");
 }
 
-/** One fresh Pi file per managed execution. Never open an existing file for writing. */
-export function createManagedTranscript(persistDir: string, sessionId: string, cwd: string) {
-  const path = sessionJsonlPath(persistDir, sessionId);
+export type PiSessionStart = { scope: string; resumeFrom?: string };
+
+function piFile(dir: string, id: string) {
+  return join(sessionDir(dir, id), "pi.jsonl");
+}
+
+function rangeDigest(data: Buffer, id: string, start: number, scope: string) {
+  return createHash("sha256").update(JSON.stringify([id, start, scope])).update(data).digest("hex");
+}
+
+/** A shared file is never a fallback for a missing per-execution transcript. */
+export function executionTranscript(dir: string, id: string) {
+  const path = piFile(dir, id);
+  if (!existsSync(path)) return;
+  const meta = readSessionMeta(dir, id);
+  const range = meta?.piRange;
+  if (!range || !Number.isSafeInteger(range.start) || range.start < 0) {
+    log("warn", "Missing Pi execution boundary");
+    return;
+  }
+  const data = readFileSync(path);
+  const end = range.end ?? (meta.status === "running" ? data.length : -1);
+  if (!Number.isSafeInteger(end) || end < range.start || end > data.length ||
+      (range.end !== undefined && range.digest !== rangeDigest(data.subarray(0, end), id, range.start, range.scope))) {
+    log("warn", "Invalid Pi execution boundary");
+    return;
+  }
+  const header = data.subarray(0, data.indexOf(10)).toString("utf8");
+  if (!header || !data.includes(10)) return;
+  let info: unknown;
+  try {
+    info = JSON.parse(header);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    log("warn", "Unreadable Pi transcript header");
+    return;
+  }
+  if (!isRecord(info) || info.type !== "session" || info.version !== CURRENT_SESSION_VERSION || info.id !== meta.piSessionId) {
+    log("warn", "Invalid Pi transcript header");
+    return;
+  }
+  return { path, data: data.subarray(range.start, end), start: range.start, end, size: data.length,
+    cwd: info.cwd, scope: range.scope, sealed: range.end !== undefined,
+    firstLine: data.subarray(0, range.start).toString("utf8").split("\n").length };
+}
+
+export function createManagedTranscript(persistDir: string, sessionId: string, cwd: string, start?: PiSessionStart) {
+  const path = start ? piFile(persistDir, sessionId) : sessionJsonlPath(persistDir, sessionId);
   if (existsSync(path)) throw new Error("Managed transcript already exists");
   const root = resolve(cwd);
   if (redactTranscriptSecrets(root) !== root) throw new Error("Unsafe transcript working directory");
+  let offset = 0;
+  if (start?.resumeFrom) {
+    if (!/^[\w-][\w.-]*$/.test(start.resumeFrom)) throw Error("Invalid Pi execution reference");
+    const previous = executionTranscript(persistDir, start.resumeFrom);
+    if (!previous?.sealed || previous.scope !== start.scope || previous.end !== previous.size || !previous.size || previous.cwd !== root) {
+      throw Error("Pi session tip changed");
+    }
+    offset = previous.end;
+    ensureSessionDir(persistDir, sessionId);
+    // One inode, independently retained execution directories. No copied transcript.
+    linkSync(previous.path, path);
+  }
   // For a missing path Pi creates a fresh header and exclusively creates the file on first append.
   const pi = SessionManager.open(path, undefined, root);
+  const history: AgentMessage[] | undefined = offset ? pi.buildSessionContext().messages.map(message =>
+    message.role === "compactionSummary" ? { role: "user", content: message.summary, timestamp: message.timestamp } : message,
+  ) : undefined;
   return {
     piSessionId: pi.getSessionId(),
+    piRange: start ? { scope: start.scope, start: offset } : undefined,
+    history,
     append(message: AgentMessage) {
       const safe = sanitizeMessageForTranscript(message);
       if (safe.role !== "user" && safe.role !== "assistant" && safe.role !== "system" && safe.role !== "toolResult") {
@@ -304,6 +369,9 @@ export function transcriptMessage(entry: unknown): (AgentMessage & Record<string
 /** Read all messages from a session's JSONL file. Returns [] if the file doesn't exist or is empty.
  *  Corrupted lines are skipped with a warning. */
 export function readSessionMessages(persistDir: string, sessionId: string): AgentMessage[] {
+  const range = executionTranscript(persistDir, sessionId);
+  if (range) return range.data.toString("utf8").split("\n").filter(Boolean)
+    .flatMap(line => transcriptMessage(JSON.parse(line)) ?? []);
   return readJsonlFile<unknown>(sessionJsonlPath(persistDir, sessionId)).flatMap(entry => transcriptMessage(entry) ?? []);
 }
 
@@ -312,8 +380,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Read a bounded tail of a session transcript without loading the whole JSONL
- * file. A partial first line is discarded; corrupted complete lines are
+ * Ordinary files need only a bounded tail. Shared files require prefix
+ * verification first. A partial first line is discarded; corrupted lines are
  * skipped with the same warning behavior as readSessionMessages().
  */
 export type SessionMessagesTail = {
@@ -332,25 +400,27 @@ export function readSessionMessagesTailWithCoverage(
   const normalizedMaxBytes = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
   if (normalizedLimit === 0 || normalizedMaxBytes === 0) return { messages: [] };
 
-  const filePath = sessionJsonlPath(persistDir, sessionId);
+  const range = executionTranscript(persistDir, sessionId);
+  const filePath = range?.path ?? sessionJsonlPath(persistDir, sessionId);
   if (!existsSync(filePath)) return { messages: [] };
 
-  const descriptor = openSync(filePath, "r");
+  const descriptor = range ? undefined : openSync(filePath, "r");
   try {
-    const size = fstatSync(descriptor).size;
+    const size = range ? range.data.length : fstatSync(descriptor!).size;
     if (size === 0) return { messages: [] };
 
     const boundedStart = Math.max(0, size - normalizedMaxBytes);
     const readStart = boundedStart > 0 ? boundedStart - 1 : 0;
-    const buffer = Buffer.allocUnsafe(size - readStart);
-    let bytesRead = 0;
-    while (bytesRead < buffer.length) {
-      const count = readSync(descriptor, buffer, bytesRead, buffer.length - bytesRead, readStart + bytesRead);
-      if (count === 0) break;
-      bytesRead += count;
+    let raw = range ? range.data.subarray(readStart) : Buffer.allocUnsafe(size - readStart);
+    if (descriptor !== undefined) {
+      let bytesRead = 0;
+      while (bytesRead < raw.length) {
+        const count = readSync(descriptor, raw, bytesRead, raw.length - bytesRead, readStart + bytesRead);
+        if (count === 0) break;
+        bytesRead += count;
+      }
+      raw = raw.subarray(0, bytesRead);
     }
-
-    let raw = buffer.subarray(0, bytesRead);
     if (boundedStart > 0) {
       const startedAtLineBoundary = raw[0] === 0x0a;
       raw = raw.subarray(1);
@@ -383,7 +453,7 @@ export function readSessionMessagesTailWithCoverage(
     };
     return { messages, ...(Object.keys(omitted).length > 0 ? { omitted } : {}) };
   } finally {
-    closeSync(descriptor);
+    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
@@ -621,6 +691,14 @@ export class RegistryStore implements SessionStore {
     const session = readSessionMeta(this.persistDir, sessionId);
     if (!session) return;
     session.status = status;
+    if (session.piRange && session.piRange.end === undefined && status !== "running" && status !== "idle") {
+      const file = piFile(this.persistDir, sessionId);
+      if (existsSync(file)) {
+        const data = readFileSync(file);
+        session.piRange.end = data.length;
+        session.piRange.digest = rangeDigest(data, sessionId, session.piRange.start, session.piRange.scope);
+      }
+    }
     if (status === "running" || status === "idle") {
       delete session.endedAt;
       delete session.error;

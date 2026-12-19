@@ -246,11 +246,28 @@ returned execution history continue to expose work messages, not system setup.
 
 ### Managed transcript storage
 
-New managed executions use Pi's file-backed `SessionManager` as the only
-writer of `sessions/<executionId>/session.jsonl`. Each execution owns one
-new file; `meta.json` records its native `piSessionId`. This does not resume
-conversations across Tasks or attempts. The Host still owns execution status,
-usage, result receipts and retention. Standalone and Gym formats are unchanged.
+A Task is the goal. A Pi session is its saved history. An attempt is one
+bounded run. `sessionId` remains the individual Host execution reference;
+`piSessionId` identifies the native session. By default each managed execution
+starts fresh in `sessions/<executionId>/session.jsonl`. Standalone and Gym
+formats are unchanged.
+
+The internal Task agent runner can explicitly start, resume or reset with a
+trusted access scope and `retention: "session"`. No installed agent opts in.
+Change the scope when access changes. Only an exact, settled predecessor
+can resume. A sessionless failed retry cannot bypass cleanup of a live owner.
+Custom preparers, communication and oversized or truncated claims stay fresh.
+New observations enter the Pi user message; the current Task brief still
+refreshes assignment, continuing work, settlement and authority.
+
+For this opt-in only, `pi.jsonl` is one native file with a hard link in
+each participating execution directory. Execution reads expose only the
+byte range recorded in that directory's `meta.json`. Earlier entries remain
+on disk until the last link expires. Use only on filesystems supporting
+hard links and where the whole session can share retention and access.
+Anyone with direct filesystem access to a link can read the whole session.
+Never use this for independently expiring or differently scoped inputs.
+Reset creates a separate file without deleting earlier evidence.
 
 `createManagedTranscript` redacts before appending. The SDK still decides
 when and how to compact. Its summary and context edits go into the native

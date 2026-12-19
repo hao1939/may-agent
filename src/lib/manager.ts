@@ -60,7 +60,7 @@ import {
   isRetryableEmptyAssistantFailure,
   trimTerminalEmptyAssistantTurn,
 } from "@may-agent/sdk/runtime";
-import type { PersistedSession, SessionKind, TaskBinding } from "./persistence.js";
+import type { PersistedSession, PiSessionStart, SessionKind, TaskBinding } from "./persistence.js";
 import {
   RegistryStore,
   createManagedTranscript,
@@ -86,6 +86,7 @@ export type { SessionInfo, SubagentDefinition, TaskResult } from "@may-agent/sdk
 // ── Types ─────────────────────────────────────────────────────────────
 
 export interface RunOptions {
+  piSession?: PiSessionStart;
   sessionId?: string;
   parentSessionId?: string;
   parentAgentName?: string;
@@ -147,6 +148,7 @@ export interface RunOptions {
 
 export type CallAgentOptions = Pick<
   RunOptions,
+  | "piSession"
   | "parentSessionId"
   | "source"
   | "workflowRunId"
@@ -442,8 +444,11 @@ export class SubagentManager {
         },
         (error) => log("warn", `[usage] Could not save execution measurements for ${sessionId}: ${String(error)}`),
       );
+      if (opts?.piSession && (!opts.taskBinding || opts.parentSessionId || opts.workflowRunId || opts.initialMessages)) {
+        throw Error("Only a managed Task owner can select Pi session continuity");
+      }
       const transcript = createManagedTranscript(
-        this._persistDir, sessionId, opts?.executionRoot ?? def.projectRoot ?? this._projectRoot,
+        this._persistDir, sessionId, opts?.executionRoot ?? def.projectRoot ?? this._projectRoot, opts?.piSession,
       );
       const prepared = prepareAgentExecution({
         onPreparation: usage.preparation,
@@ -474,6 +479,7 @@ export class SubagentManager {
         toolBindings: opts?.toolBindings,
         bashProcessGroupOwner: { persistDir: this._persistDir, sessionId },
         onCompact: (info, messages) => {
+          if (opts?.piSession && opts.taskContext) opts.taskContext.compacted = true;
           log(
             "info",
             `[manager] Compacted ${sessionId} (${def.name}): ${info.messagesCompacted} compacted, ${info.messagesKept} kept, ${info.tokensBefore}->${info.tokensAfter} tokens`,
@@ -500,7 +506,8 @@ export class SubagentManager {
         ...prepared.runner,
         initialState: { ...prepared.runner.initialState, tools },
       });
-      if (opts?.initialMessages) restoreAgentMessages(agent, opts.initialMessages);
+      const history = transcript.history ?? opts?.initialMessages;
+      if (history) restoreAgentMessages(agent, history);
       const restoredMessages = new Set<unknown>(agent.state.messages as unknown[]);
       agent.subscribe(usage.observe);
 
@@ -555,6 +562,7 @@ export class SubagentManager {
       this._registry.saveSession(sessionId, {
         agent: def.name,
         piSessionId: transcript.piSessionId,
+        piRange: transcript.piRange,
         agentRelativeDir: def.agentRelativeDir ?? null,
         agentHostIdentity: recipient?.kind === "programmatic" ? recipient.id : null,
         task: sessionTask,
@@ -748,7 +756,7 @@ export class SubagentManager {
     if (normalizedLimit === 0) return [];
 
     const session = this._sessions.get(sessionId);
-    if (session)
+    if (session && !session.transcript.piRange)
       return session.agent.state.messages.filter((message) => message.role !== "system").slice(-normalizedLimit);
 
     const persisted = this._registry.getSession(sessionId);
@@ -836,6 +844,7 @@ export class SubagentManager {
       directTools: opts?.directTools,
       executionRoot: opts?.executionRoot,
       initialMessages: opts?.initialMessages,
+      piSession: opts?.piSession,
     });
     const liveResultPromise = this.results.get(sessionId);
     this.callDepths.set(sessionId, parentDepth + 1);
@@ -1383,7 +1392,7 @@ export class SubagentManager {
       sessionId,
       status,
       lastAssistantText: lastText,
-      messages: messages.filter((message) => message.role !== "system"),
+      messages: (session.transcript.piRange ? sendMessages : messages).filter((message) => message.role !== "system"),
       duration: formatDuration(durationMs),
       outputDir: sessionOutputDir(this._persistDir, sessionId),
       error: errorText,

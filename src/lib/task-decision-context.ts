@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TaskAttempt, TaskDetail, TaskReconciliationEvents } from "@may-agent/sdk/app";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { writeContentAddressedJson } from "./artifacts.js";
 import type { TaskExecutionContext } from "./task-execution-context.js";
 import { taskWorkContext, taskWorkGuidance, taskWorkloadGuidance } from "./task-work-context.js";
@@ -257,7 +258,7 @@ export function previewTaskDecisionSections(full: Record<string, unknown>): Reco
 /** One worker's disposable model view. Task records and result accounting remain authoritative. */
 export function createTaskDecisionContext(
   context: TaskExecutionContext,
-  owner?: { canReadDetail: boolean; reader?: string },
+  owner?: { canReadDetail: boolean; reader?: string; observationsInPrompt?: boolean },
 ): () => Promise<AgentMessage> {
   let known = context.details?.task ?? context.reconciliation.task;
   let knownAt: string | undefined;
@@ -347,6 +348,19 @@ export function createTaskDecisionContext(
     const missingDetail = owner && (!owner.canReadDetail || !detail.path);
     if (missingDetail && !owner.reader) {
       sections.events = { ...record(sections.events), attemptInput: rec.events };
+    }
+    if (owner?.observationsInPrompt && !context.compacted) {
+      const { items, continuedInputs, ...batch } = rec.events;
+      sections.events = {
+        ...record(sections.events),
+        attemptInput: {
+          ...batch, itemsInCurrentUserMessage: items.length,
+          continuedInputs: continuedInputs?.map(prior => {
+            const index = items.findIndex(item => isDeepStrictEqual(item.event, prior.event));
+            return index < 0 ? prior : { observedAt: prior.observedAt, currentItemIndex: index };
+          }),
+        },
+      };
     }
     const packet = {
       binding: context.taskBinding,
