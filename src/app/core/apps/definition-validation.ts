@@ -241,6 +241,11 @@ export function validateAppDefinition(definition: unknown): string[] {
       if (tasks.subscriptions !== undefined || tasks.resolve !== undefined) {
         errors.push(`App ${appId} tasks.subscriptions/resolve are retired; use subscriptions.toInput and task`);
       }
+      const pi = record(tasks.piSession);
+      if (tasks.piSession !== undefined && (!pi || !nonEmpty(pi.scope) ||
+          pi.retention !== "session" || typeof pi.choose !== "function")) {
+        errors.push(`App ${appId} task piSession requires a non-empty scope, session retention and a choose function`);
+      }
       if (tasks.validateAction !== undefined && typeof tasks.validateAction !== "function") {
         errors.push(`App ${appId} task validateAction must be a function`);
       }

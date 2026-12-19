@@ -1,4 +1,4 @@
-import type { AppObserver, ResourceObserver, TaskAttempt } from "@may-agent/sdk/app";
+import type { AppObserver, AppTaskPolicy, ResourceObserver, TaskAttempt } from "@may-agent/sdk/app";
 import {
   admitTaskResultForSchema,
   taskAgentResultSchema as appTaskAgentResultSchema,
@@ -47,13 +47,9 @@ function capturedAgentDefinition(
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export type PiSessionRequest = { mode: "start" | "resume" | "reset"; scope: string; retention: "session" };
-
 export function createTaskAgentRunner(
   input: {
     manager: SubagentManager;
-    /** Internal only. The installation, never the Task payload, owns the access scope. */
-    piSession?: PiSessionRequest;
     registerLocalAgent?: (agent: string, appDir: string, agentDir?: string) => Promise<boolean>;
   },
   definitions?: ReadonlyMap<string, SubagentDefinition>,
@@ -74,7 +70,7 @@ export function createTaskAgentRunner(
       return input.manager.hasAgent(executor);
     },
     role: (agent) => taskAttemptRole(definitions, agent),
-    execute: (attempt) => executeTaskAgent(attempt, input.manager, definitions, input.piSession),
+    execute: (attempt) => executeTaskAgent(attempt, input.manager, definitions),
     snapshot: () => createTaskAgentRunner(input, captureAgentDefinitions(input.manager) ?? definitions),
   };
 }
@@ -354,7 +350,7 @@ function selectPiSession(
   input: TaskAgentInput,
   manager: SubagentManager,
   definition: SubagentDefinition | undefined,
-  request: PiSessionRequest,
+  request: NonNullable<AppTaskPolicy["piSession"]>,
 ): PiSessionStart | undefined {
   const { persistDir } = manager.registryStore;
   const previous = input.priorExecution?.();
@@ -364,7 +360,9 @@ function selectPiSession(
       throw new Error("Previous Task execution cleanup is not confirmed");
     }
   }
-  const { task, events, previousAttempt: prior } = input.attempt;
+  const { task, role, events, previousAttempt: prior } = input.attempt;
+  const mode = request.choose(structuredClone({ task, role, events, previousAttempt: prior }));
+  if (mode !== "reset" && mode !== "resume") throw new Error("App piSession.choose must return resume or reset");
   const recipient = definition && resolvedExecutionRecipient(definition);
   if (!definition || !recipient || !request.scope.trim() || request.retention !== "session" ||
       definition.contextPreparation || events.communication?.length || events.inputs?.some(i => i.communication) ||
@@ -374,7 +372,7 @@ function selectPiSession(
     definition.model.provider, definition.model.id, definition.tools.map(t => t.name), definition.fileWritePolicy, request.scope,
   ])).digest("hex");
   const accepted = prior?.acceptedResult;
-  if (request.mode !== "resume" || !prior?.sessionId || prior.state !== "completed" || prior.unacceptedResult ||
+  if (mode !== "resume" || !prior?.sessionId || prior.state !== "completed" || prior.unacceptedResult ||
       prior.generation !== task.generation || !accepted?.inputKeys || accepted.state === "incomplete" ||
       previous?.attemptId !== prior.attemptId || !previous.sessions.includes(prior.sessionId)) return { scope };
   const meta = readSessionMeta(persistDir, prior.sessionId);
@@ -398,7 +396,6 @@ async function executeTaskAgent(
   input: TaskAgentInput,
   manager: SubagentManager,
   definitions: ReadonlyMap<string, SubagentDefinition> | undefined,
-  request?: PiSessionRequest,
 ): Promise<TaskCapabilityRun> {
   const { descriptor, attempt, event } = input;
   const trace = childEventTrace(event);
@@ -436,6 +433,7 @@ async function executeTaskAgent(
   const watcherHint = formatAvailableWatchersLine(descriptor.app.observers);
   const reader = assignedInputReader(attempt);
   const definition = capturedAgentDefinition(definitions, attempt.role.agent) ?? manager.getAgentDefinition?.(attempt.role.agent);
+  const request = descriptor.app.tasks?.piSession;
   const piSession = request && selectPiSession(input, manager, definition, request);
   const observations = piSession && attempt.events.items.length ? JSON.stringify(attempt.events.items) : undefined;
 

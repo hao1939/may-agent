@@ -364,6 +364,14 @@ export type AppTaskPolicy = {
   /** Pure installed policy for direct managed agents in Git Apps. Returning false
    * uses local refs for the isolated worktree; it does not establish remote freshness. */
   refreshAgentRemote?: (task: Readonly<TaskIntent>) => boolean;
+  /** Opt in only where all attempts sharing a Pi session may share access and retention.
+   * Change scope when access changes. The Host may refuse unsafe reuse. */
+  piSession?: {
+    scope: string;
+    retention: "session";
+    /** Pure App decision before each managed owner run. Resume starts fresh without compatible history. */
+    choose: (input: Readonly<Pick<TaskAttempt, "task" | "role" | "events" | "previousAttempt">>) => "resume" | "reset";
+  };
   validateAction?: (action: TaskAction) => string | null;
   /** Optional App-specific semantic admission for externally observable waits. */
   validateCondition?: (condition: Condition) => string | null;

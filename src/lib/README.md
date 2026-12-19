@@ -252,9 +252,22 @@ bounded run. `sessionId` remains the individual Host execution reference;
 starts fresh in `sessions/<executionId>/session.jsonl`. Standalone and Gym
 formats are unchanged.
 
-The internal Task agent runner can explicitly start, resume or reset with a
-trusted access scope and `retention: "session"`. No installed agent opts in.
-Change the scope when access changes. Only an exact, settled predecessor
+The installed App decides whether to resume or reset before each managed
+owner attempt. Omit `tasks.piSession` to stay fresh. For example:
+
+```ts
+piSession: {
+  scope: "review",
+  retention: "session",
+  choose: ({ previousAttempt }) =>
+    previousAttempt?.acceptedResult?.result?.nextSession === "reset" ? "reset" : "resume",
+}
+```
+
+`nextSession` here is an App convention, not a Host protocol field.
+The App can instead return a constant or apply rules to the current claim.
+The agent cannot select a file or grant access. Change the installed scope
+when access changes. Only an exact, settled predecessor
 can resume. A sessionless failed retry cannot bypass cleanup of a live owner.
 Custom preparers, communication and oversized or truncated claims stay fresh.
 New observations enter the Pi user message; the current Task brief still

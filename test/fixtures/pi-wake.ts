@@ -3,7 +3,8 @@ import { appendFileSync, truncateSync } from "node:fs";
 import { Type } from "typebox";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentRun } from "@may-agent/sdk/runtime";
-import { createTaskAgentRunner, type PiSessionRequest } from "../../src/app/adapters/executors/managed-agent.js";
+import type { AppTaskPolicy } from "@may-agent/sdk/app";
+import { createTaskAgentRunner } from "../../src/app/adapters/executors/managed-agent.js";
 import { EventBus } from "../../src/app/core/events/bus.js";
 import { HostCapacity } from "../../src/app/core/scheduling/host-capacity.js";
 import { AppTaskResourceStore } from "../../src/app/core/state/app-task-resource-store.js";
@@ -32,6 +33,17 @@ import { fakeModel } from "./model.js";
 
 const [root, key] = process.argv.slice(2);
 const resourceStore = AppTaskResourceStore.fromDb(getDb(root), "sample");
+const tasks: AppTaskPolicy = {
+  maxConcurrent: 1,
+  piSession: {
+    scope: key >= "G" ? "other" : "scope",
+    retention: "session",
+    choose({ task, previousAttempt }) {
+      assert.equal(task.id, "work");
+      return previousAttempt?.acceptedResult?.result?.nextSession === "reset" ? "reset" : "resume";
+    },
+  },
+};
 const descriptor = {
   id: "sample",
   agent: "owner",
@@ -39,7 +51,7 @@ const descriptor = {
   projectDir: root,
   resourceStore,
   reconciliationPaused: false,
-  app: { id: "sample", version: 1 as const, inputSchema: Type.Object({}), agent: "owner", tasks: { maxConcurrent: 1 } },
+  app: { id: "sample", version: 1 as const, inputSchema: Type.Object({}), agent: "owner", tasks },
 };
 const config =
   key === "A"
@@ -98,6 +110,7 @@ const manager = new SubagentManager({
                   status: "done",
                   summary: `answer-${key}`,
                   facts: ["checked"],
+                  ...(key === "D2" ? { result: { nextSession: "reset" } } : {}),
                   ...(key === "A" ? { inputKeys: ["A"] } : key === "H" ? { inputKeys: [] } : {}),
                 },
               },
@@ -120,9 +133,9 @@ const owner = {
   model: fakeModel(),
 };
 manager.register(owner);
-const run = (active: ReturnType<typeof claim>, mode: PiSessionRequest["mode"]) => {
+const run = (active: ReturnType<typeof claim>, mode?: "resume" | "reset") => {
   const agents = createTaskAgentRunner(
-    { manager, piSession: { mode, scope: key >= "G" ? "other" : "scope", retention: "session" } },
+    { manager },
     new Map([["sample/owner", owner]]),
   );
   const execution = {
@@ -134,7 +147,9 @@ const run = (active: ReturnType<typeof claim>, mode: PiSessionRequest["mode"]) =
       projectsRoot: root,
       persistDir: root,
     },
-    descriptor,
+    descriptor: mode ? { ...descriptor, app: { ...descriptor.app,
+      tasks: { ...tasks, piSession: { ...tasks.piSession!, choose: () => mode } },
+    } } : descriptor,
     claim: active,
     executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
     childContext: { live: [], completed: [] },
@@ -172,7 +187,8 @@ if (key === "K") {
     markSessionInactive(root, previous);
   }
 }
-const result = await run(active, key === "A" ? "start" : key === "E" ? "reset" : "resume");
+if (key === "E") assert.equal(active.previousAttempt?.acceptedResult?.result?.nextSession, "reset");
+const result = await run(active);
 assert.equal(result.handlerResult.state, "converged", result.handlerResult.summary);
 assert(result.runId && result.runId !== previous);
 assert.equal(requests.length, 1);
