@@ -32,6 +32,7 @@ import { usageReply } from "./execution-usage.js";
 import { fakeModel } from "./model.js";
 
 const [root, key] = process.argv.slice(2);
+const freshControl = process.env.PI_WAKE_CONTROL === "fresh";
 const resourceStore = AppTaskResourceStore.fromDb(getDb(root), "sample");
 const tasks: AppTaskPolicy = {
   maxConcurrent: 1,
@@ -40,6 +41,10 @@ const tasks: AppTaskPolicy = {
     retention: "session",
     choose({ task, previousAttempt }) {
       assert.equal(task.id, "work");
+      if (freshControl) return undefined;
+      // Ad-hoc installed policy: reset only the third wake when requested.
+      if (process.env.PI_WAKE_CONTROL === "reset-third" && key === "D")
+        return "reset";
       return previousAttempt?.acceptedResult?.result?.nextSession === "reset" ? "reset" : "resume";
     },
   },
@@ -226,13 +231,21 @@ if (key === "C") {
   assert.deepEqual(active.previousAttempt?.acceptedResult?.inputKeys, ["A"]);
 }
 if (key !== "A") assert(!text.includes("current-A"));
-assert.equal(text.includes("note-A"), ["A", "C", "D", "D2"].includes(key));
+const expectsInheritedA =
+  !freshControl &&
+  !(process.env.PI_WAKE_CONTROL === "reset-third" && key === "D") &&
+  ["C", "D", "D2"].includes(key);
+assert.equal(text.includes("note-A"), key === "A" || expectsInheritedA);
 if (key === "D2") assert.deepEqual(active.previousAttempt?.acceptedResult?.inputKeys, []);
 const piId = readSessionMeta(root, result.runId)?.piSessionId;
+// Every execution has a Pi session ID, including fresh B1.
+// Only compatible continuation reuses the previous Pi session.
 assert(piId);
 assert.equal(
   piId === readSessionMeta(root, previous ?? "absent")?.piSessionId,
-  ["C", "D", "D2", "F", "H"].includes(key),
+  !freshControl &&
+    !(process.env.PI_WAKE_CONTROL === "reset-third" && key === "D") &&
+    ["C", "D", "D2", "F", "H"].includes(key),
 );
 assert.equal(
   completeAppTask(config, active, key === "H" ? { ...result.handlerResult, inputKeys: ["H"] } : result.handlerResult)
@@ -243,4 +256,9 @@ if (key === "A") assert.equal(readAppTaskAdmissionOutcome(config, "work", "B"), 
 if (key === "C") assert.equal(readAppTaskAdmissionOutcome(config, "work", "B")?.attemptId, active.attemptId);
 if (key !== "D") assert.equal(readAppTaskAdmissionOutcome(config, "work", key)?.attemptId, active.attemptId);
 closeDb(root);
-console.log(JSON.stringify({ id: result.runId, piId }));
+console.log(JSON.stringify({
+  id: result.runId,
+  piId,
+  summary: result.handlerResult.summary,
+  freshControl,
+}));

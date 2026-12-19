@@ -305,8 +305,10 @@ export type AppTaskPolicy = {
     piSession?: {
         scope: string;
         retention: "session";
-        /** Pure App decision before each managed owner run. Resume starts fresh without compatible history. */
-        choose: (input: Readonly<Pick<TaskAttempt, "task" | "role" | "events" | "previousAttempt">>) => "resume" | "reset";
+        /** Pure App policy. Default to resume where appropriate; return reset for an
+         * explicit fresh-session policy, or undefined to retain ordinary fresh B1.
+         * The Host independently validates every requested continuation. */
+        choose: (input: Readonly<Pick<TaskAttempt, "task" | "role" | "events" | "previousAttempt">>) => "resume" | "reset" | undefined;
     };
     validateAction?: (action: TaskAction) => string | null;
     /** Optional App-specific semantic admission for externally observable waits. */
