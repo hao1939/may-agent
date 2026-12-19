@@ -55,3 +55,68 @@ test("opted-in Pi session spans workers but audit reads stay inside the requeste
     rmSync(root, { recursive: true, force: true });
   }
 }, 60000);
+
+
+test("fresh B1 and default resume preserve three-wake results", async () => {
+  const runSequence = async (mode: "fresh" | "resume" | "reset-third") => {
+    const freshControl = mode === "fresh";
+    const root = mkdtempSync(join(tmpdir(), `pi-${mode}-`));
+    try {
+      const results: Array<{
+        id: string;
+        piId?: string;
+        summary: string;
+        freshControl: boolean;
+      }> = [];
+
+      for (const key of ["A", "C", "D"]) {
+        const { stdout } = await promisify(execFile)(
+          process.execPath,
+          ["--no-env-file", join(import.meta.dir, "../fixtures/pi-wake.ts"), root, key],
+          {
+            timeout: 12000,
+            env: {
+              ...process.env,
+              PI_WAKE_CONTROL: mode,
+            },
+          },
+        );
+
+        results.push(JSON.parse(stdout.trim().split("\\n").at(-1)!));
+      }
+
+      return results;
+    } finally {
+      closeDb(root);
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  const fresh = await runSequence("fresh");
+  const resumed = await runSequence("resume");
+  const resetThird = await runSequence("reset-third");
+
+  expect(fresh.map(x => x.summary)).toEqual(resumed.map(x => x.summary));
+  expect(resetThird.map(x => x.summary)).toEqual(fresh.map(x => x.summary));
+  expect(fresh.map(x => x.summary)).toEqual([
+    "answer-A",
+    "answer-C",
+    "answer-D",
+  ]);
+
+  // Fresh B1 creates a new independent Pi session on every wake.
+  expect(fresh.every(x => !!x.piId)).toBe(true);
+  expect(new Set(fresh.map(x => x.piId)).size).toBe(3);
+
+  // Compatible continuation retains the same Pi session.
+  expect(resumed.every(x => !!x.piId)).toBe(true);
+  expect(new Set(resumed.map(x => x.piId)).size).toBe(1);
+
+  // First two wakes resume; explicit policy resets only the third.
+  expect(resetThird[0]!.piId).toBe(resetThird[1]!.piId);
+  expect(resetThird[2]!.piId).not.toBe(resetThird[1]!.piId);
+  expect(resetThird.every(x => !!x.piId)).toBe(true);
+
+  expect(new Set(fresh.map(x => x.id)).size).toBe(3);
+  expect(new Set(resumed.map(x => x.id)).size).toBe(3);
+}, 60000);
