@@ -190,8 +190,16 @@ describe("Session JSONL persistence", () => {
         JSON.stringify({
           type: "message",
           message: userMessage("later-private"),
-        }) + "\\n",
+        }) + "\n",
       );
+
+
+      // Positive control: the later message is valid JSONL and would be
+      // visible if the reader crossed this execution's sealed boundary.
+      const physicalLines = readFileSync(secondPath, "utf8")
+        .trimEnd().split("\n");
+      const laterEntry = JSON.parse(physicalLines.at(-1)!);
+      expect(laterEntry.message.content[0].text).toBe("later-private");
 
       const bounded = readSessionMessagesTailWithCoverage(
         persistDir, secondId, 10, Number.MAX_SAFE_INTEGER,
