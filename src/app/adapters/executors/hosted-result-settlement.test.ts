@@ -331,6 +331,40 @@ test.each([
   });
 });
 
+test("the App translates awaiting CI into a deadline and diagnoses unknown domain waits", () => {
+  const appInput = input({
+    tasks: {
+      translateBlockedResult({ facts }) {
+        if (facts && typeof facts === "object" && "state" in facts && facts.state === "awaiting_ci") {
+          return { retryAfterMs: 30_000 };
+        }
+        throw new Error("Unsupported build wait");
+      },
+    },
+  });
+  const output = { build: 42 };
+  const settle = (state: string) => translateHostedExecutionResult(
+    runResult({ type: "blocked", reason: "Build pending", output, facts: { state } }),
+    appInput,
+    { now: () => 1_000 },
+  ).handlerResult;
+
+  expect(settle("awaiting_ci")).toMatchObject({
+    state: "waiting",
+    reviewAt: 31_000,
+    result: output,
+    facts: ['execution-facts:{"state":"awaiting_ci"}'],
+  });
+  const unsupported = settle("unknown");
+  expect(unsupported).toMatchObject({
+    state: "error",
+    resultRejected: true,
+    summary: expect.stringContaining("Unsupported build wait"),
+  });
+  expect(unsupported.reviewAt).toBeUndefined();
+  expect(unsupported.conditions).toBeUndefined();
+});
+
 test("blocked translator null intentionally retains an unqualified wait", () => {
   const translated = translateHostedExecutionResult(
     runResult({ type: "blocked", reason: "Wait without a fabricated prerequisite", output: { checkpoint: 1 } }),

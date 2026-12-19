@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { SubagentManager } from "../lib/manager.js";
-import { buildAgentDefinition, readFileWritePolicy } from "@may-agent/sdk/runtime";
+import { buildAgentDefinition, readFileWritePolicy, resolveAgentModel } from "@may-agent/sdk/runtime";
 import type { ModelWithApiKey } from "@may-agent/sdk/runtime";
 import { createCodexGoalExecutor } from "./adapters/executors/codex/codex-goal-executor.js";
 import type { AgentLoaderOptions } from "./agent-loader.js";
@@ -78,7 +78,9 @@ export async function prepareDaemonAgents(opts: {
       return false;
     }
 
-    const errors = validateAgentConfig(config, opts.models, opts.agentsRoot);
+    const appFolder = basename(appDir);
+    const projectId = appFolder.replace(/\.app$/, "");
+    const errors = validateAgentConfig(config, opts.models, opts.agentsRoot, projectId);
     if (errors.length > 0) {
       opts.bus.emit({
         type: "info",
@@ -87,9 +89,13 @@ export async function prepareDaemonAgents(opts: {
       return false;
     }
 
-    const model = opts.models[config.model];
-    const appFolder = basename(appDir);
-    const projectId = appFolder.replace(/\.app$/, "");
+    const resolvedModel = resolveAgentModel(opts.models, {
+      name: config.name,
+      appId: projectId,
+      configModel: config.model,
+    });
+    if (!resolvedModel) return false;
+    const model = resolvedModel.model;
     const domainDir = resolve(opts.canonicalProjectsRoot ?? opts.projectsRoot, projectId);
     const definition = await buildAgentDefinition({
       config,

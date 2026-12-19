@@ -1,22 +1,19 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import { defineApp } from "@may-agent/sdk/app";
-import { createAgentRun } from "@may-agent/sdk/runtime";
+import { createAgentRun, createFinishTool, createReadTool, createWriteTool, type SubagentDefinition } from "@may-agent/sdk/runtime";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTaskAgentRunner } from "./managed-agent.js";
 import { runTaskAgent } from "../../core/tasks/attempt-execution.js";
 import type { TaskAgentInput } from "../../core/tasks/execution.js";
 import { appTaskExecutionPaths, withAppTaskWorkspace } from "../../core/tasks/app-task-output-paths.js";
-import { executePreparedAgent, prepareAgentExecution } from "../../../lib/agent-execution.js";
+import { executePreparedAgent, prepareAgentExecution, type PreparedAgentExecution } from "../../../lib/agent-execution.js";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { usageReply } from "../../../../test/fixtures/execution-usage.js";
 import { fakeModel } from "../../../../test/fixtures/model.js";
 import type { CallAgentOptions } from "../../../lib/manager.js";
-import type { SubagentDefinition } from "@may-agent/sdk/runtime";
-import { createWriteTool } from "@may-agent/sdk/runtime";
-import { createFinishTool } from "@may-agent/sdk/runtime";
 import { SubagentManager } from "../../../lib/manager.js";
 import { EventBus } from "../../core/events/bus.js";
 import { AppRegistry } from "../../core/apps/registry.js";
@@ -89,6 +86,46 @@ test.each([
       expect(result.handlerResult.facts[0]).not.toContain("workflow-run:");
     }
     expect(result.handlerResult.actions).toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("owner retry is discoverable, App-bound and returns a requeue receipt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-owner-retry-"));
+  try {
+    const calls: string[] = [];
+    const runner = createTaskAgentRunner({ manager: {
+      callAgent: async (_agent: string, task: string, options: CallAgentOptions) => {
+        const prepared = prepareAgentExecution({
+          ...options, task, projectRoot: root, sessionId: "retry-owner",
+          definition: { name: "owner", description: "fixture", domain: "test", model: fakeModel(),
+            tools: [createWriteTool(root), { ...createWriteTool(root), name: "other" }] },
+        });
+        const call = prepared.tools.find(tool => tool.name === "call_tool")!;
+        const retry = (appId: string) => call.execute("test", { name: "task_retry", arguments: {
+          appId, taskId: "target", expectedGeneration: 1, expectedResourceVersion: 4,
+        } });
+        expect((await retry("foreign")).content).toMatchObject([{ text: expect.stringContaining("error") }]);
+        expect(calls).toEqual([]);
+        expect((await retry("sample")).content).toMatchObject([{ text: expect.stringContaining("requeued") }]);
+        return { status: "done", sessionId: "retry-owner", structuredResult: {
+          state: "converged", summary: "Retry requested", facts: ["receipt obtained"],
+        } };
+      },
+    } as unknown as SubagentManager });
+    await runner.execute({
+      descriptor: { id: "sample", app: {} },
+      attempt: { read: { tasks: {} }, role: { agent: "owner" }, events: { items: [] },
+        task: { id: "review", generation: 1, outcome: "Review", acceptance: [] }, waits: {} },
+      executionPaths: { projectDir: root, workspaceDir: root, appDir: root },
+      childContext: { live: [], completed: [] }, dependencies: [],
+      retryTask: ({ taskId }: { taskId: string }) => {
+        calls.push(taskId);
+        return { disposition: "requeued" };
+      },
+    } as unknown as TaskAgentInput);
+    expect(calls).toEqual(["target"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -448,13 +485,20 @@ test.each(["event", "continued-input"])("generic agent execution carries %s fact
               model: { api: "openai-responses", provider: "fixture", id: "model-a" } as SubagentDefinition["model"] },
           });
           const finish = prepared.tools.find((tool) => tool.name === "finish")!;
+          const reconcile = prepared.tools.find((tool) => tool.name === "reconcile")!;
           const parameters = finish.parameters as any;
           expect(parameters.type).toBe("object");
-          expect(parameters.properties.output.anyOf[0].properties.state).toBeDefined();
-          expect(parameters.properties.output.description).toContain("canonical Task attempt result");
-          expect(parameters.properties.output.description).toContain("blocked");
-          const missingDoneOutput = await finish.execute("missing-done", { status: "done", summary: "Missing output" }, undefined, undefined);
-          expect(missingDoneOutput.content).toEqual([{ type: "text", text: expect.stringContaining("expected an object") }]);
+          // Compact Host-managed intent schema: finish + reconcile combined stays under 2 KB (down from ~24.7 KB).
+          expect(JSON.stringify(finish.parameters).length + JSON.stringify(reconcile.parameters).length).toBeLessThan(2000);
+          // Simple intent call without nested `output` is translated by Host into canonical `converged`.
+          const simpleDone = await finish.execute("simple-done", { status: "done", summary: "Verified cleanly" }, undefined, undefined);
+          expect((simpleDone as any).terminate).toBe(true);
+          // Invalid explicit `output` (non-object) is still rejected at runtime.
+          const invalidExplicitOutput = await finish.execute("bad-output", { status: "done", summary: "Bad", output: "not-an-object" }, undefined, undefined);
+          expect(invalidExplicitOutput.content).toEqual([{ type: "text", text: expect.stringContaining("expected an object") }]);
+          // Simple wait intent translates waitUntil -> reviewAt.
+          const simpleWait = await finish.execute("simple-wait", { status: "wait", summary: "Waiting", waitUntil: "2026-12-16T00:00:00Z" }, undefined, undefined);
+          expect((simpleWait as any).terminate).toBe(true);
           const invalidReport = {
             state: "waiting", summary: "Pending", facts: [], conditions: [{
               id: "sample", type: "sample.state", subject: "sample:1", owner: "app:example", expected: {},
@@ -474,7 +518,16 @@ test.each(["event", "continued-input"])("generic agent execution carries %s fact
             const valid = await terminal.execute(`valid-${name}`, report(validReport));
             expect(valid.terminate).toBe(true);
           }
-          prompt = text;
+          const agent = createAgentRun({
+            ...prepared.runner,
+            streamFn: (_model, context) => {
+              prompt = JSON.stringify(context.messages);
+              const stream = createAssistantMessageEventStream();
+              stream.push({ type: "done", reason: "stop", message: usageReply() });
+              return stream;
+            },
+          });
+          await agent.prompt(prepared.prompt);
           return {
             status: "done",
             sessionId: "fixture",
@@ -534,6 +587,271 @@ test.each(["event", "continued-input"])("generic agent execution carries %s fact
     expect(prompt).not.toContain("private-correlation");
     expect(prompt).not.toContain("Restart-aware deploy receipt");
     expect(prompt).not.toContain("Do not deploy again");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("flags modelRateLimited only for LLM AssistantMessage.errorMessage rate-limit errors, never non-model HTTP 429s", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-task-429-"));
+  try {
+    let errorMessage: string | undefined;
+    let error = "GitHub REST API returned HTTP 429 Too Many Requests";
+    const runner = createTaskAgentRunner({
+      manager: {
+        callAgent: async () => ({ sessionId: "s-429", status: "error" as const, lastAssistantText: null, messages: [], duration: "0s", outputDir: root, error, errorMessage }),
+      } as unknown as SubagentManager,
+    });
+    const input = {
+      descriptor: { id: "sample", app: {} },
+      attempt: { read: { tasks: {} }, task: { id: "work", generation: 1, outcome: "Check", acceptance: [] }, role: { agent: "worker", instructions: "Check" }, events: { items: [] }, waits: {} },
+      executionPaths: { projectDir: root, workspaceDir: root },
+      childContext: { live: [], completed: [] },
+      dependencies: [],
+    } as unknown as TaskAgentInput;
+    expect((await runner.execute(input)).modelRateLimited).toBeUndefined();
+    for (const msg of [
+      "429 insufficient_quota: check billing",
+      '429: {"message":"Quota exceeded; out of budget"}',
+      "429 GoUsageLimitError",
+      '403: {"message":"Rate limit exceeded","code":"rateLimitExceeded"}',
+      "API error (401): unauthorized; rate limit header 0",
+    ]) {
+      errorMessage = error = msg;
+      expect((await runner.execute(input)).modelRateLimited).toBeUndefined();
+    }
+    for (const msg of ["github-copilot API error (429)", "rate_limit_error", "rate_limit_exceeded", "Rate limit reached"]) {
+      errorMessage = error = msg;
+      expect((await runner.execute(input)).modelRateLimited).toBe(true);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function verifyClaimReader(prepared: PreparedAgentExecution, events: object, controller: AbortController) {
+  const reader = prepared.tools.find(tool => tool.name === "read_assigned_input");
+  if (!reader) throw Error("Assigned input reader not available");
+  const pages: string[] = [];
+  for (let page = 1; page <= 100; page++) {
+    const result = await reader.execute(`page-${page}`, { page });
+    const block = result.content[0];
+    if (block.type !== "text") throw Error("Expected assigned input text");
+    expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(8192);
+    pages.push(block.text);
+    if (page === result.details.pages) break;
+  }
+  expect(JSON.parse(pages.join(""))).toEqual(events);
+  await expect(reader.execute("overflow", { page: pages.length + 1 })).rejects.toThrow();
+  controller.abort();
+  await expect(reader.execute("cancelled", { page: 1 })).rejects.toThrow();
+}
+
+test.each(["default", "passthrough", "custom", "no-reader", "large-backlog", "detail-failure", "large-detail-failure"])(
+  "managed %s keeps one decision view and recoverable assigned input on each model call",
+  async mode => {
+    const root = mkdtempSync(join(tmpdir(), "managed-brief-"));
+    try {
+      const task = {
+        id: "review", generation: 1, resourceVersion: 7, agent: "worker", status: "running",
+        outcome: "Review the candidate", acceptance: ["Check exact revision"], input: { target: "candidate-42" },
+      };
+      const large = mode.startsWith("large-");
+      const body = (large ? "x🧪".repeat(25_000) : "x".repeat(4500)) + "required-tail";
+      const noReader = mode === "no-reader" || mode === "large-backlog";
+      const controller = new AbortController();
+      const events = {
+        inputs: [{ id: "one", key: "task:one" }], truncated: false,
+        items: [
+          { eventId: 1, event: { type: "app.task.requested", data: { request: { id: "one", input: { kind: "message", data: { body } } } } } },
+          { eventId: 3, event: { type: "review.observed", data: { verdict: "hold" } } },
+        ],
+        continuedInputs: [{ eventId: 2, event: { type: "app.task.requested", data: { message: "Still owed" } } }],
+      };
+      const calls: string[] = [];
+      const worker: SubagentDefinition = {
+        name: "worker", description: "fixture", domain: "test", model: fakeModel(),
+        tools: noReader ? [] : [createReadTool(root)],
+        ...(mode === "custom" || mode === "passthrough" ? {
+          contextPreparation: ({ task }) => mode === "custom" ? "Use the review checklist" : task,
+        } : {}),
+      };
+      const runner = createTaskAgentRunner({ manager: {
+        callAgentDefinition: async (definition: SubagentDefinition, text: string, options: CallAgentOptions) => {
+          if (!options.taskContext) throw Error("Missing Task context");
+          // Rendering must survive a different telemetry label.
+          options.source = "fixture";
+          const detailRoot = join(root, "details");
+          if (mode.endsWith("detail-failure")) writeFileSync(detailRoot, "not a directory");
+          options.taskContext.detailRoot = detailRoot;
+          const prepared = prepareAgentExecution({ ...options, task: text, projectRoot: root, sessionId: "brief", definition });
+          expect(JSON.parse(prepared.task)).toMatchObject({
+            outcome: task.outcome, acceptance: task.acceptance, input: task.input, inputKeys: ["task:one"],
+          });
+          expect(prepared.task).not.toContain("prior-decision");
+          if (mode === "custom") expect(prepared.prompt).toBe("Use the review checklist");
+          const agent = createAgentRun({
+            ...prepared.runner,
+            streamFn: (_model, context) => {
+              const request = JSON.stringify(context.messages);
+              for (const marker of [task.outcome, task.acceptance[0], "candidate-42", "prior-decision", "wait-for-review", "other-app"]) {
+                expect(request.split(marker)).toHaveLength(2);
+              }
+              const content = context.messages.at(-1)?.content;
+              const block = Array.isArray(content) && content.find(item => item.type === "text");
+              if (!block || block.type !== "text") throw Error("Missing model-facing brief");
+              calls.push(block.text);
+              const stream = createAssistantMessageEventStream();
+              stream.push({ type: "done", reason: "stop", message: usageReply() });
+              return stream;
+            },
+          });
+          await agent.prompt(prepared.prompt);
+          await agent.prompt("Refresh");
+          if (large) {
+            expect(calls[0]).toContain("read_assigned_input");
+            await verifyClaimReader(prepared, events, controller);
+          } else {
+            expect(prepared.tools.some(tool => tool.name === "read_assigned_input")).toBe(false);
+          }
+          return { status: "done", sessionId: "brief", structuredResult: { state: "converged", summary: "ok", facts: [] } };
+        },
+      } as unknown as SubagentManager }, new Map([[worker.name, worker]]));
+      await runner.execute({
+        descriptor: { id: "sample", app: {} },
+        attempt: {
+          task, signal: controller.signal, attemptId: "att-1", resourceVersion: 7, role: { agent: "worker", instructions: "Review" },
+          read: { tasks: { get: async () => {
+            if (calls.length) throw Error("read unavailable");
+            return { ...task, resourceVersion: 8, summary: "latest observation",
+              pendingEvents: { items: [{ eventId: 4, event: { type: "pending", data: { message: "Not claimed" } } }] } };
+          } } },
+          events,
+          children: { live: [], completed: [] }, waits: { open: [], note: "wait-for-review" },
+          previousAttempt: { generation: 1, attemptId: "old", state: "completed",
+            acceptedResult: { state: "waiting", summary: "prior-decision", facts: [] } },
+        },
+        executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
+        dependencies: [{ id: "other-app", description: "Review service" }],
+      } as unknown as TaskAgentInput);
+      expect(calls).toHaveLength(2);
+      if (noReader) expect(calls[0]).toContain("No file reader");
+      if (large) expect(Buffer.byteLength(calls[0])).toBeLessThan(16_384);
+      const [first, later] = calls.map(text => JSON.parse(text.slice(text.indexOf("\n{"))));
+      expect(first.observed.refresh.available).toBe(true);
+      expect(first.observed.readAt).toBeString();
+      expect(later.observed).toMatchObject({
+        refresh: { available: false }, snapshot: "last-successful-read", readAt: first.observed.readAt, resourceVersion: 8,
+      });
+      expect(later.current.summary).toBe("latest observation");
+      for (const packet of [first, later]) {
+        if (mode === "no-reader" || mode === "detail-failure") {
+          expect(packet.events.attemptInput.items[0].event.data.request.input.data.body).toBe(body);
+        } else {
+          expect(packet.events.attemptInput.omitted).toBe(true);
+          expect(JSON.stringify(packet)).not.toContain("required-tail");
+          if (mode === "large-detail-failure") expect(packet.coverage.detailError).toBeTruthy();
+          else if (!noReader) {
+            const detail = JSON.parse(readFileSync(packet.coverage.detail, "utf8"));
+            expect(detail.events.attemptInput.items[0].event.data.request.input.data.body).toBe(body);
+          }
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test("Host intent translation maps continue/wait/done, forwards actions/report and caps auto inputKeys at 64", async () => {
+  const root = mkdtempSync(join(tmpdir(), "may-task-trim-"));
+  try {
+    const runner = createTaskAgentRunner({
+      manager: {
+        callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
+          const prepared = prepareAgentExecution({
+            ...options,
+            task: text,
+            projectRoot: root,
+            sessionId: "trim-test",
+            definition: {
+              name: "worker",
+              description: "fixture",
+              domain: "test",
+              tools: [createReadTool(root)],
+              model: { api: "openai-responses", provider: "fixture", id: "model-a" } as SubagentDefinition["model"],
+            },
+          });
+          const finish = prepared.tools.find((tool) => tool.name === "finish")!;
+          const cont = await finish.execute("c1", { status: "continue", summary: "More steps left" }, undefined, undefined);
+          expect((cont as any).terminate).toBe(true);
+          expect((cont.details as any)?.canonicalOutput).toMatchObject({ state: "waiting", continue: true });
+          const waitSec = await finish.execute("w1", { status: "wait", summary: "Recheck soon", afterSeconds: 120, report: true, facts: ["step 1"] }, undefined, undefined);
+          expect((waitSec as any).terminate).toBe(true);
+          expect((waitSec.details as any)?.canonicalOutput).toMatchObject({ state: "waiting", afterSeconds: 120, report: true });
+          // Verify blocked checkpoint still accepts structured object facts.
+          const blocked = await finish.execute("b1", { status: "blocked", summary: "Need token", facts: { missing: "token" } }, undefined, undefined);
+          expect((blocked as any).terminate).toBe(true);
+          const done = await finish.execute("d1", { status: "done", summary: "All done", response: "Hi!", result: { ok: true } }, undefined, undefined);
+          expect((done as any).terminate).toBe(true);
+          return {
+            status: "done",
+            sessionId: "trim-test",
+            lastAssistantText: "All done",
+            structuredResult: { status: "done", state: "converged", summary: "All done" },
+            messages: [],
+            duration: "0s",
+            outputDir: root,
+          };
+        },
+      } as unknown as SubagentManager,
+    });
+    const input = {
+      descriptor: { id: "sample", app: {} },
+      attempt: {
+        attemptId: "att-unique-1",
+        resourceVersion: 7,
+        read: { tasks: {} },
+        task: { id: "trim-task", generation: 1, outcome: "Check trim", acceptance: [] },
+        role: { agent: "worker", instructions: "Check" },
+        events: {
+          items: [],
+          inputs: [{ inputKey: "msg-42", inputId: "in-42" }],
+          truncated: false,
+        },
+        waits: {},
+      },
+      executionPaths: { appDir: root, projectDir: root, workspaceDir: root },
+      childContext: { live: [], completed: [] },
+      dependencies: [{ id: "alex", description: "Owns engineering work" }],
+    } as unknown as TaskAgentInput;
+    const result = await runner.execute(input);
+    expect(result.handlerResult).toMatchObject({ state: "converged", summary: "All done", response: "Hi!", result: { ok: true } });
+    // Omitting inputKeys in compact finish preserves omission so Host resultInputKeys() includes live-acknowledged inputs.
+    expect(result.handlerResult.inputKeys).toBeUndefined();
+
+    // >64 inputs omit auto-generated inputKeys so canonical 64-item cap is never violated.
+    const manyInputs = Array.from({ length: 70 }, (_, i) => ({ inputKey: `k-${i}`, inputId: `i-${i}` }));
+    const bigInputRunner = createTaskAgentRunner({
+      manager: {
+        callAgent: async (_agent: string, text: string, options: CallAgentOptions) => {
+          const prepared = prepareAgentExecution({
+            ...options, task: text, projectRoot: root, sessionId: "many-in",
+            definition: { name: "worker", description: "f", domain: "t", tools: [], model: { api: "openai-responses", provider: "f", id: "m" } as any },
+          });
+          const finish = prepared.tools.find((t) => t.name === "finish")!;
+          const res = await finish.execute("m1", { status: "done", summary: "Handled all" }, undefined, undefined);
+          expect((res as any).terminate).toBe(true);
+          expect((res.details as any)?.canonicalOutput?.inputKeys).toBeUndefined();
+          return { status: "done", sessionId: "many-in", lastAssistantText: "Handled all", messages: [], duration: "0s", outputDir: root };
+        },
+      } as unknown as SubagentManager,
+    });
+    const bigRes = await bigInputRunner.execute({
+      ...input,
+      attempt: { ...input.attempt, events: { items: [], inputs: manyInputs, truncated: false } },
+    } as unknown as TaskAgentInput);
+    expect(bigRes.handlerResult.state).toBe("converged");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

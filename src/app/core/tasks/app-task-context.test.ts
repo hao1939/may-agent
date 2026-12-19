@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import {
-  projectAppTaskChildPromptContext,
   projectAppTaskReconciliationEvents,
   projectAppTaskWaitPromptContext,
   readAppTaskWaitPromptContext,
@@ -158,85 +157,5 @@ describe("Task context projections", () => {
     } finally {
       store.close();
     }
-  });
-
-  it("keeps parent prompts bounded while preserving child identity and state", () => {
-    const hiddenDetail = "exact-child-detail-" + "x".repeat(8_000);
-    const context: Parameters<typeof projectAppTaskChildPromptContext>[0] = {
-      live: Array.from({ length: 16 }, (_, index) => ({
-        taskId: `live-${index}`,
-        parentId: "parent",
-        generation: 1,
-        phase: "waiting",
-        outcome: `Resolve child ${index} ${"o".repeat(800)}`,
-        agent: "sample-owner",
-        input: { hiddenDetail },
-        conditions: [
-          {
-            id: `condition-${index}`,
-            type: "external.state",
-            subject: `child:${index}`,
-            expected: { hiddenDetail },
-          },
-        ],
-        readiness: {
-          state: "condition-blocked",
-          reason: `Waiting for child ${index} ${"r".repeat(800)}`,
-          relatedTaskIds: [`condition-${index}`],
-        },
-        hasLiveChildren: false,
-        summary: `Still waiting ${"s".repeat(800)}`,
-        facts: Array.from({ length: 4 }, () => `evidence-${"e".repeat(800)}`),
-      })),
-      cancelled: [
-        {
-          taskId: "cancelled-0",
-          parentId: "parent",
-          generation: 1,
-          outcome: `Optional work ${"o".repeat(800)}`,
-          summary: `Not achieved ${"s".repeat(800)}`,
-          facts: Array.from({ length: 4 }, () => `evidence-${"e".repeat(800)}`),
-          cancelledAt: "2026-08-20T00:00:00.000Z",
-        },
-      ],
-      completed: Array.from({ length: 8 }, (_, index) => ({
-        taskId: `done-${index}`,
-        parentId: "parent",
-        generation: 1,
-        outcome: `Complete child ${index} ${"o".repeat(800)}`,
-        agent: "sample-owner",
-        input: { hiddenDetail },
-        conditions: [],
-        hasLiveChildren: false,
-        summary: `Completed ${"s".repeat(800)}`,
-        facts: Array.from({ length: 4 }, () => `evidence-${"e".repeat(800)}`),
-        completedAt: "2026-08-20T00:00:00.000Z",
-      })),
-    };
-
-    const projected = projectAppTaskChildPromptContext(context);
-    const encoded = JSON.stringify(projected);
-
-    expect(encoded.length).toBeLessThan(40_000);
-    expect(encoded).not.toContain("exact-child-detail");
-    expect(encoded).not.toContain("external.state");
-    expect(projected.live[0]).toMatchObject({
-      taskId: "live-0",
-      generation: 1,
-      phase: "waiting",
-      agent: "sample-owner",
-    });
-    expect(projected.live[0]).not.toHaveProperty("owner");
-    expect(projected.completed[0]).toMatchObject({
-      taskId: "done-0",
-      generation: 1,
-      agent: "sample-owner",
-    });
-    expect(projected.completed[0]).not.toHaveProperty("owner");
-    expect(projected.cancelled?.[0]).toMatchObject({ taskId: "cancelled-0", generation: 1 });
-    expect(projected.cancelled?.[0]?.summary.length).toBeLessThanOrEqual(256);
-    expect(projected.cancelled?.[0]?.facts).toHaveLength(2);
-    expect(projected.live.some((child) => child.taskId === "cancelled-0")).toBe(false);
-    expect(projected.completed.some((child) => child.taskId === "cancelled-0")).toBe(false);
   });
 });

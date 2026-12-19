@@ -1955,7 +1955,6 @@ describe("Human Task service", () => {
     }
     db.exec("COMMIT; DROP INDEX idx_app_task_condition_routes_condition");
     applyDbSchema(db);
-    db.exec("ANALYZE");
 
     let requesterPlan: Array<{ detail: string }> = [];
     const observed: SqliteDb = {
@@ -1982,16 +1981,11 @@ describe("Human Task service", () => {
     })?.requestedBy;
 
     expect(requestedBy).toMatchObject({ appId: "parent-0", taskId: "parent-task-0" });
-    const routeStep = requesterPlan.findIndex(({ detail }) =>
-      detail.includes("idx_app_task_condition_routes_condition"),
-    );
-    const conditionStep = requesterPlan.findIndex(
-      ({ detail }, index) =>
-        index > routeStep && detail.includes("SEARCH condition") && detail.includes("app_id=? AND condition_id=?"),
-    );
-    expect(routeStep).toBeGreaterThanOrEqual(0);
-    expect(conditionStep).toBeGreaterThan(routeStep);
-    expect(requesterPlan[routeStep]?.detail).toContain("condition_id=?");
+    expect(requesterPlan.slice(0, 3).map(({ detail }) => detail)).toEqual([
+      "SEARCH request USING INDEX idx_app_inbox_waiting (waiting_on_kind=? AND waiting_on_id=?)",
+      "SEARCH route USING COVERING INDEX idx_app_task_condition_routes_condition (condition_id=?)",
+      "SEARCH condition USING INDEX sqlite_autoindex_app_task_conditions_1 (app_id=? AND condition_id=?)",
+    ]);
   });
 
   test("lets a terminal Task result replace passive executor progress", () => {

@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
+import { listDeliveryReviews } from "../../app/core/state/terminal-delivery.js";
 import { getDb } from "../db/connection.js";
 import { readStoredRuntimeTaskView } from "../../app/core/reads/app-read.js";
 import {
@@ -56,6 +57,7 @@ const TaskInspectParams = Type.Union([
   Type.Object(
     {
       action: Type.Literal("list"),
+      afterNotice: Type.Optional(Type.String({ description: "Page App delivery reviews after this requestId." })),
       appId: Type.Optional(
         Type.String({
           description: "Optional App ID filter (e.g. 'aks-rp-e2e', 'alex', 'may').",
@@ -104,7 +106,7 @@ export function createTaskInspectTool(options: TaskInspectToolOptions): AgentToo
     name: "task_inspect",
     label: "Inspect Task State & Contracts",
     description:
-      "Read-only system mechanism inspector for Tasks and App contracts. Use action='get' (by 8-char ref or appId+taskId) to read a Task's exact generation, status, outcome, acceptance, summary, facts, open conditions, and currentObligations in 1 call (never curl HTTP endpoints or grep docs for ports). Use action='list' to list Tasks by appId/status/query, or action='contract' to inspect an App's input contract.",
+      "Read-only system mechanism inspector for Tasks and App contracts. Use action='get' (by 8-char ref or appId+taskId) to read a Task's exact generation, status, outcome, acceptance, summary, facts, open conditions, and currentObligations in 1 call (never curl HTTP endpoints or grep docs for ports). Use action='list' to list Tasks by appId/status/query (supply appId for outstanding subscription delivery reviews), or action='contract' to inspect an App's input contract.",
     parameters: TaskInspectParams,
     execute: async (_toolCallId, rawParams) => {
       try {
@@ -221,6 +223,7 @@ export function createTaskInspectTool(options: TaskInspectToolOptions): AgentToo
           }
 
           return textResult({
+            ...(appId ? { deliveryReviews: listDeliveryReviews(db, appId, String(params.afterNotice ?? ""), limit) } : {}),
             count: items.length,
             items,
           });

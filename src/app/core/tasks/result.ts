@@ -19,11 +19,12 @@ export type TaskCapabilityRun = {
   verifier?: { name: string; sourcePath: string; verify: AppTaskVerifier };
   unavailable?: boolean;
   executionFailed?: boolean;
+  modelRateLimited?: true;
   /** The workflow reported a blocker; retain its diagnosis for the next reconciliation. */
   handlerBlocked?: true;
   /** Host provenance: a Task-blind public run explicitly returned done. */
   hostCompletion?: "finite-done";
-  workspacePreparationFailed?: boolean;
+  workspacePreparationFailed?: "WorkspacePreparationFailed" | "UnsafeTaskWorkspace";
   workspaceFinalizationFailed?: boolean;
   settlementFailed?: boolean;
 };
@@ -100,7 +101,8 @@ export function normalizeTaskHandlerResult(
   if (options.validateCondition) {
     for (let index = 0; index < conditions.length; index += 1) {
       const condition = conditions[index]!;
-      if ("requestId" in condition) continue; // Host-owned request completion, not an App observation.
+      // Host-owned request and observer-shorthand Conditions validate after resolution in task-changes.
+      if ("requestId" in condition || "watch" in condition) continue;
       const problem = options.validateCondition(condition);
       if (problem) {
         return {
@@ -112,6 +114,14 @@ export function normalizeTaskHandlerResult(
         };
       }
     }
+  }
+  if (admission.result.state === "waiting" && admission.result.afterSeconds !== undefined) {
+    const { afterSeconds, ...rest } = admission.result;
+    return {
+      ...rest,
+      reviewAt: rest.reviewAt ?? Date.now() + afterSeconds * 1000,
+      actions,
+    };
   }
   return {
     ...admission.result,

@@ -60,18 +60,16 @@ import {
   isRetryableEmptyAssistantFailure,
   trimTerminalEmptyAssistantTurn,
 } from "@may-agent/sdk/runtime";
-import type { PersistedSession, SessionKind, TaskBinding } from "./persistence.js";
+import type { PersistedSession, PiSessionStart, SessionKind, TaskBinding } from "./persistence.js";
 import {
   RegistryStore,
-  appendSessionMessage,
+  createManagedTranscript,
   ensureSessionDir,
   listActiveSessionIds,
   markSessionActive,
   markSessionInactive,
   readSessionMessagesTail,
   readSessionMetaRecoveryEvidence,
-  rewriteSessionMessages,
-  saveCompactedMessages,
   sessionDir,
   sessionOutputDir,
 } from "./persistence.js";
@@ -88,6 +86,7 @@ export type { SessionInfo, SubagentDefinition, TaskResult } from "@may-agent/sdk
 // ── Types ─────────────────────────────────────────────────────────────
 
 export interface RunOptions {
+  piSession?: PiSessionStart;
   sessionId?: string;
   parentSessionId?: string;
   parentAgentName?: string;
@@ -105,6 +104,8 @@ export interface RunOptions {
   /** Current fenced App Task attempt exposed only to scoped Task tools. */
   taskBinding?: TaskBinding;
   taskContext?: TaskExecutionContext;
+  /** Invocation-local rendering; helpers inherit the Task context, not this provider. */
+  taskDecisionContext?: () => Promise<AgentMessage>;
   /** Immutable non-Task callable definitions captured for this execution tree. */
   agentDefinitions?: ReadonlyMap<string, SubagentDefinition>;
   /** Internal identity for one prepared callable catalog, including loaded workflows. */
@@ -135,6 +136,10 @@ export interface RunOptions {
   toolBindings?: readonly AgentTool[];
   /** Restrict the supplied capabilities for this session. */
   toolPolicy?: ToolPolicy;
+  /** Optional tool discovery mode ("auto" defers non-core tools behind find_tools + call_tool). */
+  toolDiscovery?: import("./agent-execution.js").ToolDiscoveryMode;
+  /** Explicit allowlist of directly injected tools for workflows or custom core sets. */
+  directTools?: readonly string[];
   /** Effective filesystem root supplied by an enclosing workflow/task. */
   executionRoot?: string;
   /** Optional prior turn messages for multi-turn in-attempt workflow agent sessions. */
@@ -143,12 +148,14 @@ export interface RunOptions {
 
 export type CallAgentOptions = Pick<
   RunOptions,
+  | "piSession"
   | "parentSessionId"
   | "source"
   | "workflowRunId"
   | "projectId"
   | "taskBinding"
   | "taskContext"
+  | "taskDecisionContext"
   | "agentDefinitions"
   | "callableCatalogScope"
   | "contextPrompt"
@@ -164,6 +171,8 @@ export type CallAgentOptions = Pick<
   | "createFinish"
   | "toolBindings"
   | "toolPolicy"
+  | "toolDiscovery"
+  | "directTools"
   | "executionRoot"
   | "initialMessages"
   | "deadlineAt"
@@ -174,6 +183,7 @@ export type CallAgentOptions = Pick<
 };
 
 interface ActiveSession {
+  transcript: ReturnType<typeof createManagedTranscript>;
   usage?: ReturnType<typeof observeExecutionUsage>;
   executionCleanupConfirmed?: boolean;
   scopedChildren?: Set<Promise<TaskResult>>;
@@ -434,6 +444,12 @@ export class SubagentManager {
         },
         (error) => log("warn", `[usage] Could not save execution measurements for ${sessionId}: ${String(error)}`),
       );
+      if (opts?.piSession && (!opts.taskBinding || opts.parentSessionId || opts.workflowRunId || opts.initialMessages)) {
+        throw Error("Only a managed Task owner can select Pi session continuity");
+      }
+      const transcript = createManagedTranscript(
+        this._persistDir, sessionId, opts?.executionRoot ?? def.projectRoot ?? this._projectRoot, opts?.piSession,
+      );
       const prepared = prepareAgentExecution({
         onPreparation: usage.preparation,
         executionContext,
@@ -441,6 +457,7 @@ export class SubagentManager {
         projectRoot: this._projectRoot,
         sessionId,
         task,
+        taskDecisionContext: opts?.taskDecisionContext,
         taskContext: opts?.taskContext,
         contextPrompt: opts?.contextPrompt,
         skill: opts?.skill,
@@ -449,6 +466,8 @@ export class SubagentManager {
         outputSchema: opts?.outputSchema,
         validateOutput: opts?.validateOutput,
         toolPolicy,
+        toolDiscovery: opts?.toolDiscovery,
+        directTools: opts?.directTools,
         executionRoot: opts?.executionRoot,
         promptTimestamp: this._promptTimestamp,
         createFinish:
@@ -464,14 +483,8 @@ export class SubagentManager {
             "info",
             `[manager] Compacted ${sessionId} (${def.name}): ${info.messagesCompacted} compacted, ${info.messagesKept} kept, ${info.tokensBefore}->${info.tokensAfter} tokens`,
           );
-          try {
-            saveCompactedMessages(this._persistDir, sessionId, messages);
-          } catch (error) {
-            log(
-              "warn",
-              `[manager] Failed to save compacted context for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
+          const { promptRetained } = transcript.compact(info, messages);
+          if (opts?.piSession && opts.taskContext) opts.taskContext.promptCompacted = !promptRetained;
         },
         onNotice: (message) => log("warn", message),
       });
@@ -493,18 +506,20 @@ export class SubagentManager {
         ...prepared.runner,
         initialState: { ...prepared.runner.initialState, tools },
       });
-      if (opts?.initialMessages) restoreAgentMessages(agent, opts.initialMessages);
+      const history = transcript.history ?? opts?.initialMessages;
+      if (history) restoreAgentMessages(agent, history);
       const restoredMessages = new Set<unknown>(agent.state.messages as unknown[]);
       agent.subscribe(usage.observe);
 
       // JSONL persistence
       agent.subscribe((event) => {
         if (event.type === "message_end" && "message" in event) {
-          appendSessionMessage(this._persistDir, sessionId, (event as any).message);
+          transcript.append(event.message);
         }
       });
 
       const session: ActiveSession = {
+        transcript,
         usage,
         restoredMessages,
         sessionId,
@@ -546,6 +561,8 @@ export class SubagentManager {
 
       this._registry.saveSession(sessionId, {
         agent: def.name,
+        piSessionId: transcript.piSessionId,
+        piRange: transcript.piRange,
         agentRelativeDir: def.agentRelativeDir ?? null,
         agentHostIdentity: recipient?.kind === "programmatic" ? recipient.id : null,
         task: sessionTask,
@@ -644,6 +661,21 @@ export class SubagentManager {
     session.agent.steer(msg as AgentMessage);
   }
 
+  /** Deliver a neutral runtime `[Watcher Notice]` (such as an approaching attempt deadline) without skill parsing. */
+  steerWatcherNotice(sessionId: string, text: string): boolean {
+    if (!text.trim()) return false;
+    const session = this._sessions.get(sessionId);
+    if (!session || session.status !== "running") return false;
+    try {
+      this.assertSessionContinuation(session);
+      if (session.executionScope?.signal.aborted) return false;
+      session.agent.steer({ role: "user", content: [{ type: "text", text }] } as AgentMessage);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Correct owned live work without creating or reviving another execution. */
   followUpHelper(sessionId: string, text: string, callerSessionId?: string): void {
     if (!text.trim()) throw new Error("Helper follow-up requires non-empty content");
@@ -724,7 +756,7 @@ export class SubagentManager {
     if (normalizedLimit === 0) return [];
 
     const session = this._sessions.get(sessionId);
-    if (session)
+    if (session && !session.transcript.piRange)
       return session.agent.state.messages.filter((message) => message.role !== "system").slice(-normalizedLimit);
 
     const persisted = this._registry.getSession(sessionId);
@@ -789,6 +821,7 @@ export class SubagentManager {
       projectId: opts?.projectId,
       taskBinding: opts?.taskBinding,
       taskContext: opts?.taskContext,
+      taskDecisionContext: opts?.taskDecisionContext,
       agentDefinitions: opts?.agentDefinitions,
       callableCatalogScope: opts?.callableCatalogScope,
       recoveryOwner: opts?.recoveryOwner,
@@ -807,8 +840,11 @@ export class SubagentManager {
       createFinish: opts?.createFinish,
       toolBindings: opts?.toolBindings,
       toolPolicy: opts?.toolPolicy,
+      toolDiscovery: opts?.toolDiscovery,
+      directTools: opts?.directTools,
       executionRoot: opts?.executionRoot,
       initialMessages: opts?.initialMessages,
+      piSession: opts?.piSession,
     });
     const liveResultPromise = this.results.get(sessionId);
     this.callDepths.set(sessionId, parentDepth + 1);
@@ -1049,6 +1085,11 @@ export class SubagentManager {
     };
   }
 
+  private resultMessages(sessionId: string): AgentMessage[] {
+    return readSessionMessagesTail(this._persistDir, sessionId, MAX_RESULT_MESSAGES, MAX_TRANSCRIPT_TAIL_BYTES)
+      .filter(message => message.role !== "system");
+  }
+
   private resultFromStoredSession(sessionId: string): TaskResult {
     const persisted = this._registry.getSession(sessionId);
     if (!persisted) throw new Error(`Session "${sessionId}" not found`);
@@ -1056,12 +1097,7 @@ export class SubagentManager {
     if (persisted.status === "running") {
       throw new Error(`Session "${sessionId}" is still running (stale registry entry)`);
     }
-    const messages = readSessionMessagesTail(
-      this._persistDir,
-      sessionId,
-      MAX_RESULT_MESSAGES,
-      MAX_TRANSCRIPT_TAIL_BYTES,
-    ).filter((message) => message.role !== "system");
+    const messages = this.resultMessages(sessionId);
     const finishResult = extractFinishParams(messages as any[]);
     return {
       sessionId,
@@ -1079,12 +1115,7 @@ export class SubagentManager {
   private hydrateCompletedResult(result: TaskResult): TaskResult {
     return {
       ...result,
-      messages: readSessionMessagesTail(
-        this._persistDir,
-        result.sessionId,
-        MAX_RESULT_MESSAGES,
-        MAX_TRANSCRIPT_TAIL_BYTES,
-      ).filter((message) => message.role !== "system"),
+      messages: this.resultMessages(result.sessionId),
     };
   }
 
@@ -1201,7 +1232,7 @@ export class SubagentManager {
             : { disposition: "ineligible" as const };
           for (const message of sendMessages.slice(beforeSendLen)) {
             if (sendMessages !== messages) messages.push(message);
-            appendSessionMessage(this._persistDir, sessionId, message);
+            session.transcript.append(message);
           }
           if (captured.disposition === "recovered" || captured.disposition === "already-committed") {
             recoveredThrownFailure = true;
@@ -1356,7 +1387,9 @@ export class SubagentManager {
       sessionId,
       status,
       lastAssistantText: lastText,
-      messages: messages.filter((message) => message.role !== "system"),
+      messages: session.transcript.piRange
+        ? this.resultMessages(sessionId)
+        : messages.filter(message => message.role !== "system"),
       duration: formatDuration(durationMs),
       outputDir: sessionOutputDir(this._persistDir, sessionId),
       error: errorText,
@@ -1379,15 +1412,7 @@ export class SubagentManager {
     const trimmed = trimTerminalEmptyAssistantTurn(messages);
     if (!trimmed) return false;
     session.agent.state.messages = messages as any;
-    try {
-      rewriteSessionMessages(this._persistDir, session.sessionId, messages);
-      saveCompactedMessages(this._persistDir, session.sessionId, messages);
-    } catch (err) {
-      log(
-        "warn",
-        `[runtime] Failed to persist trimmed transcript for ${session.sessionId}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    session.transcript.omitEmptyAssistant();
     return true;
   }
 

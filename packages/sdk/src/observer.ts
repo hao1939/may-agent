@@ -12,6 +12,10 @@ export type ResourceObserver = {
   id: string;
   type: string;
   description: string;
+  /** Optional concise resource syntax shown in 1-line `AvailableWatchers` briefs. */
+  resourceFormat?: string;
+  /** Optional 1-line summary shown in `AvailableWatchers` briefs. */
+  summary?: string;
   intervalMs: number;
   timeoutMs: number;
   /** Return provider fields unchanged in meaning; `resource` is reserved for Host correlation. */

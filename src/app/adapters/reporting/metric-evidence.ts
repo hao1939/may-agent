@@ -1,4 +1,5 @@
 import type { SqliteDb } from "../../../lib/db.js";
+import { metricDispositionSql } from "../../../lib/db/schema.js";
 import { calculateMetric, metricCalculationOptions } from "../../../lib/metric-calculation.js";
 
 const SAMPLE_LIMIT = 12;
@@ -135,27 +136,19 @@ export function readMetricEvidence(db: SqliteDb, metricId: string, query: Return
       ORDER BY created_at DESC, id DESC LIMIT 13`,
       )
       .all(end, metricId, end, query.alertId ?? null, query.alertId ?? null);
-    const dispositions = db
+    // Facts are JSON strings inside attempt JSON; match the twice-encoded ID.
+    const dispositionNeedle = JSON.stringify(JSON.stringify(metricId)).slice(1, -1);
+    const readDispositions = (related: boolean) => db
       .prepare(
         `SELECT app_id AS appId, task_id AS taskId, attempt_id AS attemptId,
-      timestamp, data FROM metric_dispositions WHERE metric_id = ? AND timestamp < ?
-      AND (? IS NULL OR alert_id = ?)
-      ORDER BY timestamp DESC, attempt_id DESC LIMIT 13`,
+      timestamp, data FROM (${metricDispositionSql(true)}) WHERE metric_id = ? AND timestamp < ?
+      AND ${related ? "alert_id IS NOT ?" : "(? IS NULL OR alert_id = ?)"}
+      ORDER BY timestamp DESC, attempt_id DESC LIMIT ${related ? 4 : 13}`,
       )
-      .all(metricId, end, query.alertId ?? null, query.alertId ?? null)
+      .all(dispositionNeedle, metricId, end, ...(related ? [query.alertId] : [query.alertId ?? null, query.alertId ?? null]))
       .map((row) => ({ ...row, decision: JSON.parse(String(row.data)), data: undefined }));
-    const relatedDispositions =
-      query.alertId === undefined
-        ? []
-        : db
-            .prepare(
-              `SELECT app_id AS appId,
-      task_id AS taskId, attempt_id AS attemptId, timestamp, data FROM metric_dispositions
-      WHERE metric_id = ? AND timestamp < ? AND alert_id IS NOT ?
-      ORDER BY timestamp DESC, attempt_id DESC LIMIT 4`,
-            )
-            .all(metricId, end, query.alertId)
-            .map((row) => ({ ...row, decision: JSON.parse(String(row.data)), data: undefined }));
+    const dispositions = readDispositions(false);
+    const relatedDispositions = query.alertId === undefined ? [] : readDispositions(true);
     const freshness = !latest
       ? "missing"
       : !metric.measureInterval || metric.measureInterval <= 0

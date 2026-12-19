@@ -33,7 +33,8 @@ export function conversationTaskLinksSql(from: "caller" | "task" = "caller"): st
     ${admissionReportIdsSql},
     CAST(unixepoch(json_extract(admission.admission_json, '$.admittedAt')) * 1000 AS INTEGER)
   FROM ${handoffs}
-    ON CAST(json_extract(admission.admission_json, '$.inputEvent.data.request.id') AS TEXT) = origin.id
+    ON admission.task_id GLOB 'conversation-follow-up:*'
+    AND CAST(json_extract(admission.admission_json, '$.inputEvent.data.request.id') AS TEXT) = origin.id
     AND admission.task_id = 'conversation-follow-up:' || origin.app_id || ':' || origin.id
   WHERE origin.conversation_id IS NOT NULL AND origin.execution_task_id IS NOT NULL
 `;

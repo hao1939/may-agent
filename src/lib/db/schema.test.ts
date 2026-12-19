@@ -78,6 +78,33 @@ describe("canonical database schema", () => {
     } finally { db.close(); }
   });
 
+  it("extends the deployed finish-time index once, preserving its existing reader prefix", () => {
+    const db = openDatabase(":memory:");
+    try {
+      applyDbSchema(db);
+      db.exec(`DROP INDEX idx_app_task_attempts_finished_ms;
+        CREATE INDEX idx_app_task_attempts_finished_ms ON app_task_attempts(
+          CAST(unixepoch(json_extract(attempt_json, '$.finishedAt'), 'subsec') * 1000 AS INTEGER),
+          app_id, task_id, state, started_at
+        ) WHERE state IN ('completed', 'failed', 'interrupted')`);
+      db.exec(`INSERT INTO app_task_attempts
+        (app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+        VALUES ('sample', 'a', 't', 1, 'completed', 0,
+          '{"finishedAt":"2026-01-01T00:00:00Z","acceptedResult":{"state":"converged"}}')`);
+      applyDbSchema(db);
+      const columns = db.prepare("PRAGMA index_info(idx_app_task_attempts_finished_ms)").all() as Array<{ name: string | null }>;
+      expect(columns.map(({ name }) => name)).toEqual([
+        null, "app_id", "task_id", "state", "started_at", "accepted_result_state",
+      ]);
+      const index = db.prepare("SELECT rootpage, sql FROM sqlite_master WHERE name = 'idx_app_task_attempts_finished_ms'").get();
+      const executedSql: string[] = [];
+      applyDbSchema({ ...db, exec(sql) { executedSql.push(sql); db.exec(sql); } });
+      expect(executedSql.some((sql) => sql.includes("DROP INDEX idx_app_task_attempts_finished_ms"))).toBe(false);
+      expect(db.prepare("SELECT rootpage, sql FROM sqlite_master WHERE name = 'idx_app_task_attempts_finished_ms'").get()).toEqual(index);
+      expect(db.prepare("SELECT accepted_result_state FROM app_task_attempts").get()).toEqual({ accepted_result_state: "converged" });
+    } finally { db.close(); }
+  });
+
   it("creates the complete schema idempotently without migration state", () => {
     const db = openDatabase(":memory:");
     try {
@@ -116,6 +143,10 @@ describe("canonical database schema", () => {
       const conditionRouteIndexes = db.prepare("PRAGMA index_list(app_task_condition_routes)").all() as Array<{
         name: string;
       }>;
+      const executionUsageIndexes = db.prepare("PRAGMA index_list(execution_usage)").all() as Array<{ name: string }>;
+      const attemptIndexes = db.prepare("PRAGMA index_list(app_task_attempts)").all() as Array<{ name: string }>;
+      expect(executionUsageIndexes.some(({ name }) => name === "idx_execution_usage_app_started_pricing")).toBe(true);
+      expect(attemptIndexes.some(({ name }) => name === "idx_app_task_attempts_non_workflow_started")).toBe(true);
       const conditionIndexes = db.prepare("PRAGMA index_list(app_task_conditions)").all() as Array<{ name: string }>;
       expect(sessionIndexes.some(({ name }) => name === "idx_sess_agent_started")).toBe(true);
       expect(sessionIndexes.some(({ name }) => name === "idx_sess_task_binding")).toBe(true);
@@ -159,7 +190,12 @@ describe("canonical database schema", () => {
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'conversation_topic_tasks'").get()).not.toBeNull();
       expect(trigger.sql).toContain("OLD.session_id");
       expect(trigger.sql).toContain("i.origin_event_id = OLD.id");
-      expect(trigger.sql).not.toContain("json_extract");
+      // References use indexed columns; only the matched receipt needs JSON inspection.
+      expect(trigger.sql.match(/json_extract\([^,]+/g)).toEqual(["json_extract(i.handling", "json_extract(i.result"]);
+      expect(trigger.sql).toContain("'$.result.review') IS NOT 'obsolete'");
+      for (const name of ["idx_app_inbox_undelivered", "idx_app_inbox_undelivered_due"]) {
+        expect(inboxIndexes.find(index => index.name === name)).toMatchObject({ partial: 1 });
+      }
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'runtime_migrations'").get()).toBeNull();
       for (const domainTable of [
         "evaluations",

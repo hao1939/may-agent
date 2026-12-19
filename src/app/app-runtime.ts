@@ -475,6 +475,7 @@ export async function runAppRuntime(opts: {
     readAppConversationResource(getDb(opts.persistDir), appId, conversationId, options);
   const listApps = (appId?: string) => humanTasks.listApps(appId);
   const listAppDirMap = () => humanTasks.listAppDirMap();
+  const getModels = () => loaderOpts.models;
   const listTasks = (options?: Record<string, unknown>) =>
     humanTasks.listTasks(options as Parameters<HumanTaskService["listTasks"]>[0]);
   const getTask = (input: Record<string, unknown>) => humanTasks.getTask(input);
@@ -498,7 +499,7 @@ export async function runAppRuntime(opts: {
       interface: humanInterface,
       stateDir: opts.persistDir,
       port: parseWebPort(daemonHttpPort),
-      services: { events, getStatus, getAppConversation, listApps, listAppDirMap, listTasks, getTask },
+      services: { events, getStatus, getAppConversation, listApps, listAppDirMap, getModels, listTasks, getTask },
     });
     bus.emit({ type: "info", message: `[web] Dashboard running on http://localhost:${daemonHttpServer.port}` });
   }

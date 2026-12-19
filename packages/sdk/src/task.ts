@@ -94,7 +94,12 @@ export type TaskRequestCondition = {
    * Neither delays completion, failures, explicit requests or other Conditions. */
   progress?: "immediate" | "next-wake";
 };
-export type TaskCondition = Condition | TaskRequestCondition;
+/** Continuous watch on an installed App `ResourceObserver` (`defineObserver`). */
+export type TaskWatchCondition = {
+  watch: string;
+  resource: string;
+};
+export type TaskCondition = Condition | TaskRequestCondition | TaskWatchCondition;
 
 /** Reconsider an existing wait through a fenced attempt. Revise requirements with TaskAttempt.reviseTask. */
 export type TaskAction =
@@ -151,6 +156,7 @@ export type TaskReconcileResult = {
       result?: Record<string, unknown>;
       actions?: TaskAction[];
       conditions?: never;
+      afterSeconds?: never;
       requests?: TaskAppRequest[];
       communication?: TaskCommunication[];
     }
@@ -158,6 +164,8 @@ export type TaskReconcileResult = {
       state: "waiting";
       /** Absolute time to reconsider this Task. Elapsed time wakes work; it does not satisfy a Condition. */
       reviewAt?: number;
+      /** Relative fallback wake delay in seconds (resolved by Host into `reviewAt` when `reviewAt` is omitted). */
+      afterSeconds?: number;
       /** Queue one bounded pass for useful remaining work; independent waits and reports remain valid. */
       continue?: true;
       response?: never;
@@ -186,6 +194,7 @@ export type TaskReconcileResult = {
       result?: Record<string, unknown>;
       actions?: never;
       conditions?: never;
+      afterSeconds?: never;
       requests?: never;
       communication?: never;
     }

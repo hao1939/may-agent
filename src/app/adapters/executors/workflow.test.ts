@@ -329,19 +329,23 @@ export function execute() { throw new Error("Must not execute during lookup"); }
   expect((await inspect()).available).toBeFalse();
 });
 
-it("includes carried-over continuedInputs under Assigned Attempt Input even when new items is empty", async () => {
+it.each([false, true])("keeps claims in typed context, not the workflow prompt (outputs: %s)", async (outputs) => {
   const root = mkdtempSync(join(tmpdir(), "task-workflow-continued-"));
   roots.push(root);
   const workflowDir = join(root, "owner", "workflows");
   mkdirSync(workflowDir, { recursive: true });
-  let observedPrompt = "";
   writeFileSync(
     join(workflowDir, "check-input.ts"),
     `
 export const name = "check-input";
-export const description = "Reads legacy task string and reconciliation events";
+export const description = "Reads the claimed input from typed context";
 export async function execute(ctx) {
-  return ctx.done("checked", { state: "converged", summary: "checked", facts: [String(ctx.reconciliation?.events.continuedInputs?.length ?? 0)] });
+  const rec = ctx.reconciliation;
+  return ctx.done("checked", { state: "converged", summary: "checked", facts: [
+    ctx.input.prompt, ctx.task.outcome, ctx.task.acceptance[0], ctx.input.data.marker,
+    rec.events.continuedInputs[0].event.data.id, rec.waits.note, ctx.workspace.root,
+    rec.children.live[0].taskId, rec.previousAttempt.attemptId,
+  ] });
 }`,
   );
   AppTaskResourceStore.fromDb(getDb(root), "fixture").bootstrapSnapshot(
@@ -373,7 +377,7 @@ export async function execute(ctx) {
   );
   const bus = new EventBus();
   const runner = createTaskWorkflowRunner({ manager: {} as never, bus });
-  await runner.execute({
+  const result = await runner.execute({
     source: { projectsRoot: root, projectRoot: root, persistDir: root, agentsRoot: root, sharedRoot: join(root, "shared") },
     descriptor: { id: "fixture", appDir: join(root, "sample.app"), projectDir: root, app: {} },
     capability: { workflow: "check-input", task: "Check carried input" },
@@ -391,7 +395,7 @@ export async function execute(ctx) {
         status: "running",
         outcome: "Review",
         acceptance: ["Checked"],
-        input: {},
+        input: { marker: "typed-only" },
         pendingEvents: { items: [], truncated: false },
       },
       attemptId: "attempt-continued",
@@ -403,15 +407,16 @@ export async function execute(ctx) {
         continuedInputs: [{ observedAt: "2026-11-12T00:00:00Z", event: { type: "app.input.requested", data: { id: "c1" } } }],
       },
       waits: { open: [], note: "none" },
-      children: { live: [], completed: [] },
-      declaredOutputPaths: [],
+      children: { live: [{ taskId: "child", input: { private: "omit from prompt" } }], completed: [] },
+      previousAttempt: { attemptId: "prior", generation: 1, state: "failed" },
+      declaredOutputPaths: outputs ? [join(root, "report")] : [],
       signal: new AbortController().signal,
       onEvent: () => () => {},
     },
   } as unknown as TaskWorkflowInput);
-  observedPrompt = getWorkflowRun(root, (await import("../../../lib/db/workflows.js")).listWorkflowRunIds(root)[0]!)!.task;
-  expect(observedPrompt).toContain("## Assigned Attempt Input");
-  expect(observedPrompt).toContain('"continuedInputs"');
+  const prompt = outputs ? `Check carried input\nDeclared outputs: ["${join(root, "report")}"]` : "Check carried input";
+  expect(result.handlerResult.facts).toEqual([prompt, "Review", "Checked", "typed-only", "c1", "none", root, "child", "prior"]);
+  expect(getWorkflowRun(root, result.runId!)!.task).toBe(prompt);
 });
 
 it("converges plain domain outputs (including unrelated state strings) and structured facts", async () => {
@@ -541,6 +546,17 @@ it("converges plain domain outputs (including unrelated state strings) and struc
     summary: "Measured",
     facts: ['execution-facts:{"testsPassed":12}'],
   });
+
+  const beforeWaitMs = Date.now();
+  const rAfterSeconds = await runCase(
+    makeCase(`export const name = "sec"; export const description = "s";
+     export async function execute(ctx) {
+       return ctx.done("Warming", { state: "waiting", summary: "Warming cache", facts: ["warming"], afterSeconds: 30 });
+     }`),
+  );
+  expect(rAfterSeconds.hostCompletion).toBeUndefined();
+  expect(rAfterSeconds.handlerResult.state).toBe("waiting");
+  expect(rAfterSeconds.handlerResult.reviewAt).toBeGreaterThanOrEqual(beforeWaitMs + 30_000);
 });
 
 

@@ -221,6 +221,9 @@ export function validateAppDefinition(definition: unknown): string[] {
     const tasks = record(app.tasks);
     if (!tasks) errors.push(`App ${appId} tasks must be an object`);
     else {
+      if (tasks.ownerRetry !== undefined && typeof tasks.ownerRetry !== "boolean") {
+        errors.push(`App ${appId} task ownerRetry must be a boolean`);
+      }
       if (tasks.maxConcurrent !== undefined && !positiveInteger(tasks.maxConcurrent)) {
         errors.push(`App ${appId} task maxConcurrent must be a positive safe integer`);
       }
@@ -237,6 +240,11 @@ export function validateAppDefinition(definition: unknown): string[] {
       }
       if (tasks.subscriptions !== undefined || tasks.resolve !== undefined) {
         errors.push(`App ${appId} tasks.subscriptions/resolve are retired; use subscriptions.toInput and task`);
+      }
+      const pi = record(tasks.piSession);
+      if (tasks.piSession !== undefined && (!pi || !nonEmpty(pi.scope) ||
+          pi.retention !== "session" || (pi.choose !== undefined && typeof pi.choose !== "function"))) {
+        errors.push(`App ${appId} task piSession requires a non-empty scope, session retention and a function if choose is provided`);
       }
       if (tasks.validateAction !== undefined && typeof tasks.validateAction !== "function") {
         errors.push(`App ${appId} task validateAction must be a function`);

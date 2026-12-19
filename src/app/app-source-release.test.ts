@@ -218,7 +218,7 @@ describe("App source releases", () => {
         })
       ).map((tool) => tool.name);
     expect(await load(first)).toEqual(["sample-v1"]);
-    expect(first.id).toEndWith("-definitions-v6");
+    expect(first.id).toEndWith("-definitions-v7");
     // Content cache identity changes; the manifest schema does not. Previous
     // Hosts must still be able to read the active source after binary rollback.
     expect(JSON.parse(readFileSync(join(first.root, "release.json"), "utf8")).version).toBe(3);
@@ -507,7 +507,7 @@ describe("App source releases", () => {
     const { root, stateDir, appPath } = await fixture();
     const store = new DefinitionSourceReleaseStore(root, stateDir);
     const v6 = store.stage();
-    const v5Id = v6.id.replace(/-definitions-v6$/, "-definitions-v5");
+    const v5Id = v6.id.replace(/-definitions-v7$/, "-definitions-v5");
     const v5Root = join(stateDir, "releases", "app-definitions", v5Id);
     renameSync(v6.root, v5Root);
     writeFileSync(
@@ -534,6 +534,47 @@ describe("App source releases", () => {
     const ensured = new DefinitionSourceReleaseStore(root, stateDir).ensureCurrent();
     expect(ensured.id).toBe(v5Id);
     expect(readFileSync(join(ensured.projectsRoot, "sample.app", "app.js"), "utf8")).toContain("sample-v1");
+  });
+
+  it("preserves an active pre-capture v6 release across restart and stages a fresh v7 snapshot with committed shared/models.json", async () => {
+    const { root, stateDir } = await fixture();
+    writeFileSync(
+      join(root, "shared", "models.json"),
+      `${JSON.stringify({ providers: { "github-copilot": { models: [{ id: "committed-v7-model" }] } } }, null, 2)}\n`,
+    );
+    await git(root, "add", "shared/models.json");
+    await git(root, "commit", "-qm", "commit shared/models.json before v7 upgrade");
+
+    const store = new DefinitionSourceReleaseStore(root, stateDir);
+    const initial = store.stage();
+    // Simulate a pre-upgrade Host having captured this exact commit as -definitions-v6 without models.json.
+    const v6Id = initial.id.replace(/-definitions-v7$/, "-definitions-v6");
+    const v6Root = join(stateDir, "releases", "app-definitions", v6Id);
+    renameSync(initial.root, v6Root);
+    rmSync(join(v6Root, "shared", "models.json"), { force: true });
+    writeFileSync(
+      join(v6Root, "release.json"),
+      `${JSON.stringify({ version: 3, id: v6Id, sourceCommit: initial.sourceCommit }, null, 2)}\n`,
+    );
+    store.activate({
+      ...initial,
+      id: v6Id,
+      root: v6Root,
+      agentsRoot: join(v6Root, "agents"),
+      projectsRoot: join(v6Root, "projects"),
+      sharedRoot: join(v6Root, "shared"),
+    });
+
+    // Across restart, ensureCurrent() preserves the active v6 release without consulting mutable installation files,
+    // and stage() creates a fresh -definitions-v7 release for the same commit capturing shared/models.json.
+    const restarted = new DefinitionSourceReleaseStore(root, stateDir);
+    const currentAfterRestart = restarted.ensureCurrent();
+    expect(currentAfterRestart.id).toBe(v6Id);
+    expect(existsSync(join(currentAfterRestart.sharedRoot, "models.json"))).toBeFalse();
+
+    const upgraded = restarted.stage();
+    expect(upgraded.id).toEndWith("-definitions-v7");
+    expect(existsSync(join(upgraded.sharedRoot, "models.json"))).toBeTrue();
   });
 
   it("does not traverse external symlinked top-level roots when stripping non-source entries", async () => {

@@ -117,7 +117,7 @@ function computeTokensWithScale(
   const isModelMessage = (message: AgentMessage): message is Message =>
     message.role === "system" ||
     message.role === "user" ||
-    message.role === "assistant" ||
+    (message.role === "assistant" && Boolean((message as Partial<AssistantMessage>).usage)) ||
     message.role === "toolResult";
   const modelMessages = messages.filter(isModelMessage);
   const estimate = estimateContextTokens(modelMessages);
@@ -389,9 +389,17 @@ function trimKeptToolResults(messages: readonly AgentMessage[]): AgentMessage[] 
   });
 }
 
-export function createCompactionTransform(model: Model<any>, options: CompactionOptions = {}) {
+export function createCompactionTransform(
+  model: Model<any> & { fallbackModel?: Model<any> },
+  options: CompactionOptions = {},
+) {
   const threshold = options.threshold ?? DEFAULT_THRESHOLD;
   const keepRatio = options.keepRatio ?? DEFAULT_KEEP_RATIO;
+  const fallbackWindow = model.fallbackModel?.contextWindow;
+  const effectiveContextWindow =
+    typeof fallbackWindow === "number" && Number.isFinite(fallbackWindow) && fallbackWindow > 0
+      ? Math.min(model.contextWindow, fallbackWindow)
+      : model.contextWindow;
   let compactionCount = 0;
   let stickyUsageScale = 1;
 
@@ -401,7 +409,7 @@ export function createCompactionTransform(model: Model<any>, options: Compaction
     const measured = computeTokensWithScale(messages, stickyUsageScale);
     stickyUsageScale = measured.scale;
     const tokensBefore = measured.tokens;
-    if (tokensBefore < model.contextWindow * threshold) return messages;
+    if (tokensBefore < effectiveContextWindow * threshold) return messages;
 
     // Pi stores instructions and tool declarations in system messages. Replay
     // those exactly; only conversation history may become a lossy summary.
@@ -417,7 +425,7 @@ export function createCompactionTransform(model: Model<any>, options: Compaction
     const summary = buildSummary(compacted, previousSummary);
     let result = [...(baseline ? [baseline] : []), textMessage(summary), ...kept];
     let tokensAfter = estimateTokens(result, stickyUsageScale);
-    if (tokensAfter > model.contextWindow * 0.5) {
+    if (tokensAfter > effectiveContextWindow * 0.5) {
       result = [...(baseline ? [baseline] : []), textMessage(summary), ...trimKeptToolResults(kept)];
       tokensAfter = estimateTokens(result, stickyUsageScale);
     }
@@ -685,6 +693,17 @@ function normalizedFinishFacts(args: Record<string, unknown>, historical: boolea
   return Object.keys(facts).length > 0 ? facts : undefined;
 }
 
+function findToolResultDetails(messages: any[], toolCallId: unknown): Record<string, unknown> | undefined {
+  if (typeof toolCallId !== "string" || !toolCallId) return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role === "toolResult" && msg.toolCallId === toolCallId && msg.details && typeof msg.details === "object") {
+      return msg.details as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
 export function extractFinishParams(messages: any[]): FinishParams | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
@@ -692,10 +711,29 @@ export function extractFinishParams(messages: any[]): FinishParams | null {
     for (const block of message.content) {
       const rawArgs = block?.arguments ?? block?.args;
       if (block?.type !== "toolCall" || (block.name !== "finish" && block.name !== "reconcile") || !rawArgs) continue;
-      if (!finishToolCallSucceeded(messages, block.id ?? block.toolCallId)) continue;
+      const callId = block.id ?? block.toolCallId;
+      if (!finishToolCallSucceeded(messages, callId)) continue;
       try {
         const args = (typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs) as Record<string, unknown>;
-        if (typeof args.state === "string" && ["converged", "waiting", "incomplete"].includes(args.state)) {
+        const details = findToolResultDetails(messages, callId);
+        if (details && details.canonicalOutput && typeof details.canonicalOutput === "object" && !Array.isArray(details.canonicalOutput)) {
+          const canonical = details.canonicalOutput as Record<string, unknown>;
+          const summary =
+            typeof args.summary === "string" && args.summary.trim()
+              ? args.summary
+              : typeof canonical.summary === "string" && canonical.summary.trim()
+                ? canonical.summary
+                : "";
+          if (!summary) return null;
+          return {
+            status: "done",
+            summary,
+            output: canonical,
+            ...(hasOwn(args, "facts") ? { facts: args.facts } : {}),
+          };
+        }
+        if (args.status === undefined && typeof args.state === "string" &&
+            ["converged", "waiting", "incomplete"].includes(args.state)) {
           const summary = typeof args.summary === "string" ? args.summary.trim() : "";
           if (!summary) return null;
           return {
@@ -992,7 +1030,8 @@ const GITHUB_COPILOT_IDE_TOKEN_EXPIRED_PATTERN =
   /Github_copilotException\s*-\s*IDE token expired:\s*unauthorized:\s*token expired/i;
 
 type ModelWithDeclaredFallback = Parameters<StreamFunction>[0] & {
-  fallbackModel?: Parameters<StreamFunction>[0];
+  apiKey?: string;
+  fallbackModel?: Parameters<StreamFunction>[0] & { apiKey?: string };
 };
 
 export function isGithubCopilotIdeTokenExpired(message: AssistantMessage): boolean {
@@ -1027,10 +1066,30 @@ function streamFailureMessage(model: Parameters<StreamFunction>[0], error: unkno
 
 type SimpleStreamFunction = StreamFunction<Api, SimpleStreamOptions>;
 
+function estimateFullRequestInputTokens(
+  context: Parameters<SimpleStreamFunction>[1],
+  rewrittenScale?: number,
+): number {
+  const messages = Array.isArray(context.messages) ? (context.messages as unknown as AgentMessage[]) : [];
+  const rawCtx = context as { systemPrompt?: unknown; tools?: unknown };
+  const sysChars = typeof rawCtx.systemPrompt === "string" ? rawCtx.systemPrompt.length : 0;
+  const toolChars = Array.isArray(rawCtx.tools) && rawCtx.tools.length > 0 ? JSON.stringify(rawCtx.tools).length : 0;
+  const sysToolTokens = Math.ceil((sysChars + toolChars) / 3);
+  if (rewrittenScale !== undefined) {
+    return Math.ceil((estimateTranscriptTokens(messages) + sysToolTokens) * rewrittenScale);
+  }
+  const measured = computeTokensWithScale(messages);
+  return Math.max(
+    measured.tokens,
+    Math.ceil((estimateTranscriptTokens(messages) + sysToolTokens) * measured.scale),
+  );
+}
+
 /**
- * Switch once to a model's independent fallback when GitHub Copilot immediately
- * reports its IDE credential expired. The caller's context and options objects are
- * reused unchanged, preserving transcript/session ownership across the provider hop.
+ * Switch once to a model's same-gateway fallback when GitHub Copilot immediately
+ * reports its IDE credential expired. Compacts context to fit the fallback window
+ * and aborts cleanly if uncompactable input (including instructions/tools/last message)
+ * still exceeds the fallback model's contextWindow.
  */
 export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction): SimpleStreamFunction {
   return (model, context, options) => {
@@ -1047,7 +1106,64 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
           primary.fallbackModel &&
           isGithubCopilotIdeTokenExpired(event.error)
         ) {
-          const fallbackResponse = stream(primary.fallbackModel, context, options);
+          const primaryBaseUrl = typeof primary.baseUrl === "string" ? primary.baseUrl.trim() : "";
+          const fallbackBaseUrl =
+            typeof primary.fallbackModel.baseUrl === "string" ? primary.fallbackModel.baseUrl.trim() : "";
+          const declaredPrimaryKey = typeof primary.apiKey === "string" ? primary.apiKey.trim() : "";
+          const fallbackKey =
+            typeof primary.fallbackModel.apiKey === "string" ? primary.fallbackModel.apiKey.trim() : "";
+          const optionKey = options?.apiKey !== undefined ? options.apiKey.trim() : undefined;
+          if (
+            !primaryBaseUrl ||
+            !fallbackBaseUrl ||
+            primaryBaseUrl !== fallbackBaseUrl ||
+            !declaredPrimaryKey ||
+            !fallbackKey ||
+            declaredPrimaryKey !== fallbackKey ||
+            (optionKey !== undefined && optionKey !== fallbackKey)
+          ) {
+            const credErr = streamFailureMessage(
+              primary,
+              new Error(
+                "Copilot IDE token recovery aborted: fallback route must share an explicit endpoint and verified streaming credential",
+              ),
+            );
+            recovered.push({ type: "error", reason: "error", error: credErr });
+            recovered.end(credErr);
+            return;
+          }
+
+          let fallbackContext = context;
+          const fbWindow = primary.fallbackModel.contextWindow;
+          if (typeof fbWindow === "number" && Number.isFinite(fbWindow) && fbWindow > 0) {
+            let rewrittenScale: number | undefined;
+            if (Array.isArray(context.messages)) {
+              const origMessages = context.messages as unknown as AgentMessage[];
+              const preCompaction = computeTokensWithScale(origMessages);
+              const compacted = await createCompactionTransform(primary.fallbackModel)(origMessages);
+              if (compacted !== origMessages) {
+                rewrittenScale = preCompaction.scale;
+                fallbackContext = {
+                  ...context,
+                  messages: compacted as unknown as typeof context.messages,
+                };
+              }
+            }
+            const totalInputTokens = estimateFullRequestInputTokens(fallbackContext, rewrittenScale);
+            if (totalInputTokens > fbWindow) {
+              const budgetErr = streamFailureMessage(
+                primary.fallbackModel,
+                new Error(
+                  `Copilot IDE token recovery aborted: fallback input (${totalInputTokens} estimated tokens) exceeds ${primary.fallbackModel.id} context window (${fbWindow})`,
+                ),
+              );
+              recovered.push({ type: "error", reason: "error", error: budgetErr });
+              recovered.end(budgetErr);
+              return;
+            }
+          }
+
+          const fallbackResponse = stream(primary.fallbackModel, fallbackContext, options);
           for await (const fallbackEvent of fallbackResponse) {
             recovered.push(fallbackEvent as AssistantMessageEvent);
           }
@@ -1059,6 +1175,7 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
     })().catch((error) => {
       const failure = streamFailureMessage(model, error);
       recovered.push({ type: "error", reason: "error", error: failure });
+      recovered.end(failure);
     });
     return recovered;
   };
@@ -1165,6 +1282,10 @@ export type PreparedAgentExecution = {
   runner: AgentRunnerConfig;
 };
 
+export type ToolDiscoveryMode = "off" | "auto";
+
+export const DEFAULT_DIRECT_TOOL_NAMES = ["bash", "read", "finish", "reconcile"] as const;
+
 export type AgentPreparationOptions = {
   /** Passive evidence; failures in this observer cannot change execution. */
   onPreparation?: (measurement: PreparationMeasurement) => void;
@@ -1172,7 +1293,7 @@ export type AgentPreparationOptions = {
   projectRoot: string;
   sessionId: string;
   task: string;
-  /** Optional environment rendering; explicit context preparation still receives the original task. */
+  /** Default rendering when no preparer is supplied or it returns the original task unchanged. */
   contextPrompt?: string;
   /** Source tree represented by executionRoot; null explicitly disables source mapping. */
   sourceRoot?: string | null;
@@ -1192,6 +1313,10 @@ export type AgentPreparationOptions = {
   /** Pure caller admission check; rejection keeps this invocation open for correction. */
   validateOutput?: (result: unknown) => string | null;
   toolPolicy?: ToolPolicy;
+  /** Optional tool discovery mode: "auto" keeps core tools direct and defers remaining tools behind find_tools + call_tool. */
+  toolDiscovery?: ToolDiscoveryMode;
+  /** Explicit allowlist of directly injected tools (workflows inject exact step tools; with toolDiscovery="auto", defines the direct core set). */
+  directTools?: readonly string[];
   /** Trusted bindings for this invocation; applied after rebasing, before policy and finish validation. */
   toolBindings?: readonly AgentTool[];
   /** Override the registered agent's filesystem tools for this execution only. */
@@ -1364,6 +1489,147 @@ function resolveTools(options: AgentPreparationOptions, requireFinish: boolean):
   return applyToolExecutionPolicy(finalTools);
 }
 
+function applyToolDiscovery(
+  resolvedTools: AgentTool[],
+  options: {
+    toolDiscovery?: ToolDiscoveryMode;
+    directTools?: readonly string[];
+    requireFinish: boolean;
+  },
+): { tools: AgentTool[]; optionalToolIndex: string | null } {
+  const mode = options.toolDiscovery ?? "off";
+  const hasExplicitDirect = Array.isArray(options.directTools);
+
+  if (mode === "off" && !hasExplicitDirect) {
+    return { tools: resolvedTools, optionalToolIndex: null };
+  }
+
+  const directSet = new Set<string>(
+    hasExplicitDirect ? options.directTools! : DEFAULT_DIRECT_TOOL_NAMES,
+  );
+  if (options.requireFinish) {
+    directSet.add("finish");
+  }
+  // In auto discovery mode, never defer terminal tools behind call_tool so finish hooks
+  // and extractFinishParams always observe their exact tool names and batch fences.
+  if (mode === "auto") {
+    directSet.add("finish");
+    directSet.add("reconcile");
+  }
+
+  const direct: AgentTool[] = [];
+  const deferred: AgentTool[] = [];
+  for (const tool of resolvedTools) {
+    if (directSet.has(tool.name)) {
+      direct.push(tool);
+    } else {
+      deferred.push(tool);
+    }
+  }
+
+  // Workflow direct injection (mode === "off" with explicit directTools): expose only the requested tools.
+  if (mode === "off") {
+    return { tools: direct, optionalToolIndex: null };
+  }
+  // Never replace 1–2 optional tools with 2 discovery proxy tools; defer only when >= 3 tools are deferred.
+  if (deferred.length < 3) {
+    return { tools: resolvedTools, optionalToolIndex: null };
+  }
+
+  const deferredByName = new Map(deferred.map((tool) => [tool.name, tool]));
+  const anyDeferredSequential = deferred.some(
+    (tool) => (tool as { executionMode?: string }).executionMode === "sequential" || SEQUENTIAL_TOOL_NAMES.has(tool.name),
+  );
+
+  const findToolsTool: AgentTool = {
+    name: "find_tools",
+    label: "Find Tools",
+    description: "Inspect optional tools and their JSON parameter schemas before calling them via call_tool.",
+    parameters: Type.Object({
+      query: Type.Optional(Type.String({ description: "Optional tool name or keyword filter." })),
+    }),
+    execute: async (_id, params) => {
+      const q = typeof (params as { query?: unknown })?.query === "string"
+        ? (params as { query: string }).query.trim().toLowerCase()
+        : "";
+      const matches = q
+        ? deferred.filter(
+            (tool) =>
+              tool.name.toLowerCase().includes(q) ||
+              (tool.description ?? "").toLowerCase().includes(q),
+          )
+        : deferred;
+      const payload = matches.map((tool) =>
+        q
+          ? { name: tool.name, description: tool.description, parameters: tool.parameters }
+          : { name: tool.name, description: (tool.description ?? "").split("\n")[0]?.slice(0, 140) ?? "" },
+      );
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+        details: { count: payload.length },
+      };
+    },
+  };
+
+  const callToolTool: AgentTool = {
+    name: "call_tool",
+    label: "Call Optional Tool",
+    description: "Invoke an optional tool by exact name with validated arguments (use find_tools first if unsure of schema).",
+    ...(anyDeferredSequential ? { executionMode: "sequential" as const } : {}),
+    parameters: Type.Object({
+      name: Type.String({ pattern: "\\S", description: "Exact optional tool name." }),
+      arguments: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Tool arguments object." })),
+    }),
+    execute: async (toolCallId, params, signal, onUpdate) => {
+      const rec = (params && typeof params === "object" ? params : {}) as {
+        name?: unknown;
+        arguments?: unknown;
+      };
+      const name = typeof rec.name === "string" ? rec.name.trim() : "";
+      const target = deferredByName.get(name);
+      if (!target) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `call_tool error: unknown optional tool "${name}". Available: ${deferred.map((t) => t.name).join(", ")}`,
+          }],
+          details: undefined,
+        };
+      }
+      const rawArgs = rec.arguments && typeof rec.arguments === "object" && !Array.isArray(rec.arguments)
+        ? (rec.arguments as Record<string, unknown>)
+        : {};
+      try {
+        const preparedArgs = target.prepareArguments
+          ? (target.prepareArguments(rawArgs) as Record<string, unknown>)
+          : rawArgs;
+        const validated = validateToolArguments(target, {
+          type: "toolCall",
+          id: toolCallId,
+          name: target.name,
+          arguments: preparedArgs as ToolCall["arguments"],
+        });
+        return await target.execute(toolCallId, validated, signal, onUpdate);
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : String(cause);
+        return {
+          content: [{
+            type: "text" as const,
+            text: `call_tool(${target.name}) error: ${msg}. Call find_tools({ query: "${target.name}" }) to inspect its schema.`,
+          }],
+          details: undefined,
+        };
+      }
+    },
+  };
+
+  const optionalToolIndex = `Optional tools (discover schema via find_tools, run via call_tool): ${deferred.map((t) => t.name).join(", ")}`;
+  return {
+    tools: [...direct, findToolsTool, callToolTool],
+    optionalToolIndex,
+  };
+}
+
 function applyToolExecutionPolicy(tools: AgentTool[]): AgentTool[] {
   return tools.map((tool) => (SEQUENTIAL_TOOL_NAMES.has(tool.name) ? { ...tool, executionMode: "sequential" } : tool));
 }
@@ -1479,9 +1745,10 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
   if (skillName && !task) throw new Error(`Skill "${skillName}" requires a task`);
   // Preparation changes model context only. Keep the accepted task for receipts,
   // and apply skill instructions afterwards so an adapter cannot discard them.
-  const contextTask: unknown = options.definition.contextPreparation
+  const rendered: unknown = options.definition.contextPreparation
     ? options.definition.contextPreparation({ task })
-    : (options.contextPrompt ?? task);
+    : task;
+  const contextTask = rendered === task ? (options.contextPrompt ?? task) : rendered;
   if (typeof contextTask !== "string" || (task.trim() && !contextTask.trim())) {
     // Reject async adapters under the synchronous contract, but consume their
     // rejection so it cannot escape the caller's ordinary failure handling.
@@ -1495,11 +1762,24 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
   const requireFinish =
     options.requireFinish === true || outputSchema !== undefined || options.validateOutput !== undefined;
   const normalizedOptions = { ...options, outputSchema };
-  const tools = bindToolsToSession(
-    wrapToolsWithOffload(resolveTools(normalizedOptions, requireFinish), options.sessionId),
+  let resolved = resolveTools(normalizedOptions, requireFinish);
+  // Apply directTools-only filtering before offload wrapping so workflows without
+  // read/bash do not receive unreadable offloaded file references.
+  if ((options.toolDiscovery ?? "off") === "off" && Array.isArray(options.directTools)) {
+    const allowed = new Set<string>(options.directTools);
+    if (requireFinish) allowed.add("finish");
+    resolved = resolved.filter((tool) => allowed.has(tool.name));
+  }
+  const boundTools = bindToolsToSession(
+    wrapToolsWithOffload(resolved, options.sessionId),
     options.definition.name,
     options.sessionId,
   );
+  const { tools, optionalToolIndex } = applyToolDiscovery(boundTools, {
+    toolDiscovery: options.toolDiscovery,
+    directTools: options.directTools,
+    requireFinish,
+  });
   // finish is sequential. Once accepted, later calls in that same batch have
   // no authority to add effects. A later invocation has a different message.
   let finishedTurn: PiBeforeToolCallContext["assistantMessage"] | undefined;
@@ -1532,6 +1812,7 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
       : undefined;
   const systemPrompt =
     resolveSystemPrompt(normalizedOptions, tools, requireFinish) +
+    (optionalToolIndex ? `\n\n${optionalToolIndex}` : "") +
     (activation
       ? `\n\nSelected skill reference: ${JSON.stringify(activation.skill.canonicalPath)}. Read it again if its instructions were compacted.`
       : "") +

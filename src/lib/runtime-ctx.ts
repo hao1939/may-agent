@@ -4,7 +4,7 @@
  * Workflow execution adapts this into the narrow SDK context; it is never spread into App code.
  */
 
-import type { EventBus } from "../app/core/events/bus.js";
+import { EVENT_RECORD_ONLY, type EventBus } from "../app/core/events/bus.js";
 import type { SqliteDb } from "./db.js";
 import { getDb } from "./db/connection.js";
 import { log as globalLog } from "@may-agent/sdk/runtime";
@@ -62,8 +62,9 @@ export function buildRuntimeCtx(opts: RuntimeCtxOptions): RuntimeCtx {
       return (metrics ??= createMetricService({
         getDb: () => getDb(opts.persistDir),
         emit: (type, data, envelope) =>
-          opts.bus.emit(
-            buildCanonicalEventEnvelope(
+          opts.bus.emit({
+            [EVENT_RECORD_ONLY]: envelope?.[EVENT_RECORD_ONLY],
+            ...buildCanonicalEventEnvelope(
               type,
               {
                 source: envelope?.source ?? `agent:${opts.agentName}`,
@@ -74,8 +75,8 @@ export function buildRuntimeCtx(opts: RuntimeCtxOptions): RuntimeCtx {
                 data: data ?? {},
               },
               { owner: opts.agentName },
-            ) as any,
-          ),
+            ),
+          } as any),
         measuredBy: `agent:${opts.agentName}`,
         log: (msg) => globalLog("info", `[${opts.agentName}] ${msg}`),
       }));

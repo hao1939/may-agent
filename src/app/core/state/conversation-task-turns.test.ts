@@ -31,7 +31,7 @@ import {
 } from "./conversation-task-turns.js";
 import { listConversationTaskLinks } from "./conversation-task-links.js";
 import { failAppTaskAttempt } from "../tasks/app-task-reconciler.js";
-import { admitConversationTaskChange, listPendingConversationTaskChanges } from "./retained-conversation-task-returns.js";
+import { admitConversationTaskChange, listPendingConversationTaskChanges, readPendingConversationTaskChangePage } from "./retained-conversation-task-returns.js";
 import { createConversationTopic, linkConversationTopicTask, readAppConversationResource } from "./conversations.js";
 import { admitTaskInput } from "./inbox.js";
 import { readTaskInputs } from "../tasks/app-task-inputs.js";
@@ -674,8 +674,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
   const input = f.admit();
   completeCommunicationTask(f.context(), f.claim(input.taskId), decision);
   const topic = readAppConversationResource(f.db, app.id, "chat").topics[0]!;
-  // Historical self-subscriptions must be excluded before their attempt bodies
-  // are materialized, not just discarded after interpreting all their history.
+  // Historical self-subscriptions must be excluded before their history is read.
   linkConversationTopicTask(f.db, topic.id, app.id, input.taskId);
   // This worker has history and a real link, but its only Conversation is closed.
   const closedInput = admitConversationTaskInput(f.context(), {
@@ -724,6 +723,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
   f.db.exec(`DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_insert;
     DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_update;
     DROP INDEX IF EXISTS idx_app_task_attempts_return_covering;
+    DROP INDEX IF EXISTS idx_app_task_attempts_finished_ms;
     ALTER TABLE app_task_attempts DROP COLUMN accepted_result_state`);
   const standaloneA = AppTaskResourceStore.openStandalone(join(f.root, "may.db"), app.id);
   const standaloneB = AppTaskResourceStore.openStandalone(join(f.root, "may.db"), app.id);
@@ -738,6 +738,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
   f.db.exec(`DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_insert;
     DROP TRIGGER IF EXISTS trg_app_task_attempts_accepted_result_state_update;
     DROP INDEX IF EXISTS idx_app_task_attempts_return_covering;
+    DROP INDEX IF EXISTS idx_app_task_attempts_finished_ms;
     ALTER TABLE app_task_attempts DROP COLUMN accepted_result_state`);
   const firstOpener = openDatabase(join(f.root, "may.db"));
   const secondOpener = openDatabase(join(f.root, "may.db"));
@@ -805,7 +806,7 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
       id: `historical-result-${i}`, appId: app.id, conversationId: "chat",
       source: { kind: "system", id: `historical-result-${i}` },
       input: { kind: "task-outcome", data: {
-        appId: app.id, taskId: "7", attemptId: `old-attempt-${i}`, topicIds: [topic.id],
+        appId: app.id, taskId: "7", attemptId: `old-attempt-${i}`, topicIds: [topic.id, "covered-topic"],
       } },
     });
   }
@@ -852,30 +853,75 @@ test("recovery scopes report lookups to linked Tasks without changing legacy JSO
     ]));
     expect(plan.some((step) => String(step.detail).startsWith("SCAN admission"))).toBe(false);
     expect(admissionLookups.some((detail) => detail.includes("idx_app_task_admissions_input"))).toBe(true);
+    f.db.prepare("INSERT INTO app_task_admissions VALUES (?, ?, ?)").run(app.id, "not-a-follow-up", admission.admission_json);
     listConversationTaskLinks(f.db, app.id, "7");
     const linkPlan = prepare(`EXPLAIN QUERY PLAN ${linkSql}`).all(...linkArgs).map((step) => String(step.detail));
     expect(linkPlan.some((detail) => detail.startsWith("SCAN admission") || detail.startsWith("SCAN origin"))).toBe(false);
     expect(linkPlan.some((detail) => detail.includes("idx_app_task_admissions_target_text (app_id=? AND <expr>=?)"))).toBe(true);
+    // The failed GLOB must jump over both request JSON extraction and the inbox seek.
+    const linkCode = prepare(`EXPLAIN ${linkSql}`).all(...linkArgs);
+    const glob = linkCode.findIndex((op) => op.p4 === "glob(2)");
+    expect(glob).toBeGreaterThan(0);
+    const skip = linkCode[glob + 1]!;
+    expect(skip).toMatchObject({ opcode: "IfNot", p1: linkCode[glob]!.p3 });
+    expect(linkCode[Number(skip.p2)]?.opcode).toBe("Next");
+    const guarded = linkCode.slice(glob + 2, Number(skip.p2));
+    const request = guarded.find((op) => op.p4 === "json_extract(-1)")!;
+    expect(request).toBeDefined();
+    expect(linkCode.some((op) => op.p4 === "$.inputEvent.data.request.id" && op.p2 === Number(request.p2) + 1)).toBe(true);
+    expect(guarded.some((op) => op.opcode === "SeekGE" && op.p3 === request.p3)).toBe(true);
+    expect(listConversationTaskLinks(f.db, app.id, "7")).toEqual([
+      { appId: app.id, conversationId: "chat", topicId: topic.id },
+    ]);
+    f.db.prepare("DELETE FROM app_task_admissions WHERE app_id = ? AND task_id = ?").run(app.id, "not-a-follow-up");
     const receiptLookups = plan.map((step) => String(step.detail)).filter((detail) => detail.startsWith("SEARCH grouped "));
-    expect(receiptLookups.length).toBeGreaterThan(0);
-    for (const lookup of receiptLookups) {
-      expect(lookup).toContain("idx_app_inbox_conversation_change (app_id=? AND conversation_id=? AND source_kind=? AND input_kind=? AND <expr>=? AND <expr>=? AND <expr>=?)");
+    expect(receiptLookups).toHaveLength(4);
+    // Topic history uses one indexed receipt range and EXCEPT per link. Exact
+    // receipt probes remain only for the surviving changes and caller/closure arms.
+    expect(receiptLookups.filter((lookup) => !lookup.includes("AND <expr>=? AND <expr>=? AND <expr>=?)"))).toHaveLength(1);
+    expect(plan.some((step) => String(step.detail) === "MERGE (EXCEPT)")).toBe(true);
+    for (const name of ["changes", "linked_attempts", "unhandled_changes", "change_keys", "grouped_receipts", "delivered_targets"]) {
+      expect(plan.some((step) => String(step.detail) === `MATERIALIZE ${name}`)).toBe(false);
     }
-    expect(plan.filter((step) => String(step.detail).includes("MATERIALIZE linked_tasks"))).toHaveLength(1);
-    expect(plan.filter((step) => String(step.detail).includes("MATERIALIZE linked_attempts"))).toHaveLength(1);
+    expect(plan.some((step) => String(step.detail).includes("idx_app_inbox_execution_task"))).toBe(true);
+    expect(plan.some((step) => String(step.detail).startsWith("SEARCH attempt ") && String(step.detail).includes("attempt_id=?)"))).toBe(true);
+    for (const lookup of receiptLookups) {
+      expect(lookup).toContain("idx_app_inbox_conversation_change (app_id=? AND conversation_id=? AND source_kind=? AND input_kind=? AND <expr>=? AND <expr>=?");
+    }
     expect(plan.some((step) =>
       String(step.detail).includes("COVERING INDEX idx_app_task_attempts_return_covering"),
     )).toBe(true);
-    expect(plan.filter((step) => String(step.detail).includes("MATERIALIZE selected_reports"))).toHaveLength(1);
+    expect(plan.some((step) => String(step.detail).includes("MATERIALIZE selected_reports"))).toBe(false);
     expect(plan.filter((step) => String(step.detail).includes("MATERIALIZE live_conversations"))).toHaveLength(1);
     const ctes = recoverySql.slice(0, recoverySql.lastIndexOf("    SELECT appId, conversationId, topicId"));
-    expect(prepare(`${ctes} SELECT app_id, task_id FROM linked_tasks`).all(...recoveryArgs.slice(0, -1))).toEqual([
-      { app_id: app.id, task_id: "7" },
+    expect(prepare(`${ctes} SELECT DISTINCT task_app_id, task_id FROM links`).all(...recoveryArgs.slice(0, -1))).toEqual([
+      { task_app_id: app.id, task_id: "7" },
     ]);
     f.db.prepare("UPDATE app_task_admissions SET admission_json = ? WHERE app_id = ? AND task_id = ?")
       .run(admission.admission_json, app.id, admission.task_id);
     expect(admitConversationTaskChange(f.context(), f.context(), ref).created).toBe(true);
     expect(listPendingConversationTaskChanges(f.db, app.id)).toEqual([]);
+    for (const id of ["covered-topic", "late-topic"]) {
+      createConversationTopic(f.db, { id, appId: app.id, conversationId: "chat", title: id, openedBy: "system", originMessageId: id });
+      linkConversationTopicTask(f.db, id, app.id, "7");
+    }
+    const task = f.store.readTask("7")!;
+    cancelAppTask(f.context(), { appId: app.id, taskId: "7", expectedGeneration: task.metadata.generation,
+      expectedResourceVersion: task.metadata.resourceVersion, decision: "app-policy", reason: "Finished" });
+    f.db.exec(`INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+      SELECT app_id, json_extract(input_data, '$.attemptId'), '7', 1, 'done', 1, '{"acceptedResult":{"state":"converged"}}'
+      FROM app_inbox_items WHERE id LIKE 'historical-result-%';
+      INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+      VALUES ('${app.id}', 'waiting', '7', 1, 'done', 1, '{"acceptedResult":{"state":"waiting"}}'),
+        ('${app.id}', 'unaccepted', '7', 1, 'failed', 1, '{}')`);
+    createAppInboxItem(f.db, { id: "historical-closure", appId: app.id, conversationId: "chat", source: { kind: "system", id: "closure" },
+      input: { kind: "task-closed", data: { appId: app.id, taskId: "7", generation: task.metadata.generation, topicIds: [topic.id, "covered-topic"] } } });
+    expect(prepare(recoverySql.replace("LIMIT ?", "")).all(...recoveryArgs.slice(0, -1)).map((change) => change.topicId)).toEqual(Array(501).fill("late-topic"));
+    const inspect = (select: string) => prepare(`${ctes} ${select}`).all(...recoveryArgs.slice(0, -1));
+    expect(inspect("SELECT COUNT(*) AS n FROM changes")).toEqual([{ n: 503 }]);
+    // Topic history never enters the materialized exact-caller selection.
+    expect(inspect("SELECT COUNT(*) AS n FROM return_attempts")).toEqual([{ n: 0 }]);
+    expect(inspect("SELECT attemptId FROM changes WHERE attemptId IN ('waiting', 'unaccepted')")).toEqual([]);
   } finally {
     capture.mockRestore();
   }
@@ -1202,3 +1248,72 @@ test.each(["revision", "reopen"] as const)("standalone incomplete reports remain
     taskId: "worker", attemptId: claim.attemptId }]);
   expect(admitConversationTaskChange(f.context(), f.context(), pending[0]!).created).toBe(true);
 });
+
+test("recovery pages past a large delivered-history prefix without hiding pending results", () => {
+  const f = fixture();
+  const input = f.admit();
+  completeCommunicationTask(f.context(), f.claim(input.taskId), decision);
+  const topic = readAppConversationResource(f.db, app.id, "chat").topics[0]!;
+  observeAppTaskIntent(f.context(), { appAgent: app.id, intent: {
+    id: "history", parentId: "root", outcome: "Measure history", acceptance: ["Measured"],
+  } });
+  linkConversationTopicTask(f.db, topic.id, app.id, "history");
+  // Retained Topic subscription: every old result is eligible, but already delivered.
+  f.db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 150130)
+    INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+    SELECT '${app.id}', 'history-' || i, 'history', 1, 'done', i,
+      '{"acceptedResult":{"state":"converged"}}' FROM n`);
+  f.db.prepare(`INSERT INTO app_inbox_items(id, app_id, conversation_id, source_kind, source_id,
+    input_kind, input_data, status, created_at, updated_at)
+    SELECT 'receipt-' || attempt_id, app_id, 'chat', 'system', 'history', 'task-outcome',
+      json_object('appId', app_id, 'taskId', task_id, 'attemptId', attempt_id, 'topicIds', json_array(?)),
+      'done', 1, 1 FROM app_task_attempts WHERE task_id = 'history' AND started_at <= 150000`).run(topic.id);
+  f.db.exec("ANALYZE");
+  const prepare = f.db.prepare.bind(f.db);
+  const queries: string[] = [];
+  const capture = spyOn(f.db, "prepare").mockImplementation((sql) => {
+    if (sql.includes("live_conversations AS MATERIALIZED")) queries.push(sql);
+    return prepare(sql);
+  });
+  let first: ReturnType<typeof readPendingConversationTaskChangePage>;
+  let second: ReturnType<typeof readPendingConversationTaskChangePage>;
+  try {
+    first = readPendingConversationTaskChangePage(f.db, app.id, 64);
+    // Equal timestamps across the page boundary still use identity tie-breakers.
+    f.db.exec("UPDATE app_task_attempts SET started_at = 150064 WHERE attempt_id = 'history-150065'");
+    second = readPendingConversationTaskChangePage(f.db, app.id, 64, first.nextCursor);
+  } finally {
+    capture.mockRestore();
+  }
+  // Without LIMIT or the outer receipt filter, only unreceipted attempts reach
+  // eligibility/receipt probes. Delivered history is subtracted first.
+  const recoverySql = queries[0]!;
+  const ctes = recoverySql.slice(0, recoverySql.lastIndexOf("    SELECT appId, conversationId, topicId"));
+  expect(prepare(`${ctes} SELECT COUNT(*) AS n FROM changes`).all(app.id, app.id)).toEqual([{ n: 130 }]);
+  const plan = prepare(`EXPLAIN QUERY PLAN ${recoverySql}`).all(app.id, app.id, 64).map((step) => String(step.detail));
+  expect(plan).toContain("MERGE (EXCEPT)");
+  expect(plan).toContain("SEARCH attempt USING COVERING INDEX idx_app_task_attempts_return_covering (app_id=? AND task_id=? AND attempt_id=?)");
+  const refs = (start: number, length: number) => Array.from({ length }, (_, i) => ({
+    appId: app.id, conversationId: "chat", topicId: topic.id,
+    taskAppId: app.id, taskId: "history", attemptId: `history-${start + i}`,
+  }));
+  expect(first.changes).toEqual(refs(150001, 64));
+  expect(first.nextCursor).toBeDefined();
+  expect(second.changes).toEqual(refs(150065, 64));
+  // Continuations must seek past history, not rebuild the fresh-page difference.
+  const cursor = first.nextCursor!;
+  expect(queries[1]).not.toContain("EXCEPT");
+  const continuationPlan = prepare(`EXPLAIN QUERY PLAN ${queries[1]}`)
+    .all(app.id, app.id, cursor.changedAt, cursor.taskAppId, cursor.taskId, cursor.inputId, 64)
+    .map((step) => String(step.detail));
+  expect(continuationPlan).toContain("SEARCH attempt USING INDEX idx_app_task_attempts_task (app_id=? AND task_id=? AND started_at>?)");
+  const last = readPendingConversationTaskChangePage(f.db, app.id, 64, second.nextCursor);
+  expect(last.changes).toEqual(refs(150129, 2));
+  expect(last.nextCursor).toBeUndefined();
+  // Advancing the cursor without a receipt must not suppress the next recovery cycle.
+  expect(readPendingConversationTaskChangePage(f.db, app.id, 64).changes).toEqual(first.changes);
+  // A hole inside the delivered prefix must be retried, not skipped by a high-water mark.
+  f.db.exec("DELETE FROM app_inbox_items WHERE id = 'receipt-history-17'");
+  expect(readPendingConversationTaskChangePage(f.db, app.id, 64).changes)
+    .toEqual([...refs(17, 1), ...refs(150001, 63)]);
+}, 30000);

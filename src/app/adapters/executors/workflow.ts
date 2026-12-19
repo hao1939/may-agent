@@ -14,7 +14,6 @@ import {
 } from "../../../lib/workflow-tool.js";
 import { createRuntimeAppRead } from "../../core/reads/app-read.js";
 import { readMetricView } from "../reporting/metric-read.js";
-import { projectAppTaskChildPromptContext } from "../../core/tasks/app-task-context.js";
 import { APP_TASK_RECOVERY_OWNER } from "../../core/tasks/session-binding.js";
 import { EVENT_RECORD_ONLY, childEventTrace, type AgentEvent, type EventBus } from "../../core/events/bus.js";
 import { normalizeTaskHandlerResult, type TaskCapabilityRun } from "../../core/tasks/result.js";
@@ -106,6 +105,7 @@ const EXPLICIT_RECONCILE_KEYS = new Set([
   "inputKeys",
   "acceptedLiveEventIds",
   "reviewAt",
+  "afterSeconds",
   "report",
   "continue",
   "acceptanceBasis",
@@ -139,44 +139,14 @@ async function executeTaskWorkflow(
   const opts = input.source;
   const { descriptor, capability, attempt, event } = input;
   const taskDetail = attempt.task;
-  const reconciliationEvents = attempt.events;
   const runtime = requireWorkflowRuntimeOptions(opts);
   const agentName = capability.agent ?? attempt.role.agent;
   const trace = childEventTrace(event);
   const paths = appWorkflowRuntimePaths(opts, descriptor, agentName);
-  const task = [
-    capability.task,
-    `app: ${descriptor.appDir}`,
-    `project: ${descriptor.projectDir}`,
-    "",
-    "## Reconciliation Task",
-    "```json",
-    JSON.stringify(
-      {
-        appId: descriptor.id,
-        taskId: taskDetail.id,
-        generation: taskDetail.generation,
-        resourceVersion: attempt.resourceVersion,
-        agent: attempt.role.agent,
-        handler: input.handler,
-
-        outcome: taskDetail.outcome,
-        acceptance: taskDetail.acceptance,
-        input: taskDetail.input ?? {},
-        children: projectAppTaskChildPromptContext(input.childContext),
-        waits: attempt.waits,
-        paths: input.executionPaths,
-        declaredOutputs: attempt.declaredOutputPaths,
-        ...(attempt.previousAttempt ? { previousAttempt: attempt.previousAttempt } : {}),
-      },
-      null,
-      2,
-    ),
-    "```",
-    ...(reconciliationEvents.items.length || reconciliationEvents.continuedInputs?.length
-      ? ["", "## Assigned Attempt Input", "```json", JSON.stringify(reconciliationEvents, null, 2), "```"]
-      : []),
-  ].join("\n");
+  // TaskDetail.outputs contains declarations, not the Host-resolved paths.
+  const task = attempt.declaredOutputPaths.length
+    ? `${capability.task}\nDeclared outputs: ${JSON.stringify(attempt.declaredOutputPaths)}`
+    : capability.task;
 
   bus.emit({
     [EVENT_RECORD_ONLY]: true,

@@ -28,7 +28,7 @@ import {
   measureSourceMetrics,
   STALE_ACTIVE_SOURCE_QUERY,
 } from "../../metric-source-measurement.js";
-import { HOST_AUTH_REMAINING_METRIC_ID, HOST_HARNESS_METRICS, buildAppEvolutionMetrics } from "./evolution-metrics.js";
+import { HOST_AUTH_REMAINING_METRIC_ID, HOST_HARNESS_METRICS, HOST_MODEL_RATE_LIMIT_METRIC_ID, buildAppEvolutionMetrics } from "./evolution-metrics.js";
 
 describe("top-down Host vs. Apps observability summary", () => {
   let db: SqliteDb;
@@ -53,6 +53,166 @@ describe("top-down Host vs. Apps observability summary", () => {
   afterEach(() => {
     db.close();
     rmSync(root, { recursive: true, force: true });
+  });
+
+  test("autonomy keeps half-open counts and no exposure while covering convergence at the finish-time range", () => {
+    const week = 7 * 86_400_000;
+    // Start with the deployed index, then upgrade the same populated database.
+    const indexSql = (db.prepare("SELECT sql FROM sqlite_master WHERE name = 'idx_app_task_attempts_finished_ms'").get() as { sql: string }).sql;
+    db.exec(`DROP INDEX idx_app_task_attempts_finished_ms; ${indexSql.replace(",\n    accepted_result_state", "")}`);
+    for (const { id: app } of defaultLoadedApps.slice(0, 3)) {
+      for (const [i, finishedAt] of [now - week - 1, now - week, now - 1, now].entries()) {
+        for (const [j, state, result] of [[0, "completed", "converged"], [1, "completed", "waiting"], [2, "failed", "converged"], [3, "running", "converged"]] as const) {
+          db.prepare(`INSERT INTO app_task_attempts
+            (app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+            VALUES (?, ?, 'task', 1, ?, ?, ?)`).run(app, `${i}-${j}`, state, now - 45 * 86_400_000,
+              JSON.stringify({ finishedAt: new Date(finishedAt).toISOString(), acceptedResult: { state: result } }));
+        }
+        db.prepare(`INSERT INTO conversation_requests
+          (app_id, conversation_id, id, revision, scope, status, update_key, updated_at)
+          VALUES (?, 'conversation', ?, 1, 'app', 'closed', 'key', ?)`)
+          .run(app, String(i), finishedAt);
+        for (const source of ["human", "app", "system"]) {
+          db.prepare(`INSERT INTO app_inbox_items
+            (id, app_id, source_kind, source_id, input_kind, input_data, created_at, updated_at)
+            VALUES (?, ?, ?, 'source', 'message', '{}', ?, ?)`)
+            .run(`${app}-${i}-${source}`, app, source, finishedAt, finishedAt);
+        }
+      }
+    }
+    const queries = [...defaultLoadedApps.slice(0, 3).map(({ id }) => id), "unexposed"].map((app) => {
+      const sql = buildAppEvolutionMetrics(app).find(({ id }) => id === `${app}.autonomy_ratio_7d`)!.sourceQuery!
+        .replaceAll("CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)", String(now));
+      // Execute the actual source's three component counts as well as its result.
+      const attempts = sql.slice(sql.indexOf("SELECT COUNT(*) FROM app_task_attempts"), sql.indexOf(") +"));
+      const requests = sql.slice(sql.indexOf("SELECT COUNT(*) FROM conversation_requests"), sql.indexOf(") AS n"));
+      const humans = sql.slice(sql.indexOf("SELECT COUNT(*) AS touches"), sql.indexOf("\n        )\n        SELECT"));
+      return { app, sql, attempts, counts: [attempts, requests, humans] };
+    });
+    const measure = () => queries.map(({ sql, counts }) => ({
+      metric: db.prepare(sql).get(), counts: counts.map((count) => Object.values(db.prepare(count).get() as object)[0]),
+    }));
+    const before = measure();
+    const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'app_task_attempts'").get() as { rootpage: number };
+    const baselineStatement = db.prepare(`EXPLAIN ${queries[0].attempts}`, { cache: false });
+    const baselineOps = baselineStatement.all() as Array<{ opcode: string; p1: number; p2: number }>;
+    baselineStatement.finalize?.(); // EXPLAIN retains a schema lock until finalized.
+    const baselineTable = baselineOps.find(({ opcode, p2 }) => opcode === "OpenRead" && p2 === rootpage)!;
+    expect(baselineOps.some(({ opcode, p1 }) => opcode === "Column" && p1 === baselineTable.p1)).toBe(true);
+    applyDbSchema(db);
+    applyDbSchema(db);
+    expect(measure()).toEqual(before);
+    expect(before).toEqual([
+      ...Array.from({ length: 3 }, () => ({ metric: { value: 2 / 3, sampleSize: 6, measuredAt: now }, counts: [2, 2, 2] })),
+      { metric: { value: null, sampleSize: 0, measuredAt: now }, counts: [0, 0, 0] },
+    ]);
+    for (const { attempts } of queries) {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${attempts}`).all() as Array<{ detail: string }>;
+      expect(plan.map(({ detail }) => detail).join(" | ")).toContain(
+        "idx_app_task_attempts_finished_ms (<expr>>? AND <expr><?)");
+      // EQP may omit 'COVERING' for expression indexes. Inspect the actual VM:
+      // opening the table / DeferredSeek is harmless; reading any column isn't.
+      const ops = db.prepare(`EXPLAIN ${attempts}`).all() as Array<{ opcode: string; p1: number; p2: number }>;
+      const tableCursors = ops.filter(({ opcode, p2 }) => opcode === "OpenRead" && p2 === rootpage).map(({ p1 }) => p1);
+      expect(ops.filter(({ opcode, p1 }) => opcode === "Column" && tableCursors.includes(p1))).toEqual([]);
+    }
+  });
+
+  test("cost_per_outcome_usd_7d keeps pricing/outcome parity and no_exposure while covering execution_usage and non-workflow attempts", () => {
+    const week = 7 * 86_400_000;
+    const pricedUsage = JSON.stringify({
+      totals: { replies: 1, measuredReplies: 1, estimatedCostReplies: 1, estimatedCost: 0.75 },
+    });
+    const unpricedUsage = JSON.stringify({
+      totals: { replies: 1, measuredReplies: 1, estimatedCostReplies: 0, estimatedCost: 0 },
+    });
+
+    // alpha: fully priced (1 priced attempt by attempt_id, 1 priced attempt by sessionId fallback,
+    // 1 workflow:* attempt with no usage row, 1 out-of-window attempt/usage, 2 outcomes).
+    db.prepare(
+      `INSERT INTO app_task_attempts (app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+       VALUES
+         ('alpha', 'a-priced', 't1', 1, 'completed', ?, ?),
+         ('alpha', 'a-sess', 't2', 1, 'completed', ?, ?),
+         ('alpha', 'a-wf', 't3', 1, 'completed', ?, ?),
+         ('alpha', 'a-old', 't4', 1, 'completed', ?, ?),
+         ('alpha', 'a-at-now', 't5', 1, 'completed', ?, ?)`,
+    ).run(
+      now - week,
+      JSON.stringify({ finishedAt: new Date(now - 10_000).toISOString(), acceptedResult: { state: "converged" }, handler: "agent:alpha" }),
+      now - 1,
+      JSON.stringify({ finishedAt: new Date(now - 5_000).toISOString(), acceptedResult: { state: "waiting" }, handler: "agent:alpha", sessionId: "s-fallback" }),
+      now - 5_000,
+      JSON.stringify({ finishedAt: new Date(now - 4_000).toISOString(), acceptedResult: { state: "waiting" }, handler: "workflow:alpha/step" }),
+      now - week - 1,
+      JSON.stringify({ finishedAt: new Date(now - week - 1).toISOString(), acceptedResult: { state: "converged" }, handler: "agent:alpha" }),
+      now,
+      JSON.stringify({ finishedAt: new Date(now).toISOString(), acceptedResult: { state: "converged" }, handler: "agent:alpha" }),
+    );
+    db.prepare(
+      `INSERT INTO conversation_requests (app_id, conversation_id, id, revision, scope, status, update_key, updated_at)
+       VALUES ('alpha', 'c1', 'r1', 1, 'app', 'closed', 'k1', ?), ('alpha', 'c1', 'r-old', 1, 'app', 'closed', 'k2', ?)`,
+    ).run(now - 1, now - week - 1);
+    db.prepare(
+      `INSERT INTO execution_usage (id, session_id, agent, app_id, attempt_id, configured_model, preparer, models, outcome, started_at, updated_at, data)
+       VALUES
+         ('u-priced', 's-priced', 'alpha', 'alpha', 'a-priced', 'gpt-5', 'full', '[]', 'done', ?, ?, ?),
+         ('u-sess', 's-fallback', 'alpha', 'alpha', NULL, 'gpt-5', 'full', '[]', 'done', ?, ?, ?),
+         ('u-old', 's-old', 'alpha', 'alpha', 'a-old', 'gpt-5', 'full', '[]', 'done', ?, ?, ?)`,
+    ).run(
+      now - week, now - week + 1_000, pricedUsage,
+      now - 1, now, pricedUsage,
+      now - week - 1, now - week, unpricedUsage,
+    );
+
+    // beta: has an unpriced non-workflow attempt -> no_exposure (value=null, sampleSize=0, unpricedExecutions=1).
+    db.prepare(
+      `INSERT INTO app_task_attempts (app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+       VALUES ('beta', 'b-unpriced', 't1', 1, 'completed', ?, ?)`,
+    ).run(
+      now - 1_000,
+      JSON.stringify({ finishedAt: new Date(now - 500).toISOString(), acceptedResult: { state: "converged" }, handler: "executor:codex-goal" }),
+    );
+    db.prepare(
+      `INSERT INTO execution_usage (id, session_id, agent, app_id, attempt_id, configured_model, preparer, models, outcome, started_at, updated_at, data)
+       VALUES ('ub1', 'sb1', 'beta', 'beta', 'b-other', 'gpt-5', 'full', '[]', 'done', ?, ?, ?)`,
+    ).run(now - 2_000, now - 1_000, pricedUsage);
+
+    const getSql = (app: string) =>
+      buildAppEvolutionMetrics(app).find(({ id }) => id === `${app}.cost_per_outcome_usd_7d`)!.sourceQuery!
+        .replaceAll("CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)", String(now));
+
+    expect(db.prepare(getSql("alpha")).get()).toEqual({
+      value: 0.75,
+      sampleSize: 2,
+      measuredAt: now,
+      note: JSON.stringify({ pricedExecutions: 2, unpricedExecutions: 0, outcomes: 2 }),
+    });
+    expect(db.prepare(getSql("beta")).get()).toEqual({
+      value: null,
+      sampleSize: 0,
+      measuredAt: now,
+      note: JSON.stringify({ pricedExecutions: 1, unpricedExecutions: 1, outcomes: 1 }),
+    });
+    expect(db.prepare(getSql("unexposed")).get()).toEqual({
+      value: null,
+      sampleSize: 0,
+      measuredAt: now,
+      note: JSON.stringify({ pricedExecutions: 0, unpricedExecutions: 0, outcomes: 0 }),
+    });
+
+    const alphaSql = getSql("alpha");
+    const planText = (db.prepare(`EXPLAIN QUERY PLAN ${alphaSql}`).all() as Array<{ detail: string }>)
+      .map(({ detail }) => detail)
+      .join(" | ");
+    expect(planText).toContain("USING COVERING INDEX idx_execution_usage_app_started_pricing");
+    expect(planText).toContain("idx_app_task_attempts_non_workflow_started");
+
+    // Verify 0 table column reads on app_task_attempts (both missing_att and outc are index-covered).
+    const { rootpage: attRoot } = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'app_task_attempts'").get() as { rootpage: number };
+    const ops = db.prepare(`EXPLAIN ${alphaSql}`).all() as Array<{ opcode: string; p1: number; p2: number }>;
+    const attTableCursors = ops.filter(({ opcode, p2 }) => opcode === "OpenRead" && p2 === attRoot).map(({ p1 }) => p1);
+    expect(ops.filter(({ opcode, p1 }) => opcode === "Column" && attTableCursors.includes(p1))).toEqual([]);
   });
 
   test("classifies metrics from declarations and catalog without Host hardcoding", () => {
@@ -1414,8 +1574,11 @@ describe("top-down Host vs. Apps observability summary", () => {
           failureReason: "WorkspaceFinalizationFailed",
         }),
       );
-      // 1 clean settled + 3 Host failures (HandlerResultSettlementFailed + running-without-current-attempt-requeued + WorkspaceFinalizationFailed) = sampleSize 4, value 0.25!
-      expect(boundaryDb.prepare(settlementSql).get()).toMatchObject({ value: 0.25, sampleSize: 4 });
+      ins.run("alex", "att-unsafe", "t-unsafe", "failed", liveNow - 20_000, JSON.stringify({
+        finishedAt: new Date(liveNow - 10_000).toISOString(), failureReason: "UnsafeTaskWorkspace",
+      }));
+      // One clean settlement and four Host failures; the App sample below stays unchanged.
+      expect(boundaryDb.prepare(settlementSql).get()).toMatchObject({ value: 0.2, sampleSize: 5 });
       const repairedSummary = readObservabilitySummary(boundaryDb, {
         query: { start: liveNow - 86_400_000, end: liveNow, appId: null },
         projectsRoot: join(root, "projects"),
@@ -1427,7 +1590,7 @@ describe("top-down Host vs. Apps observability summary", () => {
         ],
         now: liveNow,
       });
-      expect(repairedSummary.host.trends.settlementIntegrity).toMatchObject({ current: 0.25, sampleSize: 4 });
+      expect(repairedSummary.host.trends.settlementIntegrity).toMatchObject({ current: 0.2, sampleSize: 5 });
       // App 'alex' still counts both converged accepted results (att-settled + att-repaired-completed = 2)!
       expect(repairedSummary.apps.find((a) => a.appId === "alex")?.outcomes.convergedMilestonesWindow).toBe(2);
 
@@ -1569,6 +1732,29 @@ describe("top-down Host vs. Apps observability summary", () => {
         });
         expect(mixedRecSummary.host.trends.settlementIntegrity).toMatchObject({ current: 0.5, sampleSize: 2 });
         expect(mixedRecSummary.host.trends.harnessBurdenRatio).toMatchObject({ current: 0.5, sampleSize: 2 });
+
+        // Interrupted ModelRateLimited deferral increments non-alerting host.model_rate_limit_ratio_24h without polluting App failure_ratio_24h or Host settlement/burden.
+        recOnlyDb
+          .prepare(
+            `INSERT INTO app_task_attempts(app_id, attempt_id, task_id, task_generation, state, started_at, attempt_json)
+             VALUES ('alex', 'att-rl-1', 't-1', 1, 'interrupted', ?, ?)`,
+          )
+          .run(liveNow - 6_000, JSON.stringify({ finishedAt: new Date(liveNow - 3_000).toISOString(), failureReason: "ModelRateLimited" }));
+        const rlDef = HOST_HARNESS_METRICS.find((m) => m.id === HOST_MODEL_RATE_LIMIT_METRIC_ID)!;
+        expect((rlDef.config as { alert?: { disabled?: boolean } }).alert?.disabled).toBe(true);
+        expect(recOnlyDb.prepare(rlDef.sourceQuery!).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
+        const alexFailSql = buildAppEvolutionMetrics("alex", "alex").find((m) => m.id === "alex.failure_ratio_24h")!.sourceQuery!;
+        expect(recOnlyDb.prepare(alexFailSql).get()).toMatchObject({ value: 0, sampleSize: 1 });
+        expect(recOnlyDb.prepare(settlementSql).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
+        expect(recOnlyDb.prepare(burdenSql).get()).toMatchObject({ value: 0.5, sampleSize: 2 });
+        const rateLimitedSummary = readObservabilitySummary(recOnlyDb, {
+          query: { start: liveNow - 86_400_000, end: liveNow, appId: null },
+          projectsRoot: join(root, "projects"),
+          stateDir: root,
+          loadedApps: [{ id: "alex", owner: "alex" }],
+          now: liveNow,
+        });
+        expect(rateLimitedSummary.host.trends.harnessBurdenRatio).toMatchObject({ current: 0.5, sampleSize: 2 });
       } finally {
         recOnlyDb.close();
       }

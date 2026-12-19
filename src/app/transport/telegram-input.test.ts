@@ -489,6 +489,22 @@ describe("Telegram durable input and natural follow-up", () => {
     } finally { await f.close(); }
   });
 
+  it("routes rejection of an ordinary action to its displayed Condition without granting approval", async () => {
+    const f = durableTelegramFixture();
+    try {
+      const target = { appId: "may", taskId: "first" };
+      const humanCondition = { taskGeneration: 1, conditionId: "policy", conditionGeneration: 2 };
+      storeNotificationMessage(f.root, { chat_id: "123", telegram_msg_id: 55, event_type: "task.human-action",
+        agent: "may", session_id: null, project_id: null, data: JSON.stringify({ taskRefs: [target], humanCondition }) });
+      f.message(100, "reject", { reply_to_message: { message_id: 55, text: "Reply approve or reject." } });
+      await waitFor(() => f.inputs().length === 1);
+      expect(f.inputs()[0]!.data).toMatchObject({
+        text: "reject", context: { focusedTask: target, displayedHumanCondition: humanCondition },
+      });
+      expect(f.inputs()[0]!.data.approvalReply).toBeUndefined();
+    } finally { await f.close(); }
+  });
+
   it("submits a proposal reply once with sender authority and leaves decisions to the Host", async () => {
     const previous = process.env.TELEGRAM_APPROVER_ID;
     process.env.TELEGRAM_APPROVER_ID = "7";

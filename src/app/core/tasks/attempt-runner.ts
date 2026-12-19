@@ -9,6 +9,10 @@ import {
 } from "@may-agent/sdk/app";
 import { join } from "node:path";
 import { log } from "@may-agent/sdk/runtime";
+import { stateTransaction } from "../../../lib/db/transaction.js";
+import { assertCurrentTaskActor } from "./task-actor.js";
+import { taskExecutionRetryExhausted } from "./app-task-state.js";
+import type { TaskAgentInput } from "./execution.js";
 import { canonicalAppEvent } from "../../canonical-app-event.js";
 import type { EventEnvelope } from "../events/bus.js";
 import { EVENT_RECORD_ONLY, childEventTrace, type AgentEvent, type EventBus } from "../events/bus.js";
@@ -21,11 +25,13 @@ import {
   completeAppTask,
   deferAppTask,
   deferAppTaskExecution,
+  deferRateLimitedAppTaskAttempt,
   expiredAgentSessionAppTaskAttempt,
   failAppTaskAttempt,
   isAppTaskActionStaleError,
   readAppTaskAgent,
   readAppTaskIntent,
+  retryFailedAppTask,
   readAppTaskChildContext,
   readAppTaskLiveSnapshot,
   readTaskChangeInputKeys,
@@ -70,7 +76,7 @@ import {
 } from "./task-communication.js";
 import { isTrustedTaskCoordination } from "./task-coordination.js";
 import type { PreparedTaskWorkspace, TaskWorkspaceAdmission, TaskWorkspaceInput } from "./workspace.js";
-import { TaskWorkspaceDeferredError } from "./workspace.js";
+import { TaskWorkspaceDeferredError, UnsafeTaskWorkspaceError } from "./workspace.js";
 
 export type AppTaskTiming = {
   dispatch: AppTaskDispatch;
@@ -97,6 +103,8 @@ async function taskWorkspaceRequirement(
     workspaceRoot: join(opts.projectRoot, "worktrees", descriptor.id),
     taskId: input.intent.id, generation: input.generation,
     baseBranch: typeof workspace === "object" ? workspace.baseBranch : (descriptor.app.workspace.branch ?? "dev"),
+    ...(!workflow && (!input.intent.executor || input.intent.executor === "agent") &&
+      descriptor.app.tasks?.refreshAgentRemote?.(input.intent) === false ? { refreshRemote: false } : {}),
     previous: config.resourceStore.readTaskWorkspace(input.intent.id, input.generation),
   } : undefined;
   return { workspace, required, preparation };
@@ -279,7 +287,8 @@ export async function runTaskAttempt(input: {
     }
     timing.attemptId = claim.attemptId;
     timing.generation = claim.generation;
-    return [...new Set([...recoveredTaskIds, ...(await runClaimedTask(opts, descriptor, config, claim, input.dispatch))])];
+    const dependents = await runClaimedTask(opts, descriptor, config, claim, input.dispatch, recoveredTaskIds);
+    return [...new Set([...recoveredTaskIds, ...dependents])];
   } finally {
     if (timing.attemptId) input.reportTiming(timing);
   }
@@ -291,6 +300,7 @@ async function runClaimedTask(
   config: AppTaskContext,
   claim: AppTaskClaim,
   dispatch: AppTaskDispatch,
+  requeued: string[],
 ): Promise<string[]> {
   const intent = claim.intent;
   const event = claim.trigger as EventEnvelope | undefined;
@@ -354,7 +364,8 @@ async function runClaimedTask(
               actions: [],
             },
             runId: null,
-            workspacePreparationFailed: true,
+            workspacePreparationFailed: (error instanceof AggregateError ? error.errors[0] : error) instanceof UnsafeTaskWorkspaceError
+              ? "UnsafeTaskWorkspace" : "WorkspacePreparationFailed",
           });
         }
       }
@@ -363,7 +374,7 @@ async function runClaimedTask(
       report = await runTaskExecutorAttempt({
         ...execution,
         execute: (attempt, taskEvents, acceptedLiveEventIds) =>
-          executeTaskHandler({ ...execution, attempt, taskEvents, acceptedLiveEventIds }),
+          executeTaskHandler({ ...execution, attempt, taskEvents, acceptedLiveEventIds }, requeued),
       });
     }
     const result = report.handlerResult;
@@ -801,7 +812,7 @@ async function runClaimedTask(
                 : run.executionFailed
                   ? "HandlerExecutionFailed"
                   : run.workspacePreparationFailed
-                    ? "WorkspacePreparationFailed"
+                    ? run.workspacePreparationFailed
                     : run.workspaceFinalizationFailed
                       ? "WorkspaceFinalizationFailed"
                       : "handler-blocked",
@@ -810,6 +821,17 @@ async function runClaimedTask(
         ? { reason: "HandlerResultSettlementFailed", unacceptedResult }
         : {};
     try {
+      if (run.modelRateLimited && !diagnostic && !unacceptedResult) {
+        const deferred = persistResult(() => deferRateLimitedAppTaskAttempt(config, claim, result.summary, result.facts));
+        if (deferred.status === "superseded") return [];
+        emit("project.task.reconciled", {
+          disposition: "deferred",
+          retryAt: deferred.retryAt,
+          input: intent.input ?? {},
+          summary: deferred.summary,
+        });
+        return [];
+      }
       const failure = persistResult(() => failAppTaskAttempt(config, claim, result.summary, details));
       if (failure.status === "superseded") return [];
       emit("project.task.reconciled", {
@@ -838,7 +860,7 @@ async function runClaimedTask(
 }
 
 /** Select the recorded handler. All paths share Task lifetime and result settlement. */
-async function executeTaskHandler(input: TaskHandlerInput): Promise<TaskCapabilityRun> {
+async function executeTaskHandler(input: TaskHandlerInput, requeued: string[]): Promise<TaskCapabilityRun> {
   const { opts, claim } = input;
   if (claim.handler === "executor:conversation") {
     throw new Error("Retained Conversation execution requires offline conversion to executor:agent");
@@ -869,7 +891,45 @@ async function executeTaskHandler(input: TaskHandlerInput): Promise<TaskCapabili
       unavailable: true,
     };
   }
-  return runTaskAgent(input);
+  return runTaskAgent(input, ownerRetry(input, requeued));
+}
+
+function ownerRetry({ descriptor, claim, attempt }: TaskHandlerInput, requeued: string[]): TaskAgentInput["retryTask"] {
+  const { id: appId, agent, resourceStore: store } = descriptor;
+  const owner = agent.includes("/") ? agent : `${appId}/${agent}`;
+  const selected = claim.agent.includes("/") ? claim.agent : `${appId}/${claim.agent}`;
+  if (descriptor.app.tasks?.ownerRetry !== true || !owner.startsWith(`${appId}/`) || selected !== owner ||
+      claim.handler !== `agent:${claim.agent}`) return undefined;
+  const config = appTaskConfig(descriptor);
+  return ({ taskId, expectedGeneration, expectedResourceVersion }) => {
+    attempt.signal.throwIfAborted();
+    if (!taskId.trim() || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1 ||
+        !Number.isSafeInteger(expectedResourceVersion) || expectedResourceVersion < 1)
+      throw new Error("Task retry requires an exact Task ID and positive generation and resource version");
+    if (taskId === claim.taskId) throw new Error("Cannot retry the running owner Task");
+    let replay = false;
+    const receipt = stateTransaction(store.db, () => {
+      assertCurrentTaskActor(config, { appId, taskId: claim.taskId, generation: claim.generation,
+        attemptId: claim.attemptId }, "retry");
+      if (descriptor.reconciliationPaused || store.projectLifecycle() !== "active")
+        throw new Error("Cannot retry a Task while the App is paused");
+      // A different caller or wake must not renew the same generation's budget again.
+      const controlKey = `owner-retry:${JSON.stringify([appId, taskId, expectedGeneration])}`;
+      const prior = store.readControlReceipt(controlKey);
+      replay = Boolean(prior);
+      if (prior && prior.expectedResourceVersion !== expectedResourceVersion)
+        throw new Error("Owner retry already used for this generation; escalate if still blocked");
+      if (!prior) {
+        const target = store.readTask(taskId);
+        if (target?.status.phase !== "attention" || !taskExecutionRetryExhausted(target) ||
+            target.status.retryExhausted?.generation !== expectedGeneration)
+          throw new Error("Read the current Task; only an exhausted generation is eligible for owner retry");
+      }
+      return retryFailedAppTask(config, { appId, taskId, expectedGeneration, expectedResourceVersion, controlKey });
+    });
+    if (!replay) requeued.push(receipt.taskId);
+    return receipt;
+  };
 }
 
 function emitTaskReconciliationEvent(

@@ -10,7 +10,7 @@ import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { Type, type TSchema } from "typebox";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
   AgentCallOptions,
   AppRead,
@@ -77,7 +77,7 @@ import {
   type AgentDirectory,
 } from "./loader/agent-config.js";
 import { importRuntimeModule } from "../lib/runtime-import.js";
-import { createModelRegistry } from "./model-registry.js";
+import { createModelRegistry, resolveAgentModel } from "./model-registry.js";
 
 export type ToolDenial = {
   name: string;
@@ -360,9 +360,12 @@ async function buildDirectTools(
 export async function prepareDirectAgentExecution(options: DirectAgentRunOptions): Promise<DirectAgentPreparation> {
   validateOperationAllowance(options.operationAllowance);
   const source = resolveAgentSource(options);
+  const inferredAppFolder = basename(dirname(resolve(source.agentsRoot ?? dirname(source.dir))));
+  const effectiveAppId =
+    source.projectId ?? (inferredAppFolder.endsWith(".app") ? inferredAppFolder.slice(0, -4) : undefined);
   const config = options.agentConfig ? structuredClone(options.agentConfig) : readAgentConfigFile(source.dir);
   if (!config) throw new Error(`Agent "${options.agentName}" is disabled or has no agent.json`);
-  const configErrors = validateAgentConfig(config, options.models, options.agentsRoot);
+  const configErrors = validateAgentConfig(config, options.models, options.agentsRoot, effectiveAppId);
   if (configErrors.length > 0) {
     throw new Error(
       `Invalid agent ${options.agentName}: ${configErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`,
@@ -371,8 +374,15 @@ export async function prepareDirectAgentExecution(options: DirectAgentRunOptions
   if (config.name !== options.agentName) {
     throw new Error(`Agent directory ${source.dir} declares ${config.name}, not ${options.agentName}`);
   }
-  const model = options.models[config.model];
-  if (!model) throw new Error(`Agent ${config.name} uses unknown model ${config.model}`);
+  const resolved = resolveAgentModel(options.models, {
+    name: config.name,
+    appId: effectiveAppId,
+    configModel: config.model,
+  });
+  if (!resolved) {
+    throw new Error(`Agent ${config.name} uses unknown model ${config.model ?? "<unbound>"}`);
+  }
+  const model = resolved.model;
   const sessionId = options.sessionId ?? generateId("direct");
   const sessionPath = resolve(options.outputRoot, "sessions", sessionId);
   let executionManifest = resolveDirectToolPolicy(config.name, config.tools, options.toolDenials);
@@ -434,7 +444,7 @@ export async function prepareDirectAgentExecution(options: DirectAgentRunOptions
       prepared,
       sessionId,
       sessionPath,
-      model: config.model,
+      model: resolved.modelId,
       executionManifest,
       cleanup: () => cleanupDirectToolResourcesSync(resources),
       cleanupAsync: () => cleanupDirectToolResources(resources),
@@ -2329,13 +2339,16 @@ export async function run<TInput = unknown>(
   const agentsRoot = resolve(options.agentsRoot ?? globalAgentsRoot);
 
   const sharedRoot = resolve(options.sharedRoot ?? join(projectRoot, "shared"));
+  const models = createModelRegistry(process.env, {
+    sharedRoot,
+    ...(options.models ? { overrideModels: options.models } : {}),
+  });
   const ownsTempOutputRoot = !options.outputRoot && !stateDir;
   const outputRoot = options.outputRoot
     ? resolve(options.outputRoot)
     : stateDir
       ? join(stateDir, "output")
       : mkdtempSync(join(tmpdir(), "may-run-"));
-  const models = options.models ? { ...createModelRegistry(), ...options.models } : createModelRegistry();
 
   const callerOwner = rawTarget.slice(0, rawTarget.indexOf("/"));
   const attemptNumber = persistedState ? persistedState.attemptNumber + 1 : (options.attemptNumber ?? 1);

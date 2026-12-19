@@ -8,7 +8,8 @@ export function appInputAdmissionFailureEvent(
   result: AppResult,
   status: "done" | "blocked",
 ): AgentEvent | null {
-  const fingerprint = result.facts
+  const terminal = item.handling?.phase === "undelivered";
+  const fingerprint = terminal ? `terminal:${item.id}` : result.facts
     ?.find((fact) => fact.startsWith("recovery-fingerprint:"))
     ?.slice("recovery-fingerprint:".length);
   if (!fingerprint) return null;
@@ -20,11 +21,12 @@ export function appInputAdmissionFailureEvent(
     data: {
       appId: item.appId,
       requestId: item.id,
-      targetTaskId: item.targetTaskId,
+      targetTaskId: terminal ? String(result.result?.targetTaskId) : item.targetTaskId,
+      ...(terminal ? { receipt: result.result } : {}),
       conversationId: item.conversationId,
       summary: result.summary,
       response: result.response,
-      disposition: status === "done" ? "admission-rejected" : "recovery-pending",
+      disposition: terminal ? "terminal-non-delivery" : status === "done" ? "admission-rejected" : "recovery-pending",
       fingerprint,
       idempotencyKey: `app-input-admission-failure:${item.appId}:${item.id}:${status}:${fingerprint}`,
     },

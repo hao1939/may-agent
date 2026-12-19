@@ -48,13 +48,23 @@ CREATE INDEX IF NOT EXISTS idx_app_task_attempts_finished_ms
     app_id,
     task_id,
     state,
-    started_at
+    started_at,
+    accepted_result_state
   )
   WHERE state IN ('completed', 'failed', 'interrupted');
 
 CREATE INDEX IF NOT EXISTS idx_app_task_attempts_running_started
   ON app_task_attempts(started_at DESC, app_id, attempt_id)
   WHERE state = 'running';
+
+CREATE INDEX IF NOT EXISTS idx_app_task_attempts_non_workflow_started
+  ON app_task_attempts(
+    app_id,
+    started_at,
+    attempt_id,
+    COALESCE(json_extract(attempt_json, '$.sessionId'), '')
+  )
+  WHERE COALESCE(json_extract(attempt_json, '$.handler'), '') NOT LIKE 'workflow:%';
 
 CREATE INDEX IF NOT EXISTS idx_scorecard_attempts
   ON app_task_attempts(
@@ -81,15 +91,17 @@ CREATE INDEX IF NOT EXISTS idx_app_inbox_recovery_candidates
   WHERE recovery_json IS NOT NULL AND recovery_json != '{}';
 `;
 
-const METRIC_DISPOSITION_VIEW = `CREATE VIEW metric_dispositions AS
-WITH facts AS (
+// Inner JSON need not be canonical: Unicode/slash escapes bypass the substring
+// filter conservatively; the exact decoded metric_id check remains authoritative.
+export const metricDispositionSql = (singleMetric = false) => `WITH facts AS (
   SELECT a.app_id, a.task_id, a.attempt_id,
     CAST(unixepoch(json_extract(a.attempt_json, '$.finishedAt'), 'subsec') * 1000 AS INTEGER) AS timestamp,
     CASE WHEN f.type = 'text' AND substr(f.value, 1, 19) = 'metric-disposition:'
       AND length(f.value) <= 4000 AND json_valid(substr(f.value, 20))
       THEN substr(f.value, 20) ELSE '{}' END AS data
-  FROM app_task_attempts a, json_each(a.attempt_json, '$.acceptedResult.facts') f
+  FROM app_task_attempts a CROSS JOIN json_each(a.attempt_json, '$.acceptedResult.facts') f
   WHERE instr(a.attempt_json, 'metric-disposition:') > 0
+    ${singleMetric ? "AND (instr(a.attempt_json, ?) > 0 OR instr(a.attempt_json, char(92) || 'u') > 0 OR instr(a.attempt_json, char(92) || '/') > 0)" : ""}
 )
 SELECT app_id, task_id, attempt_id, timestamp, data,
   json_extract(data, '$.metricId') AS metric_id,
@@ -102,6 +114,7 @@ WHERE json_extract(data, '$.version') = 1
   AND (json_type(data, '$.alertId') = 'null'
     OR (json_type(data, '$.alertId') = 'integer' AND json_extract(data, '$.alertId') > 0))
   AND timestamp IS NOT NULL`;
+const METRIC_DISPOSITION_VIEW = `CREATE VIEW metric_dispositions AS\n${metricDispositionSql()}`;
 
 /** Canonical runtime schema. Historical schemas are not supported. */
 export const SCHEMA = `
@@ -126,6 +139,18 @@ CREATE TABLE IF NOT EXISTS execution_usage (
 CREATE INDEX IF NOT EXISTS idx_execution_usage_started ON execution_usage(started_at);
 CREATE INDEX IF NOT EXISTS idx_execution_usage_updated ON execution_usage(updated_at);
 CREATE INDEX IF NOT EXISTS idx_execution_usage_session ON execution_usage(session_id);
+CREATE INDEX IF NOT EXISTS idx_execution_usage_app_started_pricing
+  ON execution_usage(
+    app_id,
+    started_at,
+    attempt_id,
+    (CASE WHEN outcome IS NOT NULL
+      AND json_extract(data, '$.totals.replies') > 0
+      AND json_extract(data, '$.totals.measuredReplies') = json_extract(data, '$.totals.replies')
+      AND json_extract(data, '$.totals.estimatedCostReplies') = json_extract(data, '$.totals.replies')
+      THEN 1 ELSE 0 END),
+    COALESCE(json_extract(data, '$.totals.estimatedCost'), 0)
+  );
 
 CREATE TABLE IF NOT EXISTS sessions (
   sessionId       TEXT PRIMARY KEY,
@@ -363,7 +388,12 @@ WHEN
   )
   OR EXISTS (
     SELECT 1 FROM app_inbox_items i
-    WHERE i.origin_event_id = OLD.id AND i.status != 'done'
+    WHERE i.origin_event_id = OLD.id AND (
+      i.status != 'done' OR (
+        json_extract(i.handling, '$.phase') = 'undelivered'
+        AND json_extract(i.result, '$.result.review') IS NOT 'obsolete'
+      )
+    )
   )
   OR OLD.app_admission_pending = 1
 BEGIN
@@ -494,6 +524,7 @@ export function applyDbSchema(db: SqliteDb): void {
     // type-specific discovery objects after preserving their exact outstanding subset.
     db.exec("DROP TRIGGER IF EXISTS trg_events_referential_retention");
     db.exec("DROP TABLE IF EXISTS event_trace_links");
+    db.exec("DROP TABLE IF EXISTS resource_observations");
     db.exec("DROP TABLE IF EXISTS event_pair_runs");
     db.exec("DROP VIEW IF EXISTS event_direct_app_recovery_candidates");
     db.exec("DROP INDEX IF EXISTS idx_events_direct_app_recovery");
@@ -503,6 +534,12 @@ export function applyDbSchema(db: SqliteDb): void {
     // originating Event; keep that retry lookup bounded as inbox history grows.
     db.exec(`CREATE INDEX IF NOT EXISTS idx_app_inbox_origin_event
       ON app_inbox_items(origin_event_id) WHERE origin_event_id IS NOT NULL`);
+    // IF NOT EXISTS cannot extend the deployed finish-time index. Rebuild once,
+    // retaining its prefix for the other terminal-attempt readers.
+    const finishedIndexColumns = db.prepare("PRAGMA index_info(idx_app_task_attempts_finished_ms)").all() as Array<{ name: string | null }>;
+    if (finishedIndexColumns.length && !finishedIndexColumns.some(({ name }) => name === "accepted_result_state")) {
+      db.exec("DROP INDEX idx_app_task_attempts_finished_ms");
+    }
     db.exec(METRIC_DISPOSITION_SCHEMA);
     const metricView = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'metric_dispositions'")

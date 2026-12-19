@@ -1608,6 +1608,72 @@ describe("App inbox runtime", () => {
     expect(admissionAttempts).toBe(1);
   });
 
+  it.each(["project.task.reconcile.started", "project.task.reconciled"] as const)(
+    "%s seeks both Task match paths and notifies distinct scoped Conversations",
+    async (type) => {
+      const bus = persistentBus();
+      const updates: unknown[] = [];
+      bus.subscribe((event) => {
+        if (event.type === "conversation.updated") updates.push(event.data);
+      });
+      runtime = await startAppInboxRuntime({
+        registry: await loadedRegistry(root), db, bus,
+        ...capabilities(bus).options,
+        scanIntervalMs: 10_000,
+      });
+      const insert = db.prepare(`INSERT INTO app_inbox_items
+        (id, app_id, conversation_id, execution_task_id, waiting_on_kind, waiting_on_id,
+         source_kind, source_id, input_kind, input_data, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'system', 'fixture', 'probe', '{}', 'done', 1, 1)`);
+      for (const [id, app, conversation, execution, kind, wait] of [
+        ["exec-1", "evaluation", "execution-only", "work", null, null],
+        ["exec-2", "evaluation", "execution-only", "work", null, null],
+        ["wait-1", "evaluation", "wait-only", null, "task", "work"],
+        ["wait-2", "evaluation", "wait-only", null, "task", "work"],
+        ["both", "evaluation", "shared", "work", "task", "work"],
+        ["shared-exec", "evaluation", "shared", "work", null, null],
+        ["shared-wait", "evaluation", "shared", null, "task", "work"],
+        ["other-exec", "other", "wrong-app-exec", "work", null, null],
+        ["other-wait", "other", "wrong-app-wait", null, "task", "work"],
+        ["session", "evaluation", "wrong-kind", null, "session", "work"],
+        ["null-exec", "evaluation", null, "work", null, null],
+        ["null-wait", "evaluation", null, null, "task", "work"],
+      ]) insert.run(id, app, conversation, execution, kind, wait);
+      db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+        INSERT INTO app_inbox_items
+        (id, app_id, conversation_id, execution_task_id, waiting_on_kind, waiting_on_id,
+         source_kind, source_id, input_kind, input_data, status, created_at, updated_at)
+        SELECT 'noise-' || i, 'evaluation', 'history-' || i, 'unrelated-' || i, 'task', 'unrelated-' || i,
+          'system', 'fixture', 'probe', '{}', 'done', 1, 1 FROM n`);
+      const prepare = spyOn(db, "prepare");
+      try {
+        bus.emit({ type, source: "fixture", data: { project: "evaluation", taskId: "work" } });
+        const lookups = prepare.mock.calls.map(([sql]) => sql).filter((sql) =>
+          sql.includes("SELECT DISTINCT inbox.conversation_id"));
+        expect(lookups).toHaveLength(1);
+        const sql = lookups[0]!;
+        const args = ["evaluation", "work", "work", "evaluation"];
+        expect(db.prepare(sql).all(...args).map((row) => row.conversation_id).sort()).toEqual([
+          "execution-only", "shared", "wait-only",
+        ]);
+        const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((row) => String(row.detail));
+        expect(plan).toContain("SEARCH app_inbox_items USING COVERING INDEX idx_app_inbox_execution_task (app_id=? AND execution_task_id=?)");
+        expect(plan).toContain("SEARCH app_inbox_items USING COVERING INDEX idx_app_inbox_waiting (waiting_on_kind=? AND waiting_on_id=?)");
+        expect(plan).toContain("SEARCH inbox USING INTEGER PRIMARY KEY (rowid=?)");
+        expect(plan.some((step) => step.includes("idx_app_inbox_conversation"))).toBe(false);
+        await waitUntil(() => updates.length === 3);
+        expect(updates).toHaveLength(3);
+        expect(updates).toEqual(expect.arrayContaining([
+          { appId: "evaluation", conversationId: "execution-only" },
+          { appId: "evaluation", conversationId: "shared" },
+          { appId: "evaluation", conversationId: "wait-only" },
+        ]));
+      } finally {
+        prepare.mockRestore();
+      }
+    },
+  );
+
   it("emits one Conversation update when human work changes", async () => {
     const mayDir = join(root, "may.app");
     mkdirSync(mayDir, { recursive: true });

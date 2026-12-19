@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -704,6 +704,33 @@ describe("App task reconciler state", () => {
     expect(attempt?.sessionId).toBeUndefined();
     expect(attempt?.lease?.sessionId).toBeUndefined();
     expect(Date.parse(attempt?.lease?.expiresAt ?? "")).toBeGreaterThan(Date.now());
+  });
+
+  it("admits child input without sibling or attempt-history scans and preserves readiness", () => {
+    const { config, store } = fixture();
+    const children = ["running", "idle", "sibling"].map((id) => ({ ...intent(), id }));
+    for (const child of children) {
+      observeAppTaskIntent(config, { intent: child, appAgent: "app-owner" });
+      const claim = claimObservedAppTask(config, { taskId: child.id, appAgent: "app-owner", handler: "workflow:known-workflow" });
+      if (claim.kind !== "claimed") throw new Error("expected historical claim");
+      expect(releaseStaleAppTaskResult(config, claim).status).toBe("released");
+    }
+    const running = claimObservedAppTask(config, { taskId: "running", appAgent: "app-owner", handler: "workflow:known-workflow" });
+    if (running.kind !== "claimed") throw new Error("expected running claim");
+    expect(store.readAttempt(running.attemptId)?.state).toBe("running");
+    expect(store.readTask("idle")?.status.phase).toBe("pending");
+    const prepare = spyOn(store.db, "prepare");
+    try {
+      for (const child of children.slice(0, 2))
+        observeAppTaskIntent(config, { intent: child, appAgent: "app-owner", trigger: { type: "sample.feedback", data: {} } });
+      const queries = prepare.mock.calls.map(([sql]) => sql);
+      expect(queries.some((sql) => /SELECT\b[\s\S]*?\bFROM\s+app_task_relations/i.test(sql))).toBe(false);
+      expect(queries.join("\n")).not.toMatch(/ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY task_id/i);
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(store.db.prepare("SELECT task_id, ready FROM app_tasks WHERE app_id = ? AND task_id IN (?, ?) ORDER BY task_id")
+      .all(store.appId, "running", "idle")).toEqual([{ task_id: "idle", ready: 1 }, { task_id: "running", ready: 0 }]);
   });
 
   it("writes only attempts changed by a reconciliation", () => {
@@ -5602,7 +5629,7 @@ describe("App task reconciler state", () => {
     ).toMatchObject([{ conditionId: "pipeline:run-42", taskId: "pipeline-monitor" }]);
   });
 
-  it("wakes every task linked to the same typed Condition", () => {
+  it("wakes every task watching the same subject through its own Task-owned Condition", () => {
     const { config } = fixture();
     const intents = ["pipeline-a", "pipeline-b"].map((id) => ({
       ...intent("monitor"),
@@ -5621,7 +5648,7 @@ describe("App task reconciler state", () => {
         summary: "waiting for the shared dependency",
         conditions: [
           {
-            id: "shared-dependency",
+            id: `dependency:${taskIntent.id}`,
             type: "project.task.reconciled",
             subject: "task:dependency-shared",
             expected: "done",
@@ -5637,7 +5664,11 @@ describe("App task reconciler state", () => {
         state: "converged",
       }).map((wake) => wake.taskId),
     ).toEqual(["pipeline-a", "pipeline-b"]);
-    expect(readTaskSnapshot(config).conditions?.["shared-dependency"]).toMatchObject({
+    expect(readTaskSnapshot(config).conditions?.["dependency:pipeline-a"]).toMatchObject({
+      metadata: { generation: 1, resourceVersion: 2 },
+      status: { observedGeneration: 1, state: "true" },
+    });
+    expect(readTaskSnapshot(config).conditions?.["dependency:pipeline-b"]).toMatchObject({
       metadata: { generation: 1, resourceVersion: 2 },
       status: { observedGeneration: 1, state: "true" },
     });
@@ -5651,7 +5682,8 @@ describe("App task reconciler state", () => {
       if (resumed.kind !== "claimed") throw new Error("expected resumed claim");
       completeAppTask(config, resumed, { summary: `${taskIntent.id} converged` });
     }
-    expect(readTaskSnapshot(config).conditions?.["shared-dependency"]).toBeUndefined();
+    expect(readTaskSnapshot(config).conditions?.["dependency:pipeline-a"]).toBeUndefined();
+    expect(readTaskSnapshot(config).conditions?.["dependency:pipeline-b"]).toBeUndefined();
   });
 
   it("keeps continuous demand across convergence, fans out changes, and retires after terminal delivery", () => {
@@ -5659,8 +5691,8 @@ describe("App task reconciler state", () => {
     const intents = ["watch-a", "watch-b"].map((id) => ({
       ...intent("monitor"), id, outcome: `Watch ${id}`,
     }));
-    const condition = () => ({
-      id: "pull-request:shared",
+    const condition = (taskId: string) => ({
+      id: `pull-request:${taskId}`,
       type: "pull-request.state",
       subject: "resource:repo#42",
       expected: { source: "app:github:observer:pull-request", repository: "hao1939/may-agent" },
@@ -5672,7 +5704,7 @@ describe("App task reconciler state", () => {
       });
       if (claim.kind !== "claimed") throw new Error("expected claim");
       deferAppTask(config, claim, {
-        disposition: "waiting", summary: "watching the pull request", conditions: [condition()],
+        disposition: "waiting", summary: "watching the pull request", conditions: [condition(taskIntent.id)],
       });
     }
     const demand = observationDemandReader(store.db);
@@ -5712,14 +5744,15 @@ describe("App task reconciler state", () => {
     const terminal = { ...next, state: "closed", closed: true };
     expect(trackAppTaskConditionEvent(config, { ...terminal, source: "app:other:observer:pull-request" })).toEqual([]);
     expect(trackAppTaskConditionEventForTasks(config, terminal, ["watch-a"]).map((wake) => wake.taskId)).toEqual(["watch-a"]);
-    expect(readTaskSnapshot(config).conditions?.["pull-request:shared"]?.status.state).toBe("false");
+    expect(readTaskSnapshot(config).conditions?.["pull-request:watch-a"]?.status.state).toBe("true");
+    expect(readTaskSnapshot(config).conditions?.["pull-request:watch-b"]?.status.state).toBe("false");
     expect(demand("pull-request.state", "app:github:observer:pull-request", "", 10)).toEqual([
       { subject: "resource:repo#42" },
     ]);
-    expect(matchingAppTaskConditionTaskIds(config, terminal)).toEqual(["watch-a", "watch-b"]);
+    expect(matchingAppTaskConditionTaskIds(config, terminal)).toEqual(["watch-b"]);
     expect(trackAppTaskConditionEventForTasks(config, terminal, ["watch-a"])).toEqual([]);
     expect(trackAppTaskConditionEventForTasks(config, terminal, ["watch-b"]).map((wake) => wake.taskId)).toEqual(["watch-b"]);
-    expect(readTaskSnapshot(config).conditions?.["pull-request:shared"]?.status.state).toBe("true");
+    expect(readTaskSnapshot(config).conditions?.["pull-request:watch-b"]?.status.state).toBe("true");
     expect(matchingAppTaskConditionTaskIds(config, terminal)).toEqual([]);
 
     for (const taskIntent of intents) {
@@ -5876,7 +5909,7 @@ describe("App task reconciler state", () => {
     expect(readTaskSnapshot(config).conditions?.ordinary?.status).toMatchObject({ state: "true" });
   });
 
-  it("rejects changing a shared Condition specification", () => {
+  it("rejects linking a Condition ID already owned by another Task or continuous mode on human Conditions", () => {
     const { config } = fixture();
     const firstIntent = { ...intent("monitor"), id: "pipeline-a" };
     const secondIntent = { ...intent("monitor"), id: "pipeline-b" };
@@ -5891,33 +5924,43 @@ describe("App task reconciler state", () => {
       handler: "workflow:known-workflow",
     });
     if (first.kind !== "claimed" || second.kind !== "claimed") throw new Error("expected claims");
+    const sharedSpec = {
+      id: "shared-session",
+      type: "session.end",
+      subject: "session:first",
+      expected: "done",
+    };
     deferAppTask(config, first, {
       disposition: "waiting",
-      summary: "waiting for shared session",
-      conditions: [
-        {
-          id: "shared-session",
-          type: "session.end",
-          subject: "session:first",
-          expected: "done",
-        },
-      ],
+      summary: "waiting for session",
+      conditions: [sharedSpec],
     });
+
+    // Rejects sharing even when the Condition specification is identical.
+    expect(() =>
+      deferAppTask(config, second, {
+        disposition: "waiting",
+        summary: "attempted identical shared wait",
+        conditions: [sharedSpec],
+      }),
+    ).toThrow("already linked to another task");
 
     expect(() =>
       deferAppTask(config, second, {
         disposition: "waiting",
-        summary: "attempted conflicting wait",
+        summary: "attempted continuous human wait",
         conditions: [
           {
-            id: "shared-session",
-            type: "session.end",
-            subject: "session:other",
-            expected: "done",
+            id: "human-continuous",
+            type: "project.approval.submitted",
+            subject: "approvalId:42",
+            expected: { field: "decision", anyOf: ["approve"] },
+            owner: "human",
+            mode: "continuous",
           },
         ],
       }),
-    ).toThrow("already linked to another task with a different specification");
+    ).toThrow("with human owner cannot use continuous mode");
   });
 
   it("does not silently reopen an unchanged satisfied Condition", () => {

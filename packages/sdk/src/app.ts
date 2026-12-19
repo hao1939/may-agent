@@ -18,7 +18,7 @@ export {
 } from "./task.js";
 export type {
   Condition, ResourceCreator, TaskRevision, TaskAcceptanceBasis, TaskAction,
-  TaskAppRequest, TaskCondition, TaskRequestCondition, TaskExecutorName, TaskIntent,
+  TaskAppRequest, TaskCondition, TaskRequestCondition, TaskWatchCondition, TaskExecutorName, TaskIntent,
   TaskPriority, TaskStatus, TaskClosure, TaskReconcileResult, TaskChanges,
   TaskCommunication, TaskInput, TaskChangeReceipt, TaskReconcileState,
   TaskVerificationContext, TaskVerificationResult, TaskVerifier, TaskReconcileAdmission,
@@ -248,6 +248,8 @@ export type AppTaskInput<TData = unknown> = {
 
 export type AppTaskAttachment =
   | { kind: "existing"; taskId: string }
+  /** Create with this intent only when absent; otherwise attach input without revising the retained Task. */
+  | { kind: "create-if-absent"; intent: TaskIntent }
   | {
       kind: "desired";
       intent: TaskIntent;
@@ -357,6 +359,20 @@ export type AppTaskBlockedResultContext = {
 
 /** Optional durable-task policy. Mechanics and storage remain host-private. */
 export type AppTaskPolicy = {
+  /** Allow the direct App owner to requeue another exhausted Task in this App once per target generation. */
+  ownerRetry?: boolean;
+  /** Pure installed policy for direct managed agents in Git Apps. Returning false
+   * uses local refs for the isolated worktree; it does not establish remote freshness. */
+  refreshAgentRemote?: (task: Readonly<TaskIntent>) => boolean;
+  /** Opt in only where all attempts sharing a Pi session may share access and retention.
+   * Change scope when access changes. The Host may refuse unsafe reuse. */
+  piSession?: {
+    scope: string;
+    retention: "session";
+    /** Omit to resume compatible sessions. A chooser may return "reset" to start
+     * a new reusable session or undefined to opt this Task out of sharing. */
+    choose?: (input: Readonly<Pick<TaskAttempt, "task" | "role" | "events" | "previousAttempt">>) => "resume" | "reset" | undefined;
+  };
   validateAction?: (action: TaskAction) => string | null;
   /** Optional App-specific semantic admission for externally observable waits. */
   validateCondition?: (condition: Condition) => string | null;

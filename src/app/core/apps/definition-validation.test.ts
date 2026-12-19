@@ -40,6 +40,15 @@ describe("App input validation", () => {
     ]),
   });
 
+  it("allows default Pi resume only with an explicit scope and shared retention", () => {
+    const piSession = { scope: "review", retention: "session" };
+    expect(validateAppDefinition({ ...definition, tasks: { piSession } })).toEqual([]);
+    for (const change of [{ scope: " " }, { retention: undefined }, { choose: "resume" }, { choose: null }]) {
+      expect(validateAppDefinition({ ...definition, tasks: { piSession: { ...piSession, ...change } } }).join())
+        .toContain("piSession");
+    }
+  });
+
   it("reports the selected input's field, not another variant's discriminator", () => {
     expect(() => assertValidAppInput(definition, { kind: "inspect", data: {} })).toThrow(
       "Invalid input for App research at /data: must have required properties url",

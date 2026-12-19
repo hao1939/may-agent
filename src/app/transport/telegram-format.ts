@@ -341,32 +341,17 @@ export function renderTelegramTaskUpdate(task: HumanTaskView): string {
 
 export function renderTelegramSingleTodoNotification(proposal: HumanTaskView): string {
   const displayedApproval = approvalProposalForTask(proposal);
-  const decisionAction = displayedApproval ? displayedApproval.requestedAction : null;
   const otherActions = displayedApproval
-    ? humanConditionActions(proposal, approvalProposalForTask(proposal)?.conditionId)
+    ? humanConditionActions(proposal, displayedApproval.conditionId)
     : [];
-  if (decisionAction) {
-    return [
-      "Needs your decision",
-      `Purpose\n${proposal.outcome}`,
-      `Decision needed\n${decisionAction}`,
-      `How to respond\n${replyInstruction(proposal, displayedApproval?.conditionId)}`,
-      ...(otherActions.length > 0
-        ? [
-            "Other action needed (separate from this decision)",
-            otherActions.join("\n\n"),
-            "Reply separately with the requested answer or completion evidence.",
-          ]
-        : []),
-      "Use Details for the current state and evidence.",
-    ].join("\n\n");
-  }
   return [
-    "Needs your action",
-    `Purpose\n${proposal.outcome}`,
-    `Action needed\n${fullHumanActionText(proposal)}`,
-    `How to respond\n${replyInstruction(proposal)}`,
-    "Use Details for the current state and evidence.",
+    displayedApproval ? "Needs your decision" : "Needs your action",
+    displayedApproval?.requestedAction ?? fullHumanActionText(proposal),
+    "How to respond\nReply here with the exact answer or evidence requested. Questions and changes are feedback, not completion.",
+    ...(otherActions.length > 0
+      ? ["Other action needed (separate from this decision)", otherActions.join("\n\n"), "Reply separately for this action."]
+      : []),
+    "Details: goal, status and evidence.",
   ].join("\n\n");
 }
 

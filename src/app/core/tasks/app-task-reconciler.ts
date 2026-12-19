@@ -1,8 +1,10 @@
 import { currentProcessInstance, isProcessInstanceAlive } from "../../../lib/process-identity.js";
+import { isHumanActionOwner } from "./human-condition.js";
 import type { PendingTaskSettlement } from "./result.js";
 import { attemptSessionIds, pendingTaskWorkspaceConstraint } from "./app-task-state.js";
 import type { TaskWorkspaceConstraint } from "./workspace.js";
 import { isDeepStrictEqual } from "node:util";
+import { applyDeliveryJudgment } from "../state/terminal-delivery.js";
 import { stateTransaction } from "../../../lib/db/transaction.js";
 import { CONDITION_RECOVERY_INTERVAL_MS, taskEventPredatesReopening } from "./app-task-state.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -29,7 +31,15 @@ import {
   type TaskTree,
 } from "./app-task-store.js";
 import { resolveAppTaskOutputPaths } from "./app-task-output-paths.js";
-import { taskReviewAt, pendingTaskExecutionRetryAt, taskAdmissionRetryDelay, taskExecutionRetryDelay, taskExecutionRetryExhausted } from "./app-task-state.js";
+import {
+  MODEL_RATE_LIMITED_REASON,
+  pendingTaskExecutionRetryAt,
+  taskAdmissionRetryDelay,
+  taskExecutionRetryDelay,
+  taskExecutionRetryExhausted,
+  taskRateLimitRetryDelay,
+  taskReviewAt,
+} from "./app-task-state.js";
 import type {
   AppTaskCondition as AppTaskCondition,
   AppTaskAttempt as AppTaskAttempt,
@@ -591,6 +601,7 @@ function finishAttempt(
       if (attempt.acceptedResult) delete attempt.unacceptedResult;
       resource.status.executionFailures = undefined;
       resource.status.executionFailureAttemptId = null;
+      resource.status.rateLimitDeferrals = undefined;
       resource.status.executionRetryAt = undefined;
       resource.status.retryExhausted = undefined;
     }
@@ -887,7 +898,6 @@ function unlinkExactTaskCondition(tree: TaskTree, taskId: string, conditionId: s
   touchResource(resource, {
     conditionIds: resource.status.conditionIds.filter((id) => id !== conditionId),
   });
-  // A shared Condition remains available to every other linked Task.
   pruneUnlinkedConditions(tree);
 }
 
@@ -938,8 +948,8 @@ function materializeWaitingConditions(
     const linkedToAnotherTask = Object.values(tree.resources ?? {}).some(
       (resource) => resource.metadata.id !== taskId && resource.status.conditionIds?.includes(id),
     );
-    if (current && !sameSpec && linkedToAnotherTask) {
-      throw new Error(`Condition ${id} is already linked to another task with a different specification`);
+    if (current && linkedToAnotherTask) {
+      throw new Error(`Condition ${id} is already linked to another task`);
     }
     // Changing when to consider progress does not invalidate the observed fact.
     const { progress: _oldInterest, ...oldObservationSpec } = savedSpec ?? {};
@@ -1302,10 +1312,16 @@ export function observeAppTaskIntent(
   if (input.admissionKey !== undefined && !admissionKey) {
     throw new Error("Task admission key must be non-empty when provided");
   }
-  const tree = config.resourceStore.readTaskContext({
-    taskIds: [input.intent.id, input.intent.parentId, ...(input.intent.dependsOn ?? [])],
-    ...(admissionKey ? { admissionIds: [admissionKey] } : {}),
-  });
+  const tree = config.resourceStore.readTaskContext(
+    {
+      taskIds: [input.intent.id, input.intent.parentId, ...(input.intent.dependsOn ?? [])],
+      ...(admissionKey ? { admissionIds: [admissionKey] } : {}),
+    },
+    { includeHistory: false, childLimit: 0 },
+  );
+  const currentAttemptId = tree.resources?.[input.intent.id]?.status.currentAttemptId;
+  const currentAttempt = currentAttemptId ? config.resourceStore.readAttempt(currentAttemptId) : null;
+  if (currentAttempt) tree.attempts = { [currentAttempt.metadata.id]: currentAttempt };
   // Preserve the established admission hash encoding while exposing only agent to Apps.
   const { agent: authoredAgent, ...requirements } = input.intent;
   const requestHash = createHash("sha256")
@@ -2103,7 +2119,8 @@ export function retryFailedAppTask(
     ? config.resourceStore.readAttempt(resource.status.retryExhausted.attemptId)
     : latestTaskAttempt(tree, input.taskId, input.expectedGeneration);
   const unsuccessful = attempt?.state === "failed" ||
-    (attempt?.state === "completed" && attempt.acceptedResult?.state === "incomplete");
+    (attempt?.state === "completed" && attempt.acceptedResult?.state === "incomplete") ||
+    (attempt?.state === "interrupted" && attempt.failureReason === MODEL_RATE_LIMITED_REASON);
   if (!attempt || !unsuccessful || resource.status.currentAttemptId) {
     throw new Error(
       `Task ${input.appId}/${input.taskId} is not eligible for retry: its current generation has no completed failed attempt`,
@@ -2118,6 +2135,7 @@ export function retryFailedAppTask(
     phase: "pending",
     executionFailures: undefined,
     executionFailureAttemptId: null,
+    rateLimitDeferrals: undefined,
     executionRetryAt: undefined,
     retryExhausted: undefined,
     observedGeneration: Math.max(0, resource.metadata.generation - 1),
@@ -2451,7 +2469,8 @@ function failedExecutionState(
 ): Partial<AppTaskResource["status"]> {
   // Spec changes are not evidence that the failed operation recovered.
   const failures = (executionFailureSequence(config, resource).executionFailures ?? 0) + 1;
-  const limit = resource.status.retryExhausted?.limit ?? config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
+  const limit = attempt.failureReason === "UnsafeTaskWorkspace" ? 1
+    : resource.status.retryExhausted?.limit ?? config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
   const exhausted = limit !== "unlimited" && failures >= limit;
   if (exhausted) attempt.retryExhausted = {
     generation: attempt.taskGeneration, attemptId: attempt.metadata.id,
@@ -2461,6 +2480,7 @@ function failedExecutionState(
     phase: exhausted ? "attention" : "pending",
     executionFailures: failures,
     executionFailureAttemptId: attempt.metadata.id,
+    rateLimitDeferrals: undefined,
     retryExhausted: attempt.retryExhausted,
     executionRetryAt: exhausted || resource.status.freshHumanInput
       ? undefined : Date.parse(now) + taskExecutionRetryDelay(failures),
@@ -3170,6 +3190,40 @@ export function deferAppTaskExecution(
   });
 }
 
+/** Defer an attempt interrupted by upstream LLM provider 429 saturation without spending executionFailures. */
+export function deferRateLimitedAppTaskAttempt(
+  config: AppTaskContext,
+  claim: AppTaskClaim,
+  failure: string,
+  facts?: string[],
+): { status: "deferred" | "superseded"; summary: string; retryAt: number | null } {
+  return stateTransaction(config.resourceStore.db, () => {
+    const tree = config.resourceStore.readTaskContext({ taskIds: [claim.taskId] });
+    const match = matchingClaimAttempt(tree.resources?.[claim.taskId], tree.attempts?.[claim.attemptId], claim);
+    if (!match) return { status: "superseded", summary: failure, retryAt: null };
+    const { resource, attempt } = match;
+    const scope = beginResourceMutationScope(tree, claim, []);
+    const now = new Date().toISOString();
+    const exhausted = taskExecutionRetryExhausted(resource);
+    const rateLimitDeferrals = (resource.status.rateLimitDeferrals ?? 0) + 1;
+    const retryAt = exhausted || resource.status.freshHumanInput
+      ? undefined : Date.parse(now) + taskRateLimitRetryDelay(rateLimitDeferrals);
+    restoreAttemptEvents(tree, claim.taskId, resource, attempt, now);
+    finishAttempt(tree, resource, "interrupted", [failure, ...(facts ?? [])].join("\n"), now);
+    attempt.failureReason = MODEL_RATE_LIMITED_REASON;
+    delete attempt.lease;
+    touchResource(resource, {
+      phase: exhausted ? "attention" : "pending",
+      rateLimitDeferrals,
+      executionRetryAt: retryAt,
+      currentAttemptId: undefined,
+      summary: failure,
+    });
+    commitTaskMutation(config, tree, { resourceMutation: finishResourceMutationScope(scope, tree) });
+    return { status: "deferred", summary: failure, retryAt: resource.status.executionRetryAt ?? null };
+  });
+}
+
 /** Record an execution failure, not a stale-result rejection. Preserve all unaccepted input. */
 export function failAppTaskAttempt(
   config: AppTaskContext,
@@ -3189,6 +3243,7 @@ export function failAppTaskAttempt(
   const { resource, attempt } = match;
   const mutationScope = beginResourceMutationScope(tree, claim, []);
   const now = new Date().toISOString();
+  attempt.failureReason = details.reason ?? "HandlerExecutionFailed";
   const retry = failedExecutionState(config, resource, attempt, now);
   const admissions = inputOutcomeAdmissions(config, tree, claim,
     attempt.retryExhausted ? { report: true } : {}, "failure").writes;
@@ -3196,7 +3251,6 @@ export function failAppTaskAttempt(
     ? `Automatic retries exhausted; owner repair or explicit retry required. ${failure}` : failure;
   restoreAttemptEvents(tree, claim.taskId, resource, attempt, now);
   finishAttempt(tree, resource, "failed", failure, now);
-  attempt.failureReason = details.reason ?? "HandlerExecutionFailed";
   if (details.unacceptedResult) attempt.unacceptedResult = structuredClone(details.unacceptedResult);
   touchResource(resource, {
     ...retry,
@@ -3630,6 +3684,9 @@ function validateConditions(
     if (owner !== "human" && !/^[a-z][a-z0-9-]*:[^\s:]+$/.test(owner)) {
       throw new Error(`Handler result Condition ${identity} owner must be a canonical kind:identity`);
     }
+    if (isHumanActionOwner(owner) && condition.mode === "continuous") {
+      throw new Error(`Handler result Condition ${identity} with human owner cannot use continuous mode`);
+    }
   }
 }
 
@@ -3669,6 +3726,7 @@ function applyTaskActions(
       phase: "pending",
       executionFailures: undefined,
       executionFailureAttemptId: null,
+      rateLimitDeferrals: undefined,
       executionRetryAt: undefined,
       retryExhausted: undefined,
       observedGeneration: Math.max(0, resource.metadata.generation - 1),
@@ -4025,11 +4083,18 @@ export function completeAppTask(
     hostCompletion: input.hostCompletion,
     conversation: input.conversation === true,
   });
-  commitTaskMutation(config, tree, { resourceMutation: {
+  const commit = () => commitTaskMutation(config, tree, { resourceMutation: {
     ...resourceMutation,
     admissions,
     ...(closure ? { cancellations: [closure] } : {}),
   } });
+  const judgment = match.attempt.acceptedResult.result?.deliveryJudgment;
+  if (judgment && match.attempt.owner === config.agent) {
+    stateTransaction(config.resourceStore.db, () => {
+      commit();
+      applyDeliveryJudgment(config, claim.attemptId, judgment);
+    });
+  } else commit();
   return {
     status: "applied",
     actionsApplied,

@@ -1,6 +1,6 @@
-import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import * as os from "node:os";
-import { isAbsolute, join, matchesGlob, relative, resolve, resolve as resolvePath, sep } from "node:path";
+import { dirname, isAbsolute, join, matchesGlob, relative, resolve, resolve as resolvePath, sep } from "node:path";
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const NARROW_NO_BREAK_SPACE = "\u202F";
@@ -300,6 +300,24 @@ function findAgentTreePath(absolutePath: string, projectRoot: string): AgentTree
   return undefined;
 }
 
+function resolveCanonicalCandidatePath(inputPath: string, depth = 0): string {
+  const lexical = resolve(inputPath);
+  if (depth > 16) return lexical;
+  try {
+    return realpathSync(lexical);
+  } catch {
+    const stat = lstatSync(lexical, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      const target = resolve(dirname(lexical), readlinkSync(lexical));
+      return resolveCanonicalCandidatePath(target, depth + 1);
+    }
+    const parent = dirname(lexical);
+    if (parent === lexical) return lexical;
+    const canonicalParent = resolveCanonicalCandidatePath(parent, depth + 1);
+    return resolve(canonicalParent, relative(parent, lexical));
+  }
+}
+
 export function checkCrossEditGuard(
   absolutePath: string,
   agentName: string | undefined,
@@ -312,20 +330,46 @@ export function checkCrossEditGuard(
     blocked: true,
     message: `WRITE BLOCKED: Agent '${agentName}' has no declared permission to modify ${rel}. Report the blocked path and reason to your caller; do not bypass the guard.`,
   });
-  const absolutePaths = [resolve(absolutePath)];
+  const lexicalAbs = resolve(absolutePath);
+  const canonicalAbs = resolveCanonicalCandidatePath(lexicalAbs);
+  const baseRoot = resolve(policy?.root ?? projectRoot);
+  const canonicalBaseRoot = resolveCanonicalCandidatePath(baseRoot);
   const execution = policy?.execution;
-  if (execution && isInsidePath(resolve(absolutePath), resolve(execution.root))) {
-    absolutePaths.push(resolve(execution.sourceRoot, relative(resolve(execution.root), resolve(absolutePath))));
+  const execRoot = execution ? resolve(execution.root) : undefined;
+  const canonicalExecRoot = execRoot ? resolveCanonicalCandidatePath(execRoot) : undefined;
+  const canonicalSourceRoot = execution ? resolveCanonicalCandidatePath(resolve(execution.sourceRoot)) : undefined;
+
+  const effectiveLexical =
+    execution && execRoot && isInsidePath(lexicalAbs, execRoot)
+      ? resolve(execution.sourceRoot, relative(execRoot, lexicalAbs))
+      : lexicalAbs;
+  const effectiveCanonical =
+    execution && canonicalExecRoot && canonicalSourceRoot && isInsidePath(canonicalAbs, canonicalExecRoot)
+      ? resolve(canonicalSourceRoot, relative(canonicalExecRoot, canonicalAbs))
+      : canonicalAbs;
+
+  const lexicalRel = relative(baseRoot, effectiveLexical).split(sep).join("/");
+  const canonicalRel = relative(canonicalBaseRoot, effectiveCanonical).split(sep).join("/");
+  const paths = [...new Set([lexicalRel, canonicalRel])].filter(
+    (path) => path !== ".." && !path.startsWith("../"),
+  );
+  const absolutePaths = [...new Set([effectiveLexical, effectiveCanonical])];
+
+  // The policy and shared model catalog are operator-owned; file-tool grants cannot rewrite them.
+  if (paths.includes("shared/file-write-policy.json") || paths.includes("shared/models.json")) return deny();
+  const canonicalInScope = isInsidePath(effectiveCanonical, canonicalBaseRoot);
+  const agentGrantPatterns =
+    policy?.grants.filter((grant) => grant.writers.includes(agentName)).flatMap((grant) => grant.paths) ?? [];
+  if (
+    canonicalInScope &&
+    agentGrantPatterns.length > 0 &&
+    paths.length > 0 &&
+    paths.every((path) => agentGrantPatterns.some((pattern) => matchesGlob(path, pattern)))
+  ) {
+    return { blocked: false };
   }
-  const paths = [...new Set(absolutePaths)]
-    .map((path) => relative(resolve(policy?.root ?? projectRoot), path).split(sep).join("/"))
-    .filter((path) => path !== ".." && !path.startsWith("../"));
-  // The policy itself is operator-owned. A file-tool grant cannot rewrite its own authority.
-  if (paths.includes("shared/file-write-policy.json")) return deny();
   const matches = (patterns: readonly string[]) =>
     patterns.some((pattern) => paths.some((path) => matchesGlob(path, pattern)));
-  if (policy?.grants.some((grant) => grant.writers.includes(agentName) && matches(grant.paths)))
-    return { blocked: false };
   if (policy && matches(policy.protectedPaths)) return deny();
   if (
     [
@@ -336,10 +380,17 @@ export function checkCrossEditGuard(
     ].some((path) => paths.includes(path) || rel === path)
   )
     return deny();
-  const target =
-    (policy?.root ? absolutePaths.map(path => findAgentTreePath(path, policy.root)).find(Boolean) : undefined) ??
-    findAgentTreePath(resolve(absolutePath), projectRoot);
-  if (!target || !PROTECTED_FILENAMES.has(target.fileName)) return { blocked: false };
-  if (target.fileName === "agent.json" || target.targetDir !== agentName) return deny();
+  const targets = (
+    policy?.root
+      ? absolutePaths.flatMap((path) => [findAgentTreePath(path, baseRoot), findAgentTreePath(path, canonicalBaseRoot)])
+      : absolutePaths.flatMap((path) => [
+          findAgentTreePath(path, resolve(projectRoot)),
+          findAgentTreePath(path, resolveCanonicalCandidatePath(projectRoot)),
+        ])
+  ).filter((item): item is NonNullable<typeof item> => Boolean(item));
+  for (const target of targets) {
+    if (!PROTECTED_FILENAMES.has(target.fileName)) continue;
+    if (target.fileName === "agent.json" || target.targetDir !== agentName) return deny();
+  }
   return { blocked: false };
 }

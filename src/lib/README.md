@@ -39,6 +39,13 @@ cover the assignment, effective tools, real reads and corrective finish feedback
 Provider replies in these fixtures are scripted. They verify execution contracts;
 unscripted model judgment and installed App activation need separate evidence.
 
+At direct Task workflow entry, `input.prompt` is a short invocation instruction
+plus resolved output paths when declared, not a serialized Task. Use `ctx.task`
+for the assignment, `ctx.input.data` for procedure arguments, `ctx.workspace`
+for roots and `ctx.reconciliation` for claimed and continuing events, children,
+waits and previous attempts. Migrate workflows that consume the former narrative
+before upgrading. Standalone and nested calls retain their caller's prompt.
+
 A Task binding supplies identity, fencing and background to bounded helpers.
 Only the owning Task invocation receives its reconciliation tool from the
 managed-agent adapter. A helper's generic `finish` returns its contribution to
@@ -202,9 +209,25 @@ their contract before changing an entry path.
 | Source | When read | Purpose |
 | --- | --- | --- |
 | `app/adapters/executors/task-context.ts` | Attempt starts | Bind the exact Task/attempt and its scoped capabilities; keep the supplied assignment, events, waits and related work |
-| `task-workspace-context.ts` | Once per attempt | Write `TASK.md`, the supplied snapshot and capability catalog as discovery links |
-| `agent-execution.ts` | Execution preparation | Combine identity, explicit context preparation, skills and tools; preserve the original assignment for evidence |
+| `task-decision-context.ts` | Managed owner entry | Record the original assignment, binding and input keys for session evidence and explicit context preparation |
+| `agent-execution.ts` | Execution preparation | Combine the call instruction, explicit context preparation, skills and tools |
 | `task-decision-context.ts` | Before each model call, after compaction | Refresh current Task facts and append a disposable brief with links to larger detail |
+
+The managed adapter supplies the owner's decision provider alongside its
+invocation tools. Helpers inherit scoped Task facts, not that provider or its
+reader. The session source is telemetry, not a rendering policy. The SDK uses
+the caller's default prompt when a preparer returns the original assignment
+unchanged, and preserves a distinct rendering. Neither replaces the receipt.
+
+The decision brief supplies claimed and continuing events separately from
+unclaimed input, plus waits, children, the installed App catalog and prior
+attempt evidence. Its existing content-addressed detail replaces the temporary
+input spill file. If the owner lacks a file reader or the snapshot write fails,
+inline the claimed batch up to 8 KiB. For larger batches the owner receives
+`read_assigned_input` even if the detail write fails. It reads only the fixed
+claim in bounded pages, including events without input keys. `task_inspect`
+can retrieve individual admissions but not that entire batch. The brief uses
+the reader bound at entry rather than measuring the claim again on every turn.
 
 A refresh failure keeps the last successful read, or the attempt-start snapshot,
 with its scope and failure visible. A generation mismatch does not substitute new
@@ -221,10 +244,70 @@ them; only conversation history becomes a lossy summary. Provider integrations
 read the effective prompt and tools with Pi's transcript helpers. Progress and
 returned execution history continue to expose work messages, not system setup.
 
+### Managed transcript storage
+
+A Task is the goal. A Pi session is its saved history. An attempt is one
+bounded run. `sessionId` remains the individual Host execution reference;
+`piSessionId` identifies the native session. Managed Task owners resume by
+default within an approved shared-retention scope. Without `tasks.piSession`,
+each execution stays independent in `sessions/<executionId>/session.jsonl`.
+Standalone and Gym formats are unchanged.
+
+The installed App grants the scope. No chooser is needed for resume:
+
+```ts
+piSession: {
+  scope: "review",
+  retention: "session",
+}
+```
+
+An optional `choose` callback can request `"resume"`, return `"reset"` to
+start a new reusable session, or return `undefined` to opt a Task out of
+sharing. Omitting the callback is different from returning `undefined`.
+There is no automatic reset schedule. The App may follow an agent preference
+in its accepted result or apply rules to the current claim.
+The agent cannot select a file or grant access. Change the installed scope
+when access changes. Only an exact, settled predecessor
+can resume. A sessionless failed retry cannot bypass cleanup of a live owner.
+Custom preparers, communication and oversized or truncated claims stay fresh.
+New observations enter the Pi user message. The current Task brief restores
+them only if compaction drops that entry. Assignment, continuing work,
+settlement and authority still refresh on each provider call.
+
+For this opt-in only, `pi.jsonl` is one native file with a hard link in
+each participating execution directory. Execution reads expose only the
+byte range recorded in that directory's `meta.json`. Earlier entries remain
+on disk until the last link expires. Use only on filesystems supporting
+hard links and where the whole session can share retention and access.
+Anyone with direct filesystem access to a link can read the whole session.
+Never use this for independently expiring or differently scoped inputs.
+Reset creates a separate file without deleting earlier evidence.
+
+The default loop uses Pi's `Agent` and `SessionManager` directly. May
+prepares the current tools, stops the turn on accepted finish and redacts
+before appending through `createManagedTranscript`. The SDK still decides
+when and how to compact. Its summary and context edits go into the native
+file, not a separate rolling snapshot. An empty retried answer remains
+audit evidence even when Pi omits it from model context.
+
+Normal completion and crash recovery both seal the invocation's byte range.
+Live and restarted results for shared files use the same bounded audit tail.
+Readers skip malformed lines without repairing or rewriting the original.
+Audit readers unwrap native message entries or accept legacy role records
+without opening files for write. HTTP `rawLine` is the physical line including
+the header in the count; `raw` is the actual line and `parsed` exposes the
+message for existing tool-result consumers. Never use the compacted model
+projection to reconstruct historical actions.
+
 An accepted `finish` ends the invocation through Pi's `finishTurn` hook. Tools
 remaining in that assistant batch are blocked, and queued steering or follow-up
 input remains available for a later invocation. A rejected finish remains
 correctable in the current invocation.
+
+When reading a finish receipt, prefer the admitted canonical output. Otherwise
+interpret a flat Task `state` only when `status` is absent. An explicit
+`status: "blocked"` remains a checkpoint even if the caller also sent a Task state.
 
 ## Agent cooperation tools
 

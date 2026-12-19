@@ -351,6 +351,16 @@ export class AppTaskResourceStore {
       .prepare("DELETE FROM app_task_condition_routes WHERE app_id = ? AND task_id = ?")
       .run(this.appId, resource.metadata.id);
     for (const conditionId of new Set(resource.status.conditionIds ?? [])) {
+      const existingOwner = this.db
+        .prepare(
+          `SELECT task_id FROM app_task_condition_routes
+           WHERE app_id = ? AND condition_id = ? AND task_id <> ?
+           LIMIT 1`,
+        )
+        .get(this.appId, conditionId, resource.metadata.id) as { task_id?: string } | null;
+      if (existingOwner?.task_id) {
+        throw new Error(`Condition ${conditionId} is already linked to another task`);
+      }
       this.db
         .prepare(
           `INSERT OR IGNORE INTO app_task_condition_routes(app_id, task_id, condition_id)
@@ -678,6 +688,17 @@ export class AppTaskResourceStore {
       .prepare("SELECT attempt_json FROM app_task_attempts WHERE app_id = ? AND attempt_id = ?")
       .get(this.appId, attemptId) as { attempt_json?: string } | null;
     return row?.attempt_json ? parseTaskAttempt(row.attempt_json) : null;
+  }
+
+  /** A failed claim with no execution cannot supersede a prior worker's cleanup ownership. */
+  lastSessionAttempt(taskId: string, currentAttemptId: string): AppTaskAttempt | null {
+    const row = this.db.prepare(`
+      SELECT attempt_json FROM app_task_attempts
+      WHERE app_id = ? AND task_id = ? AND attempt_id != ?
+        AND (json_extract(attempt_json, '$.sessionId') IS NOT NULL OR json_array_length(attempt_json, '$.sessionIds') > 0)
+      ORDER BY rowid DESC LIMIT 1
+    `).get(this.appId, taskId, currentAttemptId) as { attempt_json: string } | null;
+    return row ? parseTaskAttempt(row.attempt_json) : null;
   }
 
   /** Upgrade the old mixed counter once, outside the prompt's bounded history. */
@@ -1609,6 +1630,11 @@ export class AppTaskResourceStore {
              state=excluded.state, condition_json=excluded.condition_json`,
           )
           .run(this.appId, condition.metadata.id, condition.status.state, json(condition));
+      }
+      for (const write of mutation.tasks ?? []) {
+        this.db
+          .prepare("DELETE FROM app_task_condition_routes WHERE app_id = ? AND task_id = ?")
+          .run(this.appId, write.resource.metadata.id);
       }
       for (const write of mutation.tasks ?? []) this.putTaskConditionRoutes(write.resource);
       for (const conditionId of new Set(mutation.pruneConditionIds ?? [])) {

@@ -69,7 +69,8 @@ function sourceChip(label, sessionId, rawLine, rawSource, cls = '') {
 
 function sourceLineChip(sessionId, rawLine, rawSource, cls = '') {
   if (!rawLine) return '';
-  return sourceChip(`session.jsonl:${rawLine}`, sessionId, rawLine, rawSource, cls);
+  const file = rawSource?.endsWith('/pi.jsonl') ? 'pi.jsonl' : 'session.jsonl';
+  return sourceChip(`${file}:${rawLine}`, sessionId, rawLine, rawSource, cls);
 }
 
 function rawLineAttr(lines) {

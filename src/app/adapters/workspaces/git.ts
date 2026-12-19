@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, statfs } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, statfs } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import type { AppTaskWorkspace } from "../../core/tasks/app-task-state.js";
-import { TaskWorkspaceDeferredError } from "../../core/tasks/workspace.js";
+import { TaskWorkspaceDeferredError, UnsafeTaskWorkspaceError } from "../../core/tasks/workspace.js";
 import type {
   TaskWorkspaces, PreparedTaskWorkspace, FinalizedTaskWorkspace, InspectedTaskWorkspace,
   TaskWorkspaceInput, TaskWorkspaceAdmission,
@@ -228,19 +228,40 @@ async function checkTaskWorkspaceAdmission(input: TaskWorkspaceInput, options: G
   }
 }
 
-async function worktreeEntries(repoDir: string): Promise<Array<{ path: string; branch?: string; head?: string }>> {
+async function worktreeEntries(repoDir: string): Promise<Array<{ path: string; bare: boolean; branch?: string; head?: string }>> {
   const output = (await git(repoDir, ["worktree", "list", "--porcelain"])).stdout;
   if (!output) return [];
   return output.split(/\n\n+/).flatMap((block) => {
+    const lines = block.split("\n");
     const fields = Object.fromEntries(
-      block.split("\n").flatMap((line) => {
+      lines.flatMap((line) => {
         const offset = line.indexOf(" ");
         return offset > 0 ? [[line.slice(0, offset), line.slice(offset + 1)]] : [];
       }),
     );
     if (!fields.worktree) return [];
-    return [{ path: resolve(fields.worktree), branch: fields.branch, head: fields.HEAD }];
+    return [{ path: resolve(fields.worktree), bare: lines.includes("bare"), branch: fields.branch, head: fields.HEAD }];
   });
+}
+
+// Git lists the main checkout first. Linked worktree IDs need not match
+// directory names; use Git's retained backlink even when a volume is offline.
+async function administrationDirs(repoDir: string, main: string): Promise<Map<string, string>> {
+  const common = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
+  const dirs = new Map([[main, common]]);
+  const root = join(common, "worktrees");
+  const ids = await readdir(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  for (const id of ids) {
+    const dir = join(root, id);
+    const backlink = (await readFile(join(dir, "gitdir"), "utf8")).trimEnd();
+    const path = dirname(resolve(dir, backlink));
+    if (basename(backlink) !== ".git" || dirs.has(path)) throw new Error(`Invalid or duplicate registration: ${dir}`);
+    dirs.set(path, dir);
+  }
+  return dirs;
 }
 
 async function refExists(repoDir: string, ref: string): Promise<boolean> {
@@ -265,14 +286,21 @@ async function headAt(path: string): Promise<string> {
   return (await git(path, ["rev-parse", "HEAD"])).stdout;
 }
 
-async function interruptedOperationBranch(path: string): Promise<string | undefined> {
-  for (const marker of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
-    const markerPath = resolve(path, (await git(path, ["rev-parse", "--git-path", marker])).stdout);
-    if (!existsSync(markerPath)) continue;
-    const branch = (await readFile(markerPath, "utf8")).trim();
-    if (branch) return branch;
+const rebaseMarkers = ["rebase-merge", "rebase-apply"];
+
+async function checkDetached(path: string, branch: string, head: string,
+  unsafe: (state: string) => never): Promise<void> {
+  const ref = `refs/heads/${branch}`;
+  const dir = (await git(path, ["rev-parse", "--absolute-git-dir"])).stdout;
+  for (const marker of rebaseMarkers) {
+    if (!existsSync(join(dir, marker))) continue;
+    const owner = (await readOptional(join(dir, marker, "head-name")))?.trim();
+    if (owner === ref) return; // The executor owns continuation of its interrupted rebase.
+    unsafe(`detached HEAD ${head} during ${marker} for ${owner || "unknown branch"}`);
   }
-  return undefined;
+  // Neither ancestry nor a finalized HEAD proves Task authorship. Even at an
+  // equal tip Git cannot atomically attach HEAD and fence sibling ownership.
+  unsafe(`detached HEAD ${head}; restore the Task checkout manually`);
 }
 
 async function isIntegrated(repoDir: string, metadata: AppTaskWorkspace): Promise<boolean> {
@@ -368,33 +396,59 @@ export async function prepareAppTaskWorkspace(
             : "HEAD");
       const currentBaseCommit = (await git(repoDir, ["rev-parse", baseRef])).stdout;
 
-      let entries = await worktreeEntries(repoDir);
-      let registered = entries.find((entry) => entry.path === path);
-      if (registered && !existsSync(path)) {
-        await git(repoDir, ["worktree", "prune"]);
-        entries = await worktreeEntries(repoDir);
-        registered = entries.find((entry) => entry.path === path);
-      }
+      const entries = await worktreeEntries(repoDir);
+      const registered = entries.find((entry) => entry.path === path);
 
       const branchRef = `refs/heads/${branch}`;
       const branchExists = await refExists(repoDir, branchRef);
       const remoteTaskBranchExists = remoteTaskRef !== undefined && (await refExists(repoDir, remoteTaskRef));
-      const branchRegistration = entries.find((entry) => entry.branch === branchRef && entry.path !== path);
-      if (branchRegistration) {
-        throw new Error(`Task branch ${branch} is already checked out at ${branchRegistration.path}`);
+      const unsafe = (state: string): never => {
+        throw new UnsafeTaskWorkspaceError(
+          `Task workspace ${path}: ${state}; expected ${branch}. Preserve local work, resolve any operation or history conflict and restore exclusive branch ownership here before retrying.`,
+        );
+      };
+      let dirs: Map<string, string> | undefined;
+      for (const entry of entries) {
+        if (entry.path === path || entry.bare) continue;
+        if (entry.branch === branchRef) unsafe(`branch already checked out at ${entry.path}`);
+        // Porcelain reports a detached HEAD while Git still reserves the operation's branch.
+        if (entry.branch) continue;
+        try {
+          dirs ??= await administrationDirs(repoDir, entries[0]!.path);
+          const dir = dirs.get(entry.path) ?? unsafe(`missing administration directory for ${entry.path}`);
+          if (!entry.head || (await readFile(join(dir, "HEAD"), "utf8")).trim() !== entry.head)
+            unsafe(`cannot verify detached worktree at ${entry.path}`);
+          for (const marker of rebaseMarkers) {
+            const owner = (await readOptional(join(dir, marker, "head-name")))?.trim();
+            if (!owner && existsSync(join(dir, marker))) unsafe(`unknown ${marker} ownership at ${entry.path}`);
+            if (owner === branchRef)
+              unsafe(`branch reserved by ${marker} at ${entry.path}`);
+          }
+          const updates = await readOptional(join(dir, "rebase-merge", "update-refs"));
+          if (updates?.split("\n").includes(branchRef)) unsafe(`branch reserved by rebase --update-refs at ${entry.path}`);
+          const bisect = (await readOptional(join(dir, "BISECT_START")))?.trim();
+          if (bisect === branch || bisect === branchRef) unsafe(`branch reserved by bisect at ${entry.path}`);
+        } catch (error) {
+          if (error instanceof UnsafeTaskWorkspaceError) throw error;
+          unsafe(`cannot inspect detached worktree at ${entry.path}: ${String(error)}`);
+        }
       }
-
       if (registered) {
-        const interruptedBranch = registered.branch ? undefined : await interruptedOperationBranch(path);
-        if (registered.branch !== branchRef && interruptedBranch !== branchRef) {
-          throw new Error(
-            `Task workspace ${path} is registered to ${registered.branch ?? "detached HEAD"}, expected ${branch}`,
-          );
+        if (entries.filter(entry => entry.path === path).length !== 1) unsafe("duplicate worktree registrations");
+        if (registered.branch && registered.branch !== branchRef) unsafe(`registered to ${registered.branch}`);
+        // Never prune a missing target: its retained registration may be the
+        // only evidence of an offline checkout or an interrupted operation.
+        const probe = await git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"], true);
+        const common = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout;
+        if (probe.status !== 0 || probe.stdout !== `${common}\n${path}`)
+          unsafe("registered checkout unavailable or mismatched");
+        if (!registered.branch) {
+          if ((await git(path, ["symbolic-ref", "-q", "HEAD"], true)).status !== 1 ||
+              registered.head !== await headAt(path)) unsafe("detached registration does not match checkout");
+          await checkDetached(path, branch, registered.head!, unsafe);
         }
       } else {
-        if (existsSync(path)) {
-          throw new Error(`Task workspace path exists but is not a registered Git worktree: ${path}`);
-        }
+        if (existsSync(path)) unsafe("path exists but is not a registered Git worktree");
         const checkoutCommit = branchExists
           ? (await git(repoDir, ["rev-parse", branchRef])).stdout
           : remoteTaskBranchExists ? (await git(repoDir, ["rev-parse", remoteTaskRef!])).stdout : currentBaseCommit;
@@ -509,6 +563,15 @@ async function inspectWorkspace(
     return {
       ok: true, metadata, removable: false,
       reason: `Task worktree is dirty and was retained for recovery: ${metadata.path}\nBounded git status:\n${status}`,
+    };
+  }
+  // Integration of a detached or unrelated HEAD says nothing about the branch cleanup deletes.
+  const head = await git(metadata.path, ["symbolic-ref", "-q", "HEAD"], true);
+  if (head.status !== 0 || head.stdout !== `refs/heads/${metadata.branch}`) {
+    metadata.disposition = "retained-for-recovery";
+    return {
+      ok: true, metadata, removable: false,
+      reason: `Task worktree is not attached to ${metadata.branch} and was retained for recovery: ${metadata.path}`,
     };
   }
   metadata.disposition = "active";

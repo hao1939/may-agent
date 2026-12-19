@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TaskDetail } from "@may-agent/sdk/app";
-import { createTaskDecisionContext } from "./task-decision-context.js";
+import { createTaskDecisionContext, managedTaskAssignment } from "./task-decision-context.js";
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createFinishTool } from "@may-agent/sdk/runtime";
 import { createAgentRun, restoreAgentMessages } from "@may-agent/sdk/runtime";
@@ -146,6 +146,13 @@ function pendingInputEvent(id: string, message: string, eventId: number) {
     },
   };
 }
+
+test("the managed assignment distinguishes unknown input scope from an explicitly empty claim", () => {
+  const { context } = fixture("unused");
+  expect(JSON.parse(managedTaskAssignment(context))).not.toHaveProperty("inputKeys");
+  context.reconciliation.events.inputs = [];
+  expect(JSON.parse(managedTaskAssignment(context)).inputKeys).toEqual([]);
+});
 
 test("refresh keeps current evidence, independent approval and a scoped last-known fallback", async () => {
   const root = mkdtempSync(join(tmpdir(), "decision-context-"));
@@ -368,6 +375,46 @@ test("large current.result preserves current.summary and current.facts with dedi
   }
 });
 
+
+test("observationsInPrompt maps continued inputs and restores evidence after prompt compaction", async () => {
+  const root = mkdtempSync(join(tmpdir(), "decision-observations-"));
+  try {
+    const f = fixture(root);
+    const current = inputEvent("current", "Current observation must survive compaction", 71);
+    const unrelated = inputEvent("unrelated", "Earlier separate observation", 70);
+    const continuing = inputEvent("continuing", "Still awaiting action", 69);
+
+    f.context.reconciliation.events.items = [unrelated, current];
+    f.context.reconciliation.events.continuedInputs = [current, continuing];
+
+    const read = createTaskDecisionContext(f.context, {
+      canReadDetail: true,
+      observationsInPrompt: true,
+    });
+
+    const before = packet(await read());
+    expect(before.events.attemptInput.itemsInCurrentUserMessage).toBe(2);
+    expect(before.events.attemptInput.continuedInputs[0]).toEqual({
+      observedAt: current.observedAt,
+      currentItemIndex: 1,
+    });
+    expect(before.events.attemptInput.continuedInputs[1]).toEqual(continuing);
+
+    // The prompt's original user turn is no longer included in model context.
+    // The decision brief must therefore restore the underlying observations.
+    f.context.promptCompacted = true;
+    const after = packet(await read());
+
+    expect(after.events.attemptInput.itemsInCurrentUserMessage).toBeUndefined();
+    expect(JSON.stringify(after.events.attemptInput)).toContain("current");
+    expect(JSON.stringify(after.events.attemptInput)).toContain("continuing");
+    expect(JSON.stringify(after.events.attemptInput)).toContain("unrelated");
+    expect(after.coverage.detail).toBeDefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the production transform restores current facts after compaction without accumulating briefs", async () => {
   const root = mkdtempSync(join(tmpdir(), "decision-compaction-"));
   try {
@@ -447,13 +494,21 @@ test("the production transform restores current facts after compaction without a
       },
     });
     restoreAgentMessages(agent, messages);
+    const read = f.context.taskRead.get;
+    f.context.taskRead.get = async () => { throw Error("first refresh unavailable"); };
     await agent.prompt(prepared.prompt);
     expect(requests[0].messages.length).toBeLessThan(30);
     expect(JSON.stringify(requests[0].messages)).toContain("COMPACTED CONTEXT");
-    expect(packet(requests[0].messages.at(-1)!).current.result.version).toBe("v3");
+    const first = packet(requests[0].messages.at(-1)!);
+    expect(first.current.result.version).toBe("v3");
+    expect(first.observed).toMatchObject({ snapshot: "attempt-start", refresh: { available: false } });
+    expect(first.observed.readAt).toBeUndefined();
+    f.context.taskRead.get = read;
     f.setCurrent({ ...f.task, resourceVersion: 5, result: { understanding: "Thursday" } });
     await agent.prompt("Recheck the review");
-    expect(packet(requests[1].messages.at(-1)!).current.result.understanding).toBe("Thursday");
+    const fresh = packet(requests[1].messages.at(-1)!);
+    expect(fresh.current.result.understanding).toBe("Thursday");
+    expect(fresh.observed.refresh.available).toBe(true);
     for (const request of requests) {
       const current = packet(request.messages.at(-1)!);
       expect(current.assignment.agent).toBe("task-owner");
@@ -471,8 +526,16 @@ test("the production transform restores current facts after compaction without a
       expect(JSON.stringify(request.messages).split("Task decision brief")).toHaveLength(2);
     }
     expect(JSON.stringify(agent.state.messages)).not.toContain("Task decision brief");
+    f.fail();
     await agent.prompt("Return the review");
     expect(requests).toHaveLength(4);
+    const fallback = packet(requests[3].messages.at(-1)!);
+    expect(fallback.observed).toMatchObject({
+      snapshot: "last-successful-read", readAt: fresh.observed.readAt, refresh: { available: false },
+    });
+    expect(fallback.current).toEqual(fresh.current);
+    expect(fallback.events.attemptInput).toEqual(first.events.attemptInput);
+    expect(JSON.stringify(requests[3].messages)).toContain("not current evidence");
     const rejected = requests[3].messages.find(
       (message) => message.role === "toolResult" && message.toolCallId === "wrong-result",
     );
@@ -853,5 +916,63 @@ test("taskDetailRoot hashes identity tuples so traversal characters cannot escap
   });
   expect(resolved.startsWith(`${persistDir}/task-context/`)).toBe(true);
   expect(resolved).not.toContain("..");
+});
+
+test("omits empty sections and compacts installedApps inline while preserving full raw detail on disk", async () => {
+  const root = mkdtempSync(join(tmpdir(), "decision-context-compact-"));
+  try {
+    const f = fixture(root);
+    f.setCurrent({
+      ...f.task,
+      acceptance: [],
+      input: {},
+      result: undefined,
+      facts: [],
+      conditions: [],
+    });
+    (f.context.reconciliation as any).waits = {};
+    (f.context.details as any).dependencies = [
+      { id: "alex", description: "Owns engineering", actions: [{ name: "run", description: "Verbose action" }] },
+    ];
+    const msg = await createTaskDecisionContext(f.context)();
+    const p = packet(msg);
+    expect(p.conditions).toBeUndefined();
+    expect(p.input).toBeUndefined();
+    expect(p.waitsAtAttemptStart).toBeUndefined();
+    expect(p.environment.declaredOutputs).toBeUndefined();
+    expect(p.related.installedAppsAtAttemptStart).toEqual({
+      omitted: true,
+      pointer: "/related/installedAppsAtAttemptStart",
+      preview: [{ id: "alex", description: "Owns engineering" }],
+      totalItems: 1,
+    });
+    const savedDetail = JSON.parse(readFileSync(p.coverage.detail, "utf8"));
+    expect(savedDetail.related.installedAppsAtAttemptStart[0].actions).toHaveLength(1);
+
+    // Large App catalog (>800 bytes) falls back to previewing full.related so every JSON pointer resolves against coverage.detail.
+    (f.context.details as any).dependencies = Array.from({ length: 18 }, (_, i) => ({
+      id: `app-${i}`,
+      description: `Handles domain ${i} workflows and status notifications`,
+      actions: [{ name: "run", description: "Execute workflow" }],
+    }));
+    const largePacket = packet(await createTaskDecisionContext(f.context)());
+    const largeDetail = JSON.parse(readFileSync(largePacket.coverage.detail, "utf8"));
+    const resolvePointer = (obj: any, ptr: string) =>
+      ptr.split("/").slice(1).map((k) => k.replaceAll("~1", "/").replaceAll("~0", "~")).reduce((v, k) => v?.[k], obj);
+    const collectPointers = (node: unknown, out: string[] = []): string[] => {
+      if (node && typeof node === "object") {
+        if (typeof (node as any).pointer === "string") out.push((node as any).pointer);
+        for (const v of Object.values(node as Record<string, unknown>)) collectPointers(v, out);
+      }
+      return out;
+    };
+    const relatedPointers = collectPointers(largePacket.related);
+    expect(relatedPointers.length).toBeGreaterThan(0);
+    for (const ptr of relatedPointers) {
+      expect(resolvePointer(largeDetail, ptr)).toBeDefined();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
