@@ -732,7 +732,8 @@ export function extractFinishParams(messages: any[]): FinishParams | null {
             ...(hasOwn(args, "facts") ? { facts: args.facts } : {}),
           };
         }
-        if (typeof args.state === "string" && ["converged", "waiting", "incomplete"].includes(args.state)) {
+        if (args.status === undefined && typeof args.state === "string" &&
+            ["converged", "waiting", "incomplete"].includes(args.state)) {
           const summary = typeof args.summary === "string" ? args.summary.trim() : "";
           if (!summary) return null;
           return {
