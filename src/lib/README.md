@@ -244,6 +244,61 @@ them; only conversation history becomes a lossy summary. Provider integrations
 read the effective prompt and tools with Pi's transcript helpers. Progress and
 returned execution history continue to expose work messages, not system setup.
 
+### Managed transcript storage
+
+A Task is the goal. A Pi session is its saved history. An attempt is one
+bounded run. `sessionId` remains the individual Host execution reference;
+`piSessionId` identifies the native session. By default each managed execution
+starts fresh in `sessions/<executionId>/session.jsonl`. Standalone and Gym
+formats are unchanged.
+
+The installed App decides whether to resume or reset before each managed
+owner attempt. Omit `tasks.piSession` to stay fresh. For example:
+
+```ts
+piSession: {
+  scope: "review",
+  retention: "session",
+  choose: ({ previousAttempt }) =>
+    previousAttempt?.acceptedResult?.result?.nextSession === "reset" ? "reset" : "resume",
+}
+```
+
+`nextSession` here is an App convention, not a Host protocol field.
+The App can instead return a constant or apply rules to the current claim.
+The agent cannot select a file or grant access. Change the installed scope
+when access changes. Only an exact, settled predecessor
+can resume. A sessionless failed retry cannot bypass cleanup of a live owner.
+Custom preparers, communication and oversized or truncated claims stay fresh.
+New observations enter the Pi user message. The current Task brief restores
+them only if compaction drops that entry. Assignment, continuing work,
+settlement and authority still refresh on each provider call.
+
+For this opt-in only, `pi.jsonl` is one native file with a hard link in
+each participating execution directory. Execution reads expose only the
+byte range recorded in that directory's `meta.json`. Earlier entries remain
+on disk until the last link expires. Use only on filesystems supporting
+hard links and where the whole session can share retention and access.
+Anyone with direct filesystem access to a link can read the whole session.
+Never use this for independently expiring or differently scoped inputs.
+Reset creates a separate file without deleting earlier evidence.
+
+The default loop uses Pi's `Agent` and `SessionManager` directly. May
+prepares the current tools, stops the turn on accepted finish and redacts
+before appending through `createManagedTranscript`. The SDK still decides
+when and how to compact. Its summary and context edits go into the native
+file, not a separate rolling snapshot. An empty retried answer remains
+audit evidence even when Pi omits it from model context.
+
+Normal completion and crash recovery both seal the invocation's byte range.
+Live and restarted results for shared files use the same bounded audit tail.
+Readers skip malformed lines without repairing or rewriting the original.
+Audit readers unwrap native message entries or accept legacy role records
+without opening files for write. HTTP `rawLine` is the physical line including
+the header in the count; `raw` is the actual line and `parsed` exposes the
+message for existing tool-result consumers. Never use the compacted model
+projection to reconstruct historical actions.
+
 An accepted `finish` ends the invocation through Pi's `finishTurn` hook. Tools
 remaining in that assistant batch are blocked, and queued steering or follow-up
 input remains available for a later invocation. A rejected finish remains

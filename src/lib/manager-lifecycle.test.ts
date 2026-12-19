@@ -1,4 +1,5 @@
 import { AppTaskResourceStore } from "../app/core/state/app-task-resource-store.js";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   createAssistantMessageEventStream,
   getCurrentSystemPrompt,
@@ -21,7 +22,7 @@ import historicalTranscripts from "../../test/fixtures/pre-migration-finish-tran
 import { agentExecutionResult } from "./agent-execution.js";
 import { closeDb, getDb } from "./db/connection.js";
 import { SubagentManager, type RunOptions } from "./manager.js";
-import { appendSessionMessage, readActiveSessionProcessId } from "./persistence.js";
+import { appendSessionMessage, readActiveSessionProcessId, sessionJsonlPath } from "./persistence.js";
 import type { TaskExecutionContext } from "./task-execution-context.js";
 import type { SubagentDefinition } from "@may-agent/sdk/runtime";
 
@@ -626,7 +627,7 @@ describe("manager session lifecycle", () => {
     const sessionId = manager.run("worker", "Retain the work history");
     const result = await manager.waitFor(sessionId);
     // Transcript recovery may save system messages along with the work.
-    appendSessionMessage(persistDir, sessionId, {
+    SessionManager.open(sessionJsonlPath(persistDir, sessionId)).appendMessage({
       role: "system", content: "Recovered system setup", timestamp: Date.now(),
     });
     const restarted = new SubagentManager({ persistDir });

@@ -10,6 +10,7 @@ import { openStateDb, type SqliteDb } from "../../src/app/http/read-model/state-
 import { createQueryService } from "../../src/lib/query-service.js";
 import { closeDb } from "../../src/lib/db/connection.js";
 import { upsertSession } from "../../src/lib/db/sessions.js";
+import { createManagedTranscript } from "../../src/lib/persistence.js";
 
 describe("HTTP event reads", () => {
   let root: string;
@@ -203,6 +204,30 @@ describe("HTTP event reads", () => {
     expect(await read("/api/projects/sessions?path=projects/missing-project")).toMatchObject([
       { sessionId: "s_missing", link: "tagged" },
     ]);
+  });
+
+  it("preserves native and legacy raw line attribution for tool error evidence", async () => {
+    const tool = {
+      role: "toolResult" as const, toolCallId: "call-1", toolName: "lookup", timestamp: 2, isError: true,
+      content: [{ type: "text" as const, text: "x".repeat(2400) + "error tail" }],
+    };
+    const user = { role: "user" as const, content: "Review", timestamp: 1 };
+    const native = createManagedTranscript(root, "native", root);
+    native.append(user);
+    native.append(tool);
+    mkdirSync(join(root, "sessions", "legacy"));
+    writeFileSync(join(root, "sessions", "legacy", "session.jsonl"), `${JSON.stringify(user)}\n${JSON.stringify(tool)}\n`);
+    for (const [id, line] of [["legacy", 2], ["native", 3]] as const) {
+      const source = `.state/sessions/${id}/session.jsonl`;
+      const transcript = await read(`/api/sessions/${id}/transcript`);
+      expect(transcript).toMatchObject({ sessionId: id, messageCount: 2, source });
+      expect(transcript.messages[1]).toMatchObject({
+        rawLine: line, rawSource: source, toolCallId: "call-1", isError: true, content: "x".repeat(2000),
+      });
+      const entry = await read(`/api/sessions/${id}/raw-log?line=${line}`);
+      expect(entry).toMatchObject({ sessionId: id, source, line, parsed: tool });
+      expect(JSON.parse(entry.raw)).toMatchObject(id === "native" ? { type: "message", message: tool } : tool);
+    }
   });
 
   it("retires Learning and project Lineage aggregation while preserving session evidence", async () => {

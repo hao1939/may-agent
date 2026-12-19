@@ -22,6 +22,7 @@ type TaskExecutionInput = {
 };
 
 export type TaskAgentInput = TaskExecutionInput & {
+  priorExecution?: () => { sessions: string[]; assignedKeys: string[]; attemptId: string; running: boolean } | undefined;
   retryTask?: (change: { taskId: string; expectedGeneration: number; expectedResourceVersion: number }) =>
     import("./app-task-reconciler.js").AppTaskRetryReceipt;
   validateResult?: (result: import("@may-agent/sdk/app").TaskReconcileResult) => string | null;

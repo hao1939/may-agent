@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { markStaleSession } from "../../../../test/fixtures/stale-session.js";
@@ -8,7 +8,10 @@ import { DbWriter } from "../../../lib/db-writer.js";
 import { getDb, closeDb } from "../../../lib/db/connection.js";
 import { upsertSession, updateSessionDb } from "../../../lib/db/sessions.js";
 import { describeText } from "../../../lib/artifacts.js";
-import { markSessionActive, readSessionMeta, writeSessionMeta } from "../../../lib/persistence.js";
+import {
+  createManagedTranscript, executionTranscript, markSessionActive, readSessionMessages,
+  readSessionMessagesTail, readSessionMeta, writeSessionMeta,
+} from "../../../lib/persistence.js";
 import { EventBus, type AgentEvent } from "../../core/events/bus.js";
 import { createTaskSessionRecovery } from "./session-recovery.js";
 
@@ -51,6 +54,27 @@ function recoveryFixture(status: "running" | "idle" | "done" | "error" | "interr
     metadata: join(root, "sessions", sessionId, "meta.json"),
   };
 }
+
+it("seals a crashed Pi worker's range and preserves complete messages before a partial append", () => {
+  const { root, sessionId, recovery, binding } = recoveryFixture();
+  const writer = createManagedTranscript(root, sessionId, root, { scope: "fixture" });
+  writeSessionMeta(root, sessionId, {
+    ...readSessionMeta(root, sessionId)!, piRange: writer.piRange, piSessionId: writer.piSessionId,
+  });
+  const message = { role: "user" as const, content: "Retained observation", timestamp: 1 };
+  writer.append(message);
+  const path = executionTranscript(root, sessionId)!.path;
+  appendFileSync(path, '{"type":"message"');
+  expect(readSessionMessages(root, sessionId)).toEqual([message]);
+  expect(recovery.interrupt(sessionId, "Worker exited", "work", binding)).toBe(true);
+  const sealed = executionTranscript(root, sessionId)!;
+  expect(sealed.sealed).toBe(true);
+  expect(sealed.end).toBe(readFileSync(path).length);
+  appendFileSync(path, '\n{"type":"message","message":{"role":"user","content":"later"}}\n');
+  expect(recovery.interrupt(sessionId, "Repeated recovery", "work", binding)).toBe(true);
+  expect(readSessionMessages(root, sessionId)).toEqual([message]);
+  expect(readSessionMessagesTail(root, sessionId, 10)).toEqual([message]);
+});
 
 it("marks an interrupted session once, preserves transcript bytes, and points to the owning Task", () => {
   const f = recoveryFixture();
