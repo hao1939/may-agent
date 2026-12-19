@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -6,7 +6,8 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentRun } from "@may-agent/sdk/runtime";
 import { Type } from "typebox";
 import { usageReply } from "../fixtures/execution-usage.js";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, appendFileSync, openSync, closeSync, writeSync } from "node:fs";
+import * as fs from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, appendFileSync, openSync, closeSync, writeSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -223,6 +224,61 @@ describe("Session JSONL persistence", () => {
       expect(readSessionMessagesTailWithCoverage(
         persistDir, secondId, 10, 1024,
       ).messages).toEqual([]);
+    });
+
+
+    it("returns authenticated Pi bytes when the pathname changes after verification", () => {
+      const id = "replacement-race";
+      const scope = "replacement-regression";
+      const writer = createManagedTranscript(persistDir, id, persistDir, { scope });
+      writer.append(userMessage("authenticated-original"));
+
+      writeSessionMeta(persistDir, id, {
+        agent: "reader",
+        task: "Verify transcript",
+        status: "done",
+        startedAt: 1,
+        piSessionId: writer.piSessionId,
+        piRange: writer.piRange,
+      });
+
+      const path = join(sessionDir(persistDir, id), "pi.jsonl");
+      const originalBytes = readFileSync(path);
+      const backup = path + ".verified-original";
+
+      // Deliberately replace the path when the verifier closes its descriptor.
+      // A second pathname read would obtain the replacement, not verified data.
+      const replacement = Buffer.from(
+        originalBytes.toString("utf8").replace(
+          "authenticated-original", "unverified-replacement",
+        ),
+      );
+      expect(replacement.equals(originalBytes)).toBe(false);
+
+      const realClose = fs.closeSync;
+      let replaced = false;
+      const closeSpy = spyOn(fs, "closeSync").mockImplementation((fd) => {
+        realClose(fd);
+        if (!replaced) {
+          replaced = true;
+          renameSync(path, backup);
+          writeFileSync(path, replacement);
+        }
+      });
+
+      let result;
+      try {
+        result = readSessionMessagesTailWithCoverage(persistDir, id, 10, 1024);
+      } finally {
+        closeSpy.mockRestore();
+      }
+
+      expect(replaced).toBe(true);
+      expect(readFileSync(path)).toEqual(replacement);
+      expect(result?.messages.map((message: any) =>
+        message.content[0].text
+      )).toEqual(["authenticated-original"]);
+      expect(JSON.stringify(result)).not.toContain("unverified-replacement");
     });
 
     it("reads only the requested transcript tail", () => {

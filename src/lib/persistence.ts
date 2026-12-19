@@ -401,10 +401,11 @@ export type SessionMessagesTail = {
  * The digest covers the prefix through this execution's sealed end,
  * exactly as rangeDigest does. Later executions are never read.
  */
-function verifiedTailRange(dir: string, id: string): {
+function verifiedTailRange(dir: string, id: string, maxBytes: number): {
   path: string;
   start: number;
   end: number;
+  raw: Buffer;
 } | undefined {
   const path = piFile(dir, id);
   if (!existsSync(path)) return;
@@ -424,6 +425,13 @@ function verifiedTailRange(dir: string, id: string): {
       log("warn", "Invalid Pi execution boundary");
       return;
     }
+
+    // Retain only bytes belonging to this execution, including one
+    // preceding byte to detect a partial first JSONL line.
+    const boundedStart = Math.max(range.start, end - maxBytes);
+    const readStart = boundedStart > range.start ? boundedStart - 1 : boundedStart;
+    const raw = Buffer.allocUnsafe(end - readStart);
+    let captured = 0;
 
     const chunk = Buffer.allocUnsafe(256 * 1024);
     const hash = createHash("sha256");
@@ -452,6 +460,14 @@ function verifiedTailRange(dir: string, id: string): {
         headerParts.push(Buffer.from(part));
         if (newline >= 0) headerBytes = Buffer.concat(headerParts, headerLength);
       }
+      // Capture exactly the bytes being authenticated, not a later read.
+      const overlapStart = Math.max(pos, readStart);
+      const overlapEnd = Math.min(pos + count, end);
+      if (overlapEnd > overlapStart) {
+        const offset = overlapStart - pos;
+        slice.copy(raw, captured, offset, offset + overlapEnd - overlapStart);
+        captured += overlapEnd - overlapStart;
+      }
       hash.update(slice);
       pos += count;
     }
@@ -479,7 +495,11 @@ function verifiedTailRange(dir: string, id: string): {
       return;
     }
 
-    return { path, start: range.start, end };
+    if (captured !== raw.length) {
+      log("warn", "Invalid Pi execution boundary");
+      return;
+    }
+    return { path, start: range.start, end, raw };
   } finally {
     closeSync(fd);
   }
@@ -501,29 +521,40 @@ export function readSessionMessagesTailWithCoverage(
 
   const sharedPath = piFile(persistDir, sessionId);
   const shared = existsSync(sharedPath);
-  const range = shared ? verifiedTailRange(persistDir, sessionId) : undefined;
+  const range = shared
+    ? verifiedTailRange(persistDir, sessionId, normalizedMaxBytes)
+    : undefined;
   // Never reinterpret an invalid shared Pi transcript as ordinary JSONL.
   if (shared && !range) return { messages: [] };
   const filePath = range?.path ?? sessionJsonlPath(persistDir, sessionId);
   if (!existsSync(filePath)) return { messages: [] };
 
-  const descriptor = openSync(filePath, "r");
+  // Shared Pi bytes were captured during digest verification. Never reopen.
+  const descriptor = range ? undefined : openSync(filePath, "r");
   try {
-    const start = range?.start ?? 0;
-    const end = range?.end ?? fstatSync(descriptor).size;
-    const size = end - start;
+    const size = range
+      ? range.end - range.start
+      : fstatSync(descriptor!).size;
     if (size === 0) return { messages: [] };
 
     const boundedStart = Math.max(0, size - normalizedMaxBytes);
     const readStart = boundedStart > 0 ? boundedStart - 1 : 0;
-    let raw = Buffer.allocUnsafe(size - readStart);
-    let bytesRead = 0;
-    while (bytesRead < raw.length) {
-      const count = readSync(descriptor, raw, bytesRead, raw.length - bytesRead, start + readStart + bytesRead);
-      if (count === 0) break;
-      bytesRead += count;
+    let raw: Buffer;
+    if (range) {
+      raw = range.raw;
+    } else {
+      raw = Buffer.allocUnsafe(size - readStart);
+      let bytesRead = 0;
+      while (bytesRead < raw.length) {
+        const count = readSync(
+          descriptor!, raw, bytesRead, raw.length - bytesRead,
+          readStart + bytesRead,
+        );
+        if (count === 0) break;
+        bytesRead += count;
+      }
+      raw = raw.subarray(0, bytesRead);
     }
-    raw = raw.subarray(0, bytesRead);
     if (boundedStart > 0) {
       const startedAtLineBoundary = raw[0] === 0x0a;
       raw = raw.subarray(1);
@@ -556,7 +587,7 @@ export function readSessionMessagesTailWithCoverage(
     };
     return { messages, ...(Object.keys(omitted).length > 0 ? { omitted } : {}) };
   } finally {
-    closeSync(descriptor);
+    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
