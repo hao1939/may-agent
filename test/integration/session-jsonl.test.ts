@@ -250,9 +250,10 @@ describe("Session JSONL persistence", () => {
       writer.append(userMessage("Initial request"));
       writer.append(assistantMessage("Checking"));
       writer.append(tool);
-      writer.compact({ compactionCount: 1, messagesCompacted: 1, messagesKept: 2, tokensBefore: 500, tokensAfter: 50 },
+      const projection = writer.compact({ compactionCount: 1, messagesCompacted: 1, messagesKept: 2, tokensBefore: 500, tokensAfter: 50 },
         [userMessage(`Earlier: ${secret}`), assistantMessage("Checking"),
           { ...tool, content: [{ type: "text", text: `trimmed: ${secret}` }] }]);
+      expect(projection.promptRetained).toBe(false);
       const path = sessionJsonlPath(persistDir, "compact");
       const raw = readFileSync(path, "utf8");
       expect(raw).not.toContain(secret);

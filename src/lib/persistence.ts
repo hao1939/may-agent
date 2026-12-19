@@ -108,7 +108,10 @@ export interface PersistedSession {
 /** Read all JSON lines from a file, skipping corrupted lines. Returns [] if not found or empty. */
 function readJsonlFile<T>(filePath: string): T[] {
   if (!existsSync(filePath)) return [];
-  const raw = readFileSync(filePath, "utf-8");
+  return parseJsonl<T>(readFileSync(filePath, "utf-8"), filePath);
+}
+
+function parseJsonl<T>(raw: string, filePath: string): T[] {
   if (!raw.trim()) return [];
   const items: T[] = [];
   for (const line of raw.trim().split("\n")) {
@@ -310,6 +313,7 @@ export function createManagedTranscript(persistDir: string, sessionId: string, c
   }
   // For a missing path Pi creates a fresh header and exclusively creates the file on first append.
   const pi = SessionManager.open(path, undefined, root);
+  let promptEntryId: string | undefined;
   const history: AgentMessage[] | undefined = offset ? pi.buildSessionContext().messages.map(message =>
     message.role === "compactionSummary" ? { role: "user", content: message.summary, timestamp: message.timestamp } : message,
   ) : undefined;
@@ -322,7 +326,8 @@ export function createManagedTranscript(persistDir: string, sessionId: string, c
       if (safe.role !== "user" && safe.role !== "assistant" && safe.role !== "system" && safe.role !== "toolResult") {
         throw new Error(`Unsupported managed transcript role: ${safe.role}`);
       }
-      pi.appendMessage(safe);
+      const id = pi.appendMessage(safe);
+      if (safe.role === "user") promptEntryId ??= id;
     },
     omitEmptyAssistant() {
       const last = pi.getLeafEntry();
@@ -355,6 +360,7 @@ export function createManagedTranscript(persistDir: string, sessionId: string, c
           pi.appendContextEdit(entry.sourceEntry.id, { content: safe.content });
         }
       }
+      return { promptRetained: tail.some(entry => entry.sourceEntry.id === promptEntryId) };
     },
   };
 }
@@ -370,9 +376,10 @@ export function transcriptMessage(entry: unknown): (AgentMessage & Record<string
  *  Corrupted lines are skipped with a warning. */
 export function readSessionMessages(persistDir: string, sessionId: string): AgentMessage[] {
   const range = executionTranscript(persistDir, sessionId);
-  if (range) return range.data.toString("utf8").split("\n").filter(Boolean)
-    .flatMap(line => transcriptMessage(JSON.parse(line)) ?? []);
-  return readJsonlFile<unknown>(sessionJsonlPath(persistDir, sessionId)).flatMap(entry => transcriptMessage(entry) ?? []);
+  const entries = range
+    ? parseJsonl<unknown>(range.data.toString("utf8"), range.path)
+    : readJsonlFile<unknown>(sessionJsonlPath(persistDir, sessionId));
+  return entries.flatMap(entry => transcriptMessage(entry) ?? []);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -531,6 +538,16 @@ export function readSessionMeta(persistDir: string, sessionId: string): Persiste
 /** Write a session's meta.json atomically. Creates the session dir if needed. */
 export function writeSessionMeta(persistDir: string, sessionId: string, meta: PersistedSession): void {
   ensureSessionDir(persistDir, sessionId);
+  const range = meta.piRange;
+  if (range && range.end === undefined && meta.status !== "running" && meta.status !== "idle") {
+    const file = piFile(persistDir, sessionId);
+    if (existsSync(file)) {
+      const data = readFileSync(file);
+      meta = { ...meta, piRange: {
+        ...range, end: data.length, digest: rangeDigest(data, sessionId, range.start, range.scope),
+      } };
+    }
+  }
   const filePath = sessionMetaPath(persistDir, sessionId);
   const tmpPath = filePath + ".tmp";
   writeFileSync(tmpPath, JSON.stringify(meta, null, 2), "utf-8");
@@ -691,14 +708,6 @@ export class RegistryStore implements SessionStore {
     const session = readSessionMeta(this.persistDir, sessionId);
     if (!session) return;
     session.status = status;
-    if (session.piRange && session.piRange.end === undefined && status !== "running" && status !== "idle") {
-      const file = piFile(this.persistDir, sessionId);
-      if (existsSync(file)) {
-        const data = readFileSync(file);
-        session.piRange.end = data.length;
-        session.piRange.digest = rangeDigest(data, sessionId, session.piRange.start, session.piRange.scope);
-      }
-    }
     if (status === "running" || status === "idle") {
       delete session.endedAt;
       delete session.error;

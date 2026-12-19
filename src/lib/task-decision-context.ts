@@ -349,7 +349,7 @@ export function createTaskDecisionContext(
     if (missingDetail && !owner.reader) {
       sections.events = { ...record(sections.events), attemptInput: rec.events };
     }
-    if (owner?.observationsInPrompt && !context.compacted) {
+    if (owner?.observationsInPrompt && !context.promptCompacted) {
       const { items, continuedInputs, ...batch } = rec.events;
       sections.events = {
         ...record(sections.events),

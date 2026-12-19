@@ -49,8 +49,8 @@ export interface TaskExecutionContext {
   details?: { task: TaskAttempt["task"]; declaredOutputs: string[]; dependencies?: unknown[] };
   /** Optional directory for content-addressed decision detail snapshots. */
   detailRoot?: string;
-  /** New observations may no longer be present in the compacted user turn. */
-  compacted?: boolean;
+  /** The current attempt's original user turn is no longer in Pi's retained tail. */
+  promptCompacted?: boolean;
 }
 
 const EVENT_ROW_ID_SYMBOL = Symbol.for("may-agent.eventRowId");

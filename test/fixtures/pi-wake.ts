@@ -87,7 +87,18 @@ const claim = () => {
   return c;
 };
 const requests: string[] = [];
-const manager = new SubagentManager({
+class FixtureManager extends SubagentManager {
+  override async callAgentDefinition(...args: Parameters<SubagentManager["callAgentDefinition"]>) {
+    const result = await super.callAgentDefinition(...args);
+    if (key === "F") {
+      assert.deepEqual(result.messages, this.result(result.sessionId).messages);
+      assert.deepEqual(result.messages.map(message => message.role), ["user", "assistant", "toolResult"]);
+      assert(!JSON.stringify(result.messages).includes("inherited-evidence"));
+    }
+    return result;
+  }
+}
+const manager = new FixtureManager({
   persistDir: root,
   projectRoot: root,
   agentRunFactory: (options) =>
@@ -96,6 +107,12 @@ const manager = new SubagentManager({
       streamFn: (_model, context) => {
         requests.push(JSON.stringify(context.messages));
         const stream = createAssistantMessageEventStream();
+        if (key === "E" && requests.length === 1) {
+          stream.push({ type: "done", reason: "toolUse", message: usageReply({
+            stopReason: "toolUse", content: [{ type: "toolCall", name: "inspect", id: "inspect-E", arguments: {} }],
+          }) });
+          return stream;
+        }
         stream.push({
           type: "done",
           reason: "toolUse",
@@ -129,8 +146,14 @@ const owner = {
   projectId: "sample",
   appLocal: true,
   systemPrompt: `current-${key}`,
-  tools: [],
-  model: fakeModel(),
+  tools: [{
+    name: "inspect", label: "inspect", description: "Fixture evidence", parameters: Type.Object({}),
+    execute: async () => ({
+      content: [{ type: "text" as const, text: "inherited-evidence ".repeat(300) }], details: {},
+    }),
+  }],
+  model: { ...fakeModel(), contextWindow: key === "F" ? 1024 : 400000 },
+  compaction: true,
 };
 manager.register(owner);
 const run = (active: ReturnType<typeof claim>, mode?: "resume" | "reset") => {
@@ -191,8 +214,9 @@ if (key === "E") assert.equal(active.previousAttempt?.acceptedResult?.result?.ne
 const result = await run(active);
 assert.equal(result.handlerResult.state, "converged", result.handlerResult.summary);
 assert(result.runId && result.runId !== previous);
-assert.equal(requests.length, 1);
+assert.equal(requests.length, key === "E" ? 2 : 1);
 const text = requests[0]!;
+if (key === "F") assert(text.includes("[compacted tool output]"));
 assert(text.includes("Keep citations") && text.includes(`current-${key}`));
 assert(!text.includes("uncommitted tail"));
 assert.equal(text.split(`note-${key}`).length - 1, 1);

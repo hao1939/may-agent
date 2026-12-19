@@ -479,12 +479,12 @@ export class SubagentManager {
         toolBindings: opts?.toolBindings,
         bashProcessGroupOwner: { persistDir: this._persistDir, sessionId },
         onCompact: (info, messages) => {
-          if (opts?.piSession && opts.taskContext) opts.taskContext.compacted = true;
           log(
             "info",
             `[manager] Compacted ${sessionId} (${def.name}): ${info.messagesCompacted} compacted, ${info.messagesKept} kept, ${info.tokensBefore}->${info.tokensAfter} tokens`,
           );
-          transcript.compact(info, messages);
+          const { promptRetained } = transcript.compact(info, messages);
+          if (opts?.piSession && opts.taskContext) opts.taskContext.promptCompacted = !promptRetained;
         },
         onNotice: (message) => log("warn", message),
       });
@@ -1085,6 +1085,11 @@ export class SubagentManager {
     };
   }
 
+  private resultMessages(sessionId: string): AgentMessage[] {
+    return readSessionMessagesTail(this._persistDir, sessionId, MAX_RESULT_MESSAGES, MAX_TRANSCRIPT_TAIL_BYTES)
+      .filter(message => message.role !== "system");
+  }
+
   private resultFromStoredSession(sessionId: string): TaskResult {
     const persisted = this._registry.getSession(sessionId);
     if (!persisted) throw new Error(`Session "${sessionId}" not found`);
@@ -1092,12 +1097,7 @@ export class SubagentManager {
     if (persisted.status === "running") {
       throw new Error(`Session "${sessionId}" is still running (stale registry entry)`);
     }
-    const messages = readSessionMessagesTail(
-      this._persistDir,
-      sessionId,
-      MAX_RESULT_MESSAGES,
-      MAX_TRANSCRIPT_TAIL_BYTES,
-    ).filter((message) => message.role !== "system");
+    const messages = this.resultMessages(sessionId);
     const finishResult = extractFinishParams(messages as any[]);
     return {
       sessionId,
@@ -1115,12 +1115,7 @@ export class SubagentManager {
   private hydrateCompletedResult(result: TaskResult): TaskResult {
     return {
       ...result,
-      messages: readSessionMessagesTail(
-        this._persistDir,
-        result.sessionId,
-        MAX_RESULT_MESSAGES,
-        MAX_TRANSCRIPT_TAIL_BYTES,
-      ).filter((message) => message.role !== "system"),
+      messages: this.resultMessages(result.sessionId),
     };
   }
 
@@ -1392,7 +1387,9 @@ export class SubagentManager {
       sessionId,
       status,
       lastAssistantText: lastText,
-      messages: (session.transcript.piRange ? sendMessages : messages).filter((message) => message.role !== "system"),
+      messages: session.transcript.piRange
+        ? this.resultMessages(sessionId)
+        : messages.filter(message => message.role !== "system"),
       duration: formatDuration(durationMs),
       outputDir: sessionOutputDir(this._persistDir, sessionId),
       error: errorText,
