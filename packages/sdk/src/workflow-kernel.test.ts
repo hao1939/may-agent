@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Type, type AgentContext, type Static, type WorkflowContext } from "./index.js";
+import { Type, type AgentContext, type ExecutionResult, type Static, type WorkflowContext } from "./index.js";
 import { taskReconcileResultSchema } from "./app.js";
 import { listTargets } from "./standalone.js";
 import { createTestAppWorkflowContext, resolveCallable, runTargetTest } from "./testing.js";
@@ -77,6 +77,24 @@ describe("portable workflow kernel & runTargetTest", () => {
 
     expect(outcome.ok).toBe(true);
     if (outcome.ok) expect(outcome.result).toMatchObject({ output: ["alex/review"] });
+  });
+
+  test("a worker returns domain state as data without a Task settlement envelope", async () => {
+    const schema = Type.Object({ state: Type.Literal("waiting"), count: Type.Integer() }, { additionalProperties: false });
+    const output = { state: "waiting", count: 3 } as const;
+    const run = await runTargetTest(
+      {
+        name: "count-items",
+        description: "Count items in the waiting queue",
+        outputSchema: schema,
+        async execute(ctx): Promise<ExecutionResult<Static<typeof schema>>> {
+          return ctx.done("Counted", output);
+        },
+      },
+      { input: {} },
+    );
+    expect(run.ok).toBe(true);
+    expect(run.result).toEqual({ type: "done", summary: "Counted", output });
   });
 
   test("executes readable module, preserves schema-valid partial output, and checks fixture consumption", async () => {
