@@ -46,7 +46,8 @@ function sourceFiles(dir: string): string[] {
 
 const reconciliationExports = new Set([
   "TaskReconcileResult", "TaskReconcileState", "TaskReconcileAdmission",
-  "taskReconcileResultSchema", "taskAgentResultSchema", "admitTaskReconcileResult", "admitTaskResultForSchema", "admitTaskChanges",
+  "taskReconcileResultSchema", "taskAgentResultSchema", "admitTaskReconcileResult", "admitTaskResultForSchema",
+  "TaskChanges", "taskChangesSchema", "admitTaskChanges",
 ]);
 
 // workflow.ts declares coordinator APIs alongside shared execution types; guard their consumers instead.

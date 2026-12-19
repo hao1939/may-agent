@@ -114,6 +114,8 @@ test("SDK execution rejects Host reconciliation dependencies and renamed contrac
     export { taskAgentResultSchema as result } from "./task.js";
     import { admitTaskReconcileResult as admit } from "./app.js";
     import { admitTaskChanges as changes } from "@may-agent/sdk/app";
+    import { taskChangesSchema as changesSchema } from "./app.js";
+    import type { TaskChanges as Changes } from "./task.js";
   `);
   writeFileSync(join(sdk, "command.ts"), `import { admitTaskReconcileResult } from "./app.js";`);
   writeFileSync(join(sdk, "runtime/lib/agent-execution.ts"), `
@@ -122,7 +124,7 @@ test("SDK execution rejects Host reconciliation dependencies and renamed contrac
     import * as contracts from "../../task.js";
   `);
   await expect(runBoundary(root, root)).rejects.toMatchObject({
-    stdout: expect.stringContaining("Canonical App boundary: 12 error(s)"),
+    stdout: expect.stringContaining("Canonical App boundary: 14 error(s)"),
     stderr: expect.stringContaining("SDK execution cannot depend on Task reconciliation"),
   });
 });
