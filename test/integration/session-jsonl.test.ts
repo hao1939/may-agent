@@ -6,13 +6,15 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentRun } from "@may-agent/sdk/runtime";
 import { Type } from "typebox";
 import { usageReply } from "../fixtures/execution-usage.js";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, appendFileSync, openSync, closeSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   ensureSessionDir,
   createManagedTranscript,
+  writeSessionMeta,
+  readSessionMessagesTailWithCoverage,
   appendSessionMessage,
   readSessionMessages,
   readSessionMessagesTail,
@@ -21,6 +23,7 @@ import {
   sessionJsonlPath,
 } from "../../src/lib/persistence.js";
 import { SubagentManager } from "../../src/lib/manager.js";
+import { createSessionRouteHandlers } from "../../src/app/http/session-routes.js";
 import { fakeModel } from "../fixtures/model.js";
 
 function userMessage(text: string): AgentMessage {
@@ -128,6 +131,98 @@ describe("Session JSONL persistence", () => {
 
       const messages = readSessionMessages(persistDir, sessionId);
       expect(messages).toEqual([]);
+    });
+
+
+    it("bounds shared Pi history reads, excludes other attempts, and rejects prefix tampering", () => {
+      const scope = "large-history-regression";
+      const firstId = "large-first";
+      const secondId = "large-second";
+
+      const first = createManagedTranscript(
+        persistDir, firstId, persistDir, { scope },
+      );
+      first.append(userMessage("large-history-" + "x".repeat(10 * 1024 * 1024)));
+      first.append(userMessage("first-private"));
+
+      writeSessionMeta(persistDir, firstId, {
+        agent: "reader",
+        task: "First execution",
+        status: "done",
+        startedAt: 1,
+        piSessionId: first.piSessionId,
+        piRange: first.piRange,
+      });
+
+      const second = createManagedTranscript(
+        persistDir, secondId, persistDir,
+        { scope, resumeFrom: firstId },
+      );
+      second.append(userMessage("second-private"));
+      second.append(assistantMessage("second-result"));
+
+      writeSessionMeta(persistDir, secondId, {
+        agent: "reader",
+        task: "Second execution",
+        status: "done",
+        startedAt: 2,
+        piSessionId: second.piSessionId,
+        piRange: second.piRange,
+      });
+
+
+      const api = createSessionRouteHandlers({
+        stateDir: persistDir,
+        getDb: () => { throw Error("Unexpected database access"); },
+        json: (data, status) => Response.json(data, { status }),
+      });
+      expect(api.handleTranscript(secondId).status).toBe(413);
+      expect(api.handleRawLog(
+        secondId, new URL("http://fixture/?line=2"),
+      ).status).toBe(413);
+
+      const secondPath = join(sessionDir(persistDir, secondId), "pi.jsonl");
+
+      // Simulate a later execution sharing the inode beyond this sealed end.
+      appendFileSync(
+        secondPath,
+        JSON.stringify({
+          type: "message",
+          message: userMessage("later-private"),
+        }) + "\\n",
+      );
+
+      const bounded = readSessionMessagesTailWithCoverage(
+        persistDir, secondId, 10, Number.MAX_SAFE_INTEGER,
+      );
+      expect(bounded.messages.map((message: any) =>
+        message.content[0].text
+      )).toEqual(["second-private", "second-result"]);
+      expect(JSON.stringify(bounded)).not.toContain("first-private");
+      expect(JSON.stringify(bounded)).not.toContain("later-private");
+
+      const older = readSessionMessagesTailWithCoverage(
+        persistDir, firstId, 10, 1024,
+      );
+      expect(older.messages.map((message: any) =>
+        message.content[0].text
+      )).toEqual(["first-private"]);
+      expect(older.omitted?.bytes).toBe(true);
+
+      // A sealed digest must detect modification of the inherited prefix.
+      const source = readFileSync(secondPath);
+      const offset = source.indexOf("large-history-");
+      expect(offset).toBeGreaterThan(0);
+      const fd = openSync(secondPath, "r+");
+      try {
+        writeSync(fd, Buffer.from("Z"), 0, 1, offset);
+      } finally {
+        closeSync(fd);
+      }
+
+      expect(readSessionMessagesTailWithCoverage(
+        persistDir, secondId, 10, 1024,
+      ).messages).toEqual([]);
     });
 
     it("reads only the requested transcript tail", () => {

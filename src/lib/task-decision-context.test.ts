@@ -375,6 +375,46 @@ test("large current.result preserves current.summary and current.facts with dedi
   }
 });
 
+
+test("observationsInPrompt maps continued inputs and restores evidence after prompt compaction", async () => {
+  const root = mkdtempSync(join(tmpdir(), "decision-observations-"));
+  try {
+    const f = fixture(root);
+    const current = inputEvent("current", "Current observation must survive compaction", 71);
+    const unrelated = inputEvent("unrelated", "Earlier separate observation", 70);
+    const continuing = inputEvent("continuing", "Still awaiting action", 69);
+
+    f.context.reconciliation.events.items = [unrelated, current];
+    f.context.reconciliation.events.continuedInputs = [current, continuing];
+
+    const read = createTaskDecisionContext(f.context, {
+      canReadDetail: true,
+      observationsInPrompt: true,
+    });
+
+    const before = packet(await read());
+    expect(before.events.attemptInput.itemsInCurrentUserMessage).toBe(2);
+    expect(before.events.attemptInput.continuedInputs[0]).toEqual({
+      observedAt: current.observedAt,
+      currentItemIndex: 1,
+    });
+    expect(before.events.attemptInput.continuedInputs[1]).toEqual(continuing);
+
+    // The prompt's original user turn is no longer included in model context.
+    // The decision brief must therefore restore the underlying observations.
+    f.context.promptCompacted = true;
+    const after = packet(await read());
+
+    expect(after.events.attemptInput.itemsInCurrentUserMessage).toBeUndefined();
+    expect(JSON.stringify(after.events.attemptInput)).toContain("current");
+    expect(JSON.stringify(after.events.attemptInput)).toContain("continuing");
+    expect(JSON.stringify(after.events.attemptInput)).toContain("unrelated");
+    expect(after.coverage.detail).toBeDefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the production transform restores current facts after compaction without accumulating briefs", async () => {
   const root = mkdtempSync(join(tmpdir(), "decision-compaction-"));
   try {

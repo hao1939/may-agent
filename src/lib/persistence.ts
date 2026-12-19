@@ -396,6 +396,95 @@ export type SessionMessagesTail = {
   omitted?: { messages?: true; bytes?: true };
 };
 
+/**
+ * Verify a shared Pi transcript without materializing its history.
+ * The digest covers the prefix through this execution's sealed end,
+ * exactly as rangeDigest does. Later executions are never read.
+ */
+function verifiedTailRange(dir: string, id: string): {
+  path: string;
+  start: number;
+  end: number;
+} | undefined {
+  const path = piFile(dir, id);
+  if (!existsSync(path)) return;
+
+  const meta = readSessionMeta(dir, id);
+  const range = meta?.piRange;
+  if (!range || !Number.isSafeInteger(range.start) || range.start < 0) {
+    log("warn", "Missing Pi execution boundary");
+    return;
+  }
+
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const end = range.end ?? (meta.status === "running" ? size : -1);
+    if (!Number.isSafeInteger(end) || end < range.start || end > size) {
+      log("warn", "Invalid Pi execution boundary");
+      return;
+    }
+
+    const chunk = Buffer.allocUnsafe(256 * 1024);
+    const hash = createHash("sha256");
+    hash.update(JSON.stringify([id, range.start, range.scope]));
+    let pos = 0;
+    let headerBytes: Buffer | undefined;
+    const headerParts: Buffer[] = [];
+    let headerLength = 0;
+
+    while (pos < end) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, end - pos), pos);
+      if (count <= 0) {
+        log("warn", "Invalid Pi execution boundary");
+        return;
+      }
+
+      const slice = chunk.subarray(0, count);
+      if (!headerBytes) {
+        const newline = slice.indexOf(10);
+        const part = slice.subarray(0, newline < 0 ? count : newline);
+        headerLength += part.length;
+        if (headerLength > 256 * 1024) {
+          log("warn", "Unreadable Pi transcript header");
+          return;
+        }
+        headerParts.push(Buffer.from(part));
+        if (newline >= 0) headerBytes = Buffer.concat(headerParts, headerLength);
+      }
+      hash.update(slice);
+      pos += count;
+    }
+
+    if (range.end !== undefined && range.digest !== hash.digest("hex")) {
+      log("warn", "Invalid Pi execution boundary");
+      return;
+    }
+
+    if (!headerBytes) {
+      log("warn", "Unreadable Pi transcript header");
+      return;
+    }
+
+    let info: unknown;
+    try {
+      info = JSON.parse(headerBytes.toString("utf8"));
+    } catch {
+      log("warn", "Unreadable Pi transcript header");
+      return;
+    }
+    if (!isRecord(info) || info.type !== "session" ||
+        info.version !== CURRENT_SESSION_VERSION || info.id !== meta.piSessionId) {
+      log("warn", "Invalid Pi transcript header");
+      return;
+    }
+
+    return { path, start: range.start, end };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Read a bounded transcript tail and report which bound omitted older evidence. */
 export function readSessionMessagesTailWithCoverage(
   persistDir: string,
@@ -404,30 +493,37 @@ export function readSessionMessagesTailWithCoverage(
   maxBytes = 8 * 1024 * 1024,
 ): SessionMessagesTail {
   const normalizedLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
-  const normalizedMaxBytes = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+  // Bound allocations even when callers supply an excessive byte budget.
+  const normalizedMaxBytes = Number.isFinite(maxBytes)
+    ? Math.min(8 * 1024 * 1024, Math.max(0, Math.floor(maxBytes)))
+    : 0;
   if (normalizedLimit === 0 || normalizedMaxBytes === 0) return { messages: [] };
 
-  const range = executionTranscript(persistDir, sessionId);
+  const sharedPath = piFile(persistDir, sessionId);
+  const shared = existsSync(sharedPath);
+  const range = shared ? verifiedTailRange(persistDir, sessionId) : undefined;
+  // Never reinterpret an invalid shared Pi transcript as ordinary JSONL.
+  if (shared && !range) return { messages: [] };
   const filePath = range?.path ?? sessionJsonlPath(persistDir, sessionId);
   if (!existsSync(filePath)) return { messages: [] };
 
-  const descriptor = range ? undefined : openSync(filePath, "r");
+  const descriptor = openSync(filePath, "r");
   try {
-    const size = range ? range.data.length : fstatSync(descriptor!).size;
+    const start = range?.start ?? 0;
+    const end = range?.end ?? fstatSync(descriptor).size;
+    const size = end - start;
     if (size === 0) return { messages: [] };
 
     const boundedStart = Math.max(0, size - normalizedMaxBytes);
     const readStart = boundedStart > 0 ? boundedStart - 1 : 0;
-    let raw = range ? range.data.subarray(readStart) : Buffer.allocUnsafe(size - readStart);
-    if (descriptor !== undefined) {
-      let bytesRead = 0;
-      while (bytesRead < raw.length) {
-        const count = readSync(descriptor, raw, bytesRead, raw.length - bytesRead, readStart + bytesRead);
-        if (count === 0) break;
-        bytesRead += count;
-      }
-      raw = raw.subarray(0, bytesRead);
+    let raw = Buffer.allocUnsafe(size - readStart);
+    let bytesRead = 0;
+    while (bytesRead < raw.length) {
+      const count = readSync(descriptor, raw, bytesRead, raw.length - bytesRead, start + readStart + bytesRead);
+      if (count === 0) break;
+      bytesRead += count;
     }
+    raw = raw.subarray(0, bytesRead);
     if (boundedStart > 0) {
       const startedAtLineBoundary = raw[0] === 0x0a;
       raw = raw.subarray(1);
@@ -460,7 +556,7 @@ export function readSessionMessagesTailWithCoverage(
     };
     return { messages, ...(Object.keys(omitted).length > 0 ? { omitted } : {}) };
   } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
+    closeSync(descriptor);
   }
 }
 
