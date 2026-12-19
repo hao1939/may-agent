@@ -304,6 +304,10 @@ remaining in that assistant batch are blocked, and queued steering or follow-up
 input remains available for a later invocation. A rejected finish remains
 correctable in the current invocation.
 
+When reading a finish receipt, prefer the admitted canonical output. Otherwise
+interpret a flat Task `state` only when `status` is absent. An explicit
+`status: "blocked"` remains a checkpoint even if the caller also sent a Task state.
+
 ## Agent cooperation tools
 
 `manager-agents-tool.ts` offers bounded `call` and `fork` using a `task`
