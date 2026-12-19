@@ -248,24 +248,25 @@ returned execution history continue to expose work messages, not system setup.
 
 A Task is the goal. A Pi session is its saved history. An attempt is one
 bounded run. `sessionId` remains the individual Host execution reference;
-`piSessionId` identifies the native session. By default each managed execution
-starts fresh in `sessions/<executionId>/session.jsonl`. Standalone and Gym
-formats are unchanged.
+`piSessionId` identifies the native session. Managed Task owners resume by
+default within an approved shared-retention scope. Without `tasks.piSession`,
+each execution stays independent in `sessions/<executionId>/session.jsonl`.
+Standalone and Gym formats are unchanged.
 
-The installed App decides whether to resume or reset before each managed
-owner attempt. Omit `tasks.piSession` to stay fresh. For example:
+The installed App grants the scope. No chooser is needed for resume:
 
 ```ts
 piSession: {
   scope: "review",
   retention: "session",
-  choose: ({ previousAttempt }) =>
-    previousAttempt?.acceptedResult?.result?.nextSession === "reset" ? "reset" : "resume",
 }
 ```
 
-`nextSession` here is an App convention, not a Host protocol field.
-The App can instead return a constant or apply rules to the current claim.
+An optional `choose` callback can request `"resume"`, return `"reset"` to
+start a new reusable session, or return `undefined` to opt a Task out of
+sharing. Omitting the callback is different from returning `undefined`.
+There is no automatic reset schedule. The App may follow an agent preference
+in its accepted result or apply rules to the current claim.
 The agent cannot select a file or grant access. Change the installed scope
 when access changes. Only an exact, settled predecessor
 can resume. A sessionless failed retry cannot bypass cleanup of a live owner.
