@@ -40,10 +40,10 @@ describe("App input validation", () => {
     ]),
   });
 
-  it("requires an installed chooser and explicit shared retention for Pi reuse", () => {
-    const piSession = { scope: "review", retention: "session", choose: () => "resume" };
+  it("allows default Pi resume only with an explicit scope and shared retention", () => {
+    const piSession = { scope: "review", retention: "session" };
     expect(validateAppDefinition({ ...definition, tasks: { piSession } })).toEqual([]);
-    for (const change of [{ scope: " " }, { retention: undefined }, { choose: "resume" }]) {
+    for (const change of [{ scope: " " }, { retention: undefined }, { choose: "resume" }, { choose: null }]) {
       expect(validateAppDefinition({ ...definition, tasks: { piSession: { ...piSession, ...change } } }).join())
         .toContain("piSession");
     }

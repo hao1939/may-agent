@@ -243,8 +243,8 @@ export function validateAppDefinition(definition: unknown): string[] {
       }
       const pi = record(tasks.piSession);
       if (tasks.piSession !== undefined && (!pi || !nonEmpty(pi.scope) ||
-          pi.retention !== "session" || typeof pi.choose !== "function")) {
-        errors.push(`App ${appId} task piSession requires a non-empty scope, session retention and a choose function`);
+          pi.retention !== "session" || (pi.choose !== undefined && typeof pi.choose !== "function"))) {
+        errors.push(`App ${appId} task piSession requires a non-empty scope, session retention and a function if choose is provided`);
       }
       if (tasks.validateAction !== undefined && typeof tasks.validateAction !== "function") {
         errors.push(`App ${appId} task validateAction must be a function`);

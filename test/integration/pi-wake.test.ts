@@ -58,7 +58,7 @@ test("opted-in Pi session spans workers but audit reads stay inside the requeste
 
 
 test("fresh B1 and default resume preserve three-wake results", async () => {
-  const runSequence = async (mode: "fresh" | "resume" | "reset-third") => {
+  const runSequence = async (mode: "fresh" | "default" | "reset-third") => {
     const root = mkdtempSync(join(tmpdir(), `pi-${mode}-`));
     try {
       const results: Array<{
@@ -92,7 +92,7 @@ test("fresh B1 and default resume preserve three-wake results", async () => {
   };
 
   const fresh = await runSequence("fresh");
-  const resumed = await runSequence("resume");
+  const resumed = await runSequence("default");
   const resetThird = await runSequence("reset-third");
 
   expect(fresh.map(x => x.summary)).toEqual(resumed.map(x => x.summary));

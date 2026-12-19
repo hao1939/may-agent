@@ -354,7 +354,9 @@ export function selectPiSession(
 ): PiSessionStart | undefined {
   const { persistDir } = manager.registryStore;
   const { task, role, events, previousAttempt: prior } = input.attempt;
-  const mode = request.choose(structuredClone({ task, role, events, previousAttempt: prior }));
+  const mode = request.choose === undefined
+    ? "resume"
+    : request.choose(structuredClone({ task, role, events, previousAttempt: prior }));
   if (mode !== undefined && mode !== "reset" && mode !== "resume")
     throw new Error("App piSession.choose must return resume, reset or undefined");
   // Cleanup is independent of history reuse. Fresh B1 must never bypass

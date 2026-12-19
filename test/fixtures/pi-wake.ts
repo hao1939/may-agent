@@ -32,18 +32,19 @@ import { usageReply } from "./execution-usage.js";
 import { fakeModel } from "./model.js";
 
 const [root, key] = process.argv.slice(2);
-const freshControl = process.env.PI_WAKE_CONTROL === "fresh";
+const control = process.env.PI_WAKE_CONTROL;
+const freshControl = control === "fresh";
 const resourceStore = AppTaskResourceStore.fromDb(getDb(root), "sample");
 const tasks: AppTaskPolicy = {
   maxConcurrent: 1,
   piSession: {
     scope: key >= "G" ? "other" : "scope",
     retention: "session",
-    choose({ task, previousAttempt }) {
+    choose: control === "default" ? undefined : ({ task, previousAttempt }) => {
       assert.equal(task.id, "work");
       if (freshControl) return undefined;
       // Ad-hoc installed policy: reset only the third wake when requested.
-      if (process.env.PI_WAKE_CONTROL === "reset-third" && key === "D")
+      if (control === "reset-third" && key === "D")
         return "reset";
       return previousAttempt?.acceptedResult?.result?.nextSession === "reset" ? "reset" : "resume";
     },
@@ -233,7 +234,7 @@ if (key === "C") {
 if (key !== "A") assert(!text.includes("current-A"));
 const expectsInheritedA =
   !freshControl &&
-  !(process.env.PI_WAKE_CONTROL === "reset-third" && key === "D") &&
+  !(control === "reset-third" && key === "D") &&
   ["C", "D", "D2"].includes(key);
 assert.equal(text.includes("note-A"), key === "A" || expectsInheritedA);
 if (key === "D2") assert.deepEqual(active.previousAttempt?.acceptedResult?.inputKeys, []);
@@ -244,7 +245,7 @@ assert(piId);
 assert.equal(
   piId === readSessionMeta(root, previous ?? "absent")?.piSessionId,
   !freshControl &&
-    !(process.env.PI_WAKE_CONTROL === "reset-third" && key === "D") &&
+    !(control === "reset-third" && key === "D") &&
     ["C", "D", "D2", "F", "H"].includes(key),
 );
 assert.equal(
