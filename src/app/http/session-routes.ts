@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { SqliteDb } from "./read-model/state-db.js";
 import { executionTranscript, transcriptMessage } from "../../lib/persistence.js";
@@ -28,6 +28,20 @@ export function createSessionRouteHandlers(options: {
       )
       .all(sessionId);
     return json({ session, children });
+  }
+
+  // HTTP responses materialize complete transcript JSON. Reject oversized
+  // native files before verification or parsing can block the event loop.
+  const MAX_HTTP_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
+
+  function transcriptOverBudget(sessionId: string): boolean {
+    for (const filename of ["pi.jsonl", "session.jsonl"]) {
+      const path = join(STATE_DIR, "sessions", sessionId, filename);
+      if (existsSync(path) && statSync(path).size > MAX_HTTP_TRANSCRIPT_BYTES) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function resolveSessionJsonl(sessionId: string) {
@@ -123,11 +137,17 @@ export function createSessionRouteHandlers(options: {
   }
 
   function handleTranscript(sessionId: string): Response {
+    if (transcriptOverBudget(sessionId)) {
+      return json({ error: "Transcript exceeds HTTP read limit" }, 413);
+    }
     const transcript = readSessionTranscript(sessionId);
     return transcript ? json(transcript) : json({ error: "Transcript not found" }, 404);
   }
 
   function handleRawLog(sessionId: string, url: URL): Response {
+    if (transcriptOverBudget(sessionId)) {
+      return json({ error: "Transcript exceeds HTTP read limit" }, 413);
+    }
     const resolved = resolveSessionJsonl(sessionId);
     if (!resolved) return json({ error: "Transcript not found" }, 404);
     const lineNo = Number(url.searchParams.get("line") || "");
