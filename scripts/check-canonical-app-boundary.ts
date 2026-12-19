@@ -46,11 +46,11 @@ function sourceFiles(dir: string): string[] {
 
 const reconciliationExports = new Set([
   "TaskReconcileResult", "TaskReconcileState", "TaskReconcileAdmission",
-  "taskReconcileResultSchema", "taskAgentResultSchema", "admitTaskReconcileResult", "admitTaskResultForSchema",
+  "taskReconcileResultSchema", "taskAgentResultSchema", "admitTaskReconcileResult", "admitTaskResultForSchema", "admitTaskChanges",
 ]);
 
 // workflow.ts declares coordinator APIs alongside shared execution types; guard their consumers instead.
-const executionSource = /^packages\/sdk\/src\/(?:runtime\/|(?:workflow-kernel|workflow-result|execution|callable|agent-context|standalone)\.)/;
+const executionSource = /^packages\/sdk\/src\/(?:runtime\/|(?:workflow-kernel|workflow-result|command|execution|callable|agent-context|standalone)\.)/;
 
 export function importSpecifiers(path: string, execution = false): string[] {
   const text = readFileSync(path, "utf8");
