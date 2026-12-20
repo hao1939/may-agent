@@ -204,6 +204,9 @@ function normalizeManagedFinishPayload(
 }
 
 function formatFinishErrorHint(error: string): string {
+  if (error === "Conditions are valid only for waiting") {
+    return ' Hint: Need conditions? Use finish status:"wait" or reconcile state:"waiting", no response. Set inputKeys to only the outstanding inputs to resume. If done, omit conditions and select only fulfilled inputs.';
+  }
   const hints: string[] = [];
   if (/condition/i.test(error)) {
     hints.push('conditions item: { id, type, subject, owner, expected } or watcher { watch, resource }');
