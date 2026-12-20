@@ -509,6 +509,19 @@ test.each(["event", "continued-input"])("generic agent execution carries %s fact
               id: "sample", type: "sample.state", subject: "sample:1", owner: "app:example", expected: { state: "ready" },
             }],
           };
+          const conflict = { ...validReport, state: "converged", inputKeys: ["task:update"] };
+          for (const [tool, args] of [
+            [finish, { status: "done", summary: "Pending", conditions: validReport.conditions }],
+            [finish, { status: "done", summary: "Pending", output: conflict }],
+            [reconcile, conflict],
+          ] as const) {
+            const rejected = await tool.execute("conflict", args, undefined, undefined);
+            expect(rejected.terminate).not.toBe(true);
+            expect(rejected.content).toEqual([{
+              type: "text",
+              text: expect.stringMatching(/Conditions are valid only for waiting.*inputKeys.*resume.*fulfilled/),
+            }]);
+          }
           for (const name of ["finish", "reconcile"]) {
             const terminal = prepared.tools.find(tool => tool.name === name)!;
             expect(terminal).toBeDefined();
