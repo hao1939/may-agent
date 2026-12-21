@@ -28,10 +28,6 @@ type TaskExecutionInput = {
 };
 
 export type TaskAgentInput = TaskExecutionInput & {
-  approveModelCalls?: (change: {
-    appId: string; taskId: string; expectedGeneration: number; expectedResourceVersion: number;
-    stoppedAttemptId: string; reason: string;
-  }) => import("./app-task-reconciler.js").AppTaskRetryReceipt;
   priorExecution?: () => { sessions: string[]; assignedKeys: string[]; attemptId: string; running: boolean } | undefined;
   retryTask?: (change: { taskId: string; expectedGeneration: number; expectedResourceVersion: number }) =>
     import("./app-task-reconciler.js").AppTaskRetryReceipt;

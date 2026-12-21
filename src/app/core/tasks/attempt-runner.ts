@@ -17,11 +17,9 @@ import { canonicalAppEvent } from "../../canonical-app-event.js";
 import type { EventEnvelope } from "../events/bus.js";
 import { EVENT_RECORD_ONLY, childEventTrace, type AgentEvent, type EventBus } from "../events/bus.js";
 import { isConversationTask } from "../state/conversation-task-turns.js";
-import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
 import { appTaskExecutionPaths, withAppTaskWorkspace, type AppTaskExecutionPaths } from "./app-task-output-paths.js";
 import {
   assertAppTaskClaimCurrent,
-  appTaskContext,
   cancelAppTask,
   claimObservedAppTask,
   completeAppTask,
@@ -67,7 +65,7 @@ import {
 import { type AppTaskDispatch } from "./controller.js";
 import { recoverTaskConditions } from "./dependency-admission.js";
 import { type TaskCapabilityRun } from "./result.js";
-import { appTaskConfig, configuredAppAgent, configuredRegistryEntries, type AppTaskRuntimeDescriptor } from "./runtime-definition.js";
+import { appTaskConfig, type AppTaskRuntimeDescriptor } from "./runtime-definition.js";
 import type { AppTaskRuntimeOptions } from "./runtime-options.js";
 import { applyTaskChanges } from "./task-changes.js";
 import { recordTaskCheck } from "./task-check-observations.js";
@@ -895,49 +893,15 @@ async function executeTaskHandler(input: TaskHandlerInput, requeued: string[]): 
       unavailable: true,
     };
   }
-  const { id, agent } = input.descriptor;
-  const owner = agent.includes("/") ? agent : `${id}/${agent}`;
-  const selected = claim.agent.includes("/") ? claim.agent : `${id}/${claim.agent}`;
-  if (!owner.startsWith(`${id}/`) || selected !== owner || claim.handler !== `agent:${claim.agent}`) {
-    return runTaskAgent(input);
-  }
-  return runTaskAgent(input, ownerRetry(input, requeued),
-    input.opts.modelCallSupervisor === owner ? modelCallApproval(input, owner) : undefined);
-}
-
-function modelCallApproval({ opts, descriptor, claim, attempt }: TaskHandlerInput, agent: string): TaskAgentInput["approveModelCalls"] {
-  const actor = { appId: descriptor.id, taskId: claim.taskId, generation: claim.generation, attemptId: claim.attemptId };
-  return ({ appId, taskId, expectedGeneration, expectedResourceVersion, stoppedAttemptId, reason }) => {
-    attempt.signal.throwIfAborted();
-    if (appId === actor.appId) throw new Error("Cannot approve your own App's model calls");
-    if (!reason.trim() || reason.length > 500) throw new Error("A brief model-call approval reason is required");
-    const entry = configuredRegistryEntries(opts).find(e => e.definition.id === appId && e.definition.tasks);
-    if (!entry) throw new Error("Approval requires an installed target App");
-    const { db } = descriptor.resourceStore;
-    const controlKey = `model-approval:${JSON.stringify([appId, taskId, expectedGeneration, stoppedAttemptId])}`;
-    let replay = false;
-    const receipt = stateTransaction(db, () => {
-      assertCurrentTaskActor(descriptor, actor, "model-call approval");
-      const store = AppTaskResourceStore.activeFromDb(db, appId);
-      if (descriptor.reconciliationPaused || descriptor.resourceStore.projectLifecycle() !== "active" ||
-          !store || store.projectLifecycle() !== "active") throw new Error("Approval requires two active Apps");
-      replay = Boolean(store.readControlReceipt(controlKey));
-      const target = appTaskContext({
-        appDir: entry.appDir, projectDir: entry.appDir, agent: configuredAppAgent(entry.definition, entry.appDir),
-        maxConcurrent: entry.definition.tasks?.maxConcurrent ?? 1, resourceStore: store,
-      });
-      return retryFailedAppTask(target, { appId, taskId, expectedGeneration, expectedResourceVersion, controlKey,
-        modelApproval: { actor, agent, stoppedAttemptId, reason: reason.trim() } });
-    });
-    if (!replay) opts.bus.emit({ type: "app.task.ready", source: "app-task-reconciler", owner: `app:${appId}`,
-      target: { appId, taskId }, data: { appId, taskId } });
-    return receipt;
-  };
+  return runTaskAgent(input, ownerRetry(input, requeued));
 }
 
 function ownerRetry({ descriptor, claim, attempt }: TaskHandlerInput, requeued: string[]): TaskAgentInput["retryTask"] {
-  const { id: appId, resourceStore: store } = descriptor;
-  if (descriptor.app.tasks?.ownerRetry !== true) return undefined;
+  const { id: appId, agent, resourceStore: store } = descriptor;
+  const owner = agent.includes("/") ? agent : `${appId}/${agent}`;
+  const selected = claim.agent.includes("/") ? claim.agent : `${appId}/${claim.agent}`;
+  if (descriptor.app.tasks?.ownerRetry !== true || !owner.startsWith(`${appId}/`) || selected !== owner ||
+      claim.handler !== `agent:${claim.agent}`) return undefined;
   const config = appTaskConfig(descriptor);
   return ({ taskId, expectedGeneration, expectedResourceVersion }) => {
     attempt.signal.throwIfAborted();

@@ -303,30 +303,6 @@ function createManagedTaskFinish(
   };
 }
 
-function modelCallApprovalTool(approve: NonNullable<TaskAgentInput["approveModelCalls"]>): AgentTool {
-  const parameters = Type.Object({
-    appId: Type.String({ pattern: "\\S" }),
-    taskId: Type.String({ pattern: "\\S" }),
-    expectedGeneration: Type.Integer({ minimum: 1 }),
-    expectedResourceVersion: Type.Integer({ minimum: 1 }),
-    stoppedAttemptId: Type.String({ pattern: "\\S" }),
-    reason: Type.String({ pattern: "\\S", maxLength: 500 }),
-  }, { additionalProperties: false });
-  const tool: AgentTool<typeof parameters> = {
-    name: "approve_model_calls",
-    label: "Approve one more model-call block",
-    executionMode: "sequential",
-    description: "Inspect another App's model-limit stop via task_inspect first. Use retryExhausted.attemptId as stoppedAttemptId. Approve one fresh block only if further work is justified and safe. Requeue is not completion.",
-    parameters,
-    async execute(_id, params, signal) {
-      signal?.throwIfAborted();
-      const receipt = approve(params);
-      return { content: [{ type: "text", text: JSON.stringify(receipt) }], details: receipt };
-    },
-  };
-  return tool;
-}
-
 function ownerRetryTool(appId: string, retry: NonNullable<TaskAgentInput["retryTask"]>): AgentTool {
   const parameters = Type.Object({
     appId: Type.Literal(appId),
@@ -501,8 +477,7 @@ async function executeTaskAgent(
     trace,
     requireFinish: true,
     createFinish: () => finish,
-    toolBindings: [reconcile, ...(reader ? [reader] : []), ...(input.retryTask ? [ownerRetryTool(descriptor.id, input.retryTask)] : []),
-      ...(input.approveModelCalls ? [modelCallApprovalTool(input.approveModelCalls)] : [])],
+    toolBindings: [reconcile, ...(reader ? [reader] : []), ...(input.retryTask ? [ownerRetryTool(descriptor.id, input.retryTask)] : [])],
     ...(reader ? { directTools: [...DEFAULT_DIRECT_TOOL_NAMES, reader.name] } : {}),
     toolPolicy: "full" as const,
     toolDiscovery: "auto" as const,

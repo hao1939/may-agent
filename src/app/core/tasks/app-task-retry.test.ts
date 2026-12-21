@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { defineApp, Type } from "@may-agent/sdk/app";
 import { EventBus } from "../events/bus.js";
 import { runTaskAttempt } from "./attempt-runner.js";
+import { reviewModelStop } from "./model-review.js";
 import type { TaskAgentInput } from "./execution.js";
 import { matchingAppTaskConditionTaskIds, trackAppTaskConditionEventForTasks } from "./app-task-condition-tracker.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
@@ -25,6 +26,7 @@ import {
   observeAppTaskIntent,
   readAppTaskAdmissionOutcome,
   recordAppTaskTrigger,
+  recordModelReview,
   retryFailedAppTask,
   reportAppTaskFailure,
   releaseStaleAppTaskResult,
@@ -90,6 +92,56 @@ it("keeps spent calls across retry, restart and a different input's answer until
   completeAppTask(f.config, due, { summary: "Original answered" });
   admitHuman(f, "new-assignment");
   expect(reserve(f.claim())).toBe(true);
+});
+
+it("recovers an interrupted model review and retries only the human notice after restart", async () => {
+  const f = fixture();
+  const stopped = f.claim();
+  failAppTaskAttempt(f.config, stopped, "Limit", { reason: "ModelCallLimitExceeded" });
+  recordModelReview(f.config, "work", stopped.attemptId, { reviewing: true });
+  f.reopen();
+  let reviews = 0;
+  const notices: string[] = [];
+  const run = () => reviewModelStop(f.config, "work", {
+    agent: "deputy/lead",
+    async decide() { reviews++; throw new Error("Unexpected second review"); },
+    notify(_appId, _taskId, attemptId, message) {
+      notices.push(`${attemptId}:${message}`);
+      if (notices.length === 1) throw new Error("Delivery unavailable");
+    },
+  });
+  await expect(run()).rejects.toThrow("Delivery unavailable");
+  f.reopen();
+  expect(f.config.resourceStore.nextDueAt()).not.toBeNull();
+  await run();
+  await run();
+  expect(notices).toHaveLength(2);
+  expect(notices[1]).toBe(notices[0]);
+  expect(reviews).toBe(0);
+  expect(f.config.resourceStore.nextDueAt()).toBeNull();
+  expect(() => f.claim()).toThrow("attention");
+  expect(readAppTaskAdmissionOutcome(f.config, "work", "ask:measure")).toBeNull();
+});
+
+it("a late model approval cannot resume changed work or repeat a prior grant", async () => {
+  const f = fixture();
+  const notices: string[] = [];
+  const run = (change: boolean) => reviewModelStop(f.config, "work", {
+    agent: "deputy/lead",
+    async decide() {
+      if (change) admitHuman(f);
+      return { allowed: true, reason: "Verified partial work", sessionId: "decision" };
+    },
+    notify(_appId, _taskId, _attemptId, message) { notices.push(message); },
+  });
+  failAppTaskAttempt(f.config, f.claim(), "Limit", { reason: "ModelCallLimitExceeded" });
+  expect(await run(false)).toBe(true);
+  f.reopen();
+  expect(await run(false)).toBe(false);
+  failAppTaskAttempt(f.config, f.claim(), "Next limit", { reason: "ModelCallLimitExceeded" });
+  expect(await run(true)).toBe(false);
+  expect(notices).toEqual([expect.stringContaining("changed during review")]);
+  expect(() => f.claim()).toThrow("attention");
 });
 
 function retainLegacyFailureCounter(f: ReturnType<typeof fixture>, count: number) {
@@ -179,82 +231,6 @@ it("binds a single durable retry to the active direct App owner and returns the 
   });
   expect(store.readTask("another")?.status.phase).toBe("converged");
   expect(store.readTask("work")?.status.phase).toBe("attention");
-});
-
-it("a configured deputy can approve one block per exact model stop, never its own App", async () => {
-  const f = fixture(1);
-  const store = f.config.resourceStore;
-  const root = f.config.appDir;
-  const deputy = AppTaskResourceStore.fromDb(store.db, "deputy");
-  const source = appTaskTestContext({ appId: "deputy", appDir: root, resourceStore: deputy, agent: "lead",
-    tree: { root_task_id: "root", groups: { root: { id: "root", parent_id: null } } } });
-  const bus = new EventBus();
-  const wakes: string[] = [];
-  bus.subscribe(event => {
-    if (event.type === "app.task.ready") wakes.push(`${event.data.appId}/${event.data.taskId}`);
-  });
-  const target = defineApp({ id: "sample", version: 1, agent: "owner", inputSchema: Type.Object({}), tasks: {} });
-  const stop = (reason: string) => {
-    const claim = f.claim();
-    if (reason === "ModelCallLimitExceeded") store.db.exec("UPDATE app_tasks SET model_calls=1200 WHERE app_id='sample'");
-    failAppTaskAttempt(f.config, claim, "Stopped", { reason });
-    return { appId: "sample", taskId: "work", expectedGeneration: 1,
-      expectedResourceVersion: store.readTask("work")!.metadata.resourceVersion,
-      stoppedAttemptId: claim.attemptId, reason: "Confirmed safe work remains" };
-  };
-  const run = async (taskId: string, supervisor: string | undefined, agent: string,
-    review?: (approve: NonNullable<TaskAgentInput["approveModelCalls"]>) => void) => {
-    observeAppTaskIntent(source, { appAgent: "lead", intent: { ...f.intent, id: taskId, agent } });
-    await runTaskAttempt({
-      taskId,
-      descriptor: { id: "deputy", agent: "lead", appDir: root, projectDir: root, resourceStore: deputy,
-        reconciliationPaused: false, app: defineApp({ id: "deputy", version: 1, agent: "lead", inputSchema: Type.Object({}) }) },
-      opts: { projectsRoot: root, projectRoot: root, bus, hostCapacity: new HostCapacity(1), modelCallSupervisor: supervisor,
-        appRegistrySnapshot: { id: "test", generation: 1, entries: [{ appDir: root, definition: target }] },
-        agents: { available: () => true, prepare: async () => true, role: name => ({ agent: name, instructions: "" }),
-          snapshot() { return this; },
-          async execute(input) {
-            if (review) review(input.approveModelCalls!);
-            else expect(input.approveModelCalls).toBeUndefined();
-            return { handlerResult: { state: "converged", summary: "Reviewed", facts: [], actions: [] }, runId: taskId };
-          } } },
-      dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" }, reportTiming() {},
-    });
-    expect(deputy.readTask(taskId)?.status.phase).toBe("converged");
-  };
-  await run("disabled", undefined, "lead");
-  await run("helper", "deputy/lead", "helper");
-  const ordinary = stop("HandlerExecutionFailed");
-  await run("ordinary", "deputy/lead", "lead", approve => {
-    expect(() => approve(ordinary)).toThrow("exact current model-limit stop");
-  });
-  retryFailedAppTask(f.config, ordinary);
-  const first = stop("ModelCallLimitExceeded");
-  let stale: TaskAgentInput["approveModelCalls"];
-  await run("first", "deputy/lead", "lead", approve => {
-    stale = approve;
-    expect(() => approve({ ...first, appId: "deputy" })).toThrow("own App");
-    expect(() => approve({ ...first, stoppedAttemptId: "wrong" })).toThrow("exact current");
-    expect(() => approve({ ...first, expectedResourceVersion: 1 })).toThrow("version changed");
-    store.setProjectLifecycle("paused");
-    expect(() => approve(first)).toThrow("active Apps");
-    store.setProjectLifecycle("active");
-    const receipt = approve(first);
-    expect(receipt.modelApproval).toMatchObject({ agent: "deputy/lead", actor: { taskId: "first" }, reason: first.reason });
-    expect(approve(first)).toEqual(receipt);
-  });
-  expect(() => stale!(first)).toThrow("no longer current");
-  expect(store.db.prepare("SELECT model_calls FROM app_tasks WHERE app_id='sample' AND task_id='work'").get())
-    .toEqual({ model_calls: 0 });
-  const second = stop("ModelCallLimitExceeded");
-  await run("second", "deputy/lead", "lead", approve => {
-    expect(approve(first).previousAttemptId).toBe(first.stoppedAttemptId);
-    expect(store.readTask("work")?.status.phase).toBe("attention");
-    expect(approve(second).previousAttemptId).toBe(second.stoppedAttemptId);
-  });
-  expect(wakes).toEqual(["sample/work", "sample/work"]);
-  expect(store.readTask("work")?.status.phase).toBe("pending");
-  expect(readAppTaskAdmissionOutcome(f.config, "work", "ask:measure")).toBeNull();
 });
 
 it.each([false, true])("exhausts the current caller after success and clock rollback (legacy=%s)", (legacy) => {

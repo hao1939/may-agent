@@ -64,19 +64,22 @@ upgrade; historical usage is not charged retroactively.
 The next model call stops the attempt with `ModelCallLimitExceeded` and sends
 the Task to attention, even under unlimited automatic retries. The caller's
 input remains unanswered. This is an execution stop, not a judgment about the
-goal. An operator can retry that stop via the control socket. Authorized
-reopening starts fresh. The ordinary `task_retry` tool cannot renew this limit.
+goal. Neither the worker nor its workflow requests review or manages renewal.
 
-An installation may set `MAY_TASK_MODEL_SUPERVISOR=deputy/lead` (replace with
-the existing App/owner pair). Unset by default. Only direct attempts of that
-App's local owner get `approve_model_calls`, never helpers or workflows.
-Inspect the target and prior effects first. Supply the exact App, Task,
-generation, resource version, `retryExhausted.attemptId` and a brief reason.
-Each approval requeues one current model-limit stop in another active App
-with one fresh block of 1,200 calls. The receipt records the approving attempt
-and reason; replay cannot renew again. A later stop needs a new decision.
-The supervisor's own App still needs the operator. No automatic approval,
-new supervisor Task, change of owner or exemption is implied.
+Set `MAY_TASK_MODEL_SUPERVISOR=deputy/lead` to select an existing App agent.
+The controller submits each stop to that agent for a bounded, read-only
+decision. Approval automatically requeues the same assignment with one fresh
+block, only if the reviewed generation, version and stopped attempt still
+match. The receipt records the review session and reason. Each subsequent
+stop requires its own decision; ordinary `task_retry` cannot renew the limit.
+
+Declined, stale, interrupted or unavailable review leaves the Task paused and
+posts a notice to the configured human Conversation (`CONVERSATION_APP` and
+optional `CONVERSATION_ID`). The supervisor's own App goes directly to the
+human. Recovery retries an undelivered notice with the same message key, not
+the model decision. Without a configured destination, delivery stays pending
+and reports an error. Conversation acceptance does not prove external transport
+delivery. The operator can retry a paused stop through the control socket.
 
 ## Worker supervision
 

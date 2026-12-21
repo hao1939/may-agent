@@ -91,7 +91,7 @@ test.each([
   }
 });
 
-test("owner retry stays App-bound and reviewed model renewal uses a separate explicit tool", async () => {
+test("owner retry is discoverable, App-bound and returns a requeue receipt", async () => {
   const root = mkdtempSync(join(tmpdir(), "may-owner-retry-"));
   try {
     const calls: string[] = [];
@@ -109,11 +109,6 @@ test("owner retry stays App-bound and reviewed model renewal uses a separate exp
         expect((await retry("foreign")).content).toMatchObject([{ text: expect.stringContaining("error") }]);
         expect(calls).toEqual([]);
         expect((await retry("sample")).content).toMatchObject([{ text: expect.stringContaining("requeued") }]);
-        const approval = await call.execute("approve", { name: "approve_model_calls", arguments: {
-          appId: "foreign", taskId: "target", expectedGeneration: 1, expectedResourceVersion: 4,
-          stoppedAttemptId: "stop", reason: "Checked prior effects",
-        } });
-        expect(approval.content).toMatchObject([{ text: expect.stringContaining("requeued") }]);
         return { status: "done", sessionId: "retry-owner", structuredResult: {
           state: "converged", summary: "Retry requested", facts: ["receipt obtained"],
         } };
@@ -129,12 +124,8 @@ test("owner retry stays App-bound and reviewed model renewal uses a separate exp
         calls.push(taskId);
         return { disposition: "requeued" };
       },
-      approveModelCalls: ({ appId, stoppedAttemptId }: { appId: string; stoppedAttemptId: string }) => {
-        calls.push(`${appId}/${stoppedAttemptId}`);
-        return { disposition: "requeued" };
-      },
     } as unknown as TaskAgentInput);
-    expect(calls).toEqual(["target", "foreign/stop"]);
+    expect(calls).toEqual(["target"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

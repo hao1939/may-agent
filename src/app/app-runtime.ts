@@ -11,6 +11,7 @@ import { startAppInboxRuntime, type AppInboxRuntime } from "./composition/app-in
 import { runsBackgroundWork, startBackgroundRuntime } from "./composition/background-startup.js";
 import type { AppReporting } from "./composition/reporting.js";
 import { createTaskAdmissionProcess } from "./composition/workers/task-admission-process.js";
+import { createModelReview } from "./composition/model-review.js";
 import {
   createTaskAttemptProcessExecutor,
   createTaskRecoveryProcessExecutor,
@@ -204,6 +205,8 @@ export async function runAppRuntime(opts: {
     manager,
     bus,
     taskRuntimeMode: backgroundEnabled ? "controllers" : "none",
+    modelReview: createModelReview(manager, process.env.MAY_TASK_MODEL_SUPERVISOR?.trim(), humanInterface,
+      (message) => events.publish(message, { source: "task-model-review" })),
     appRegistry,
     hostCapacity,
     executeTaskAttempt: createTaskAttemptProcessExecutor({

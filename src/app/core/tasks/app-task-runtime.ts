@@ -82,6 +82,7 @@ import type { AppTaskRuntimeOptions } from "./runtime-options.js";
 import { appTaskSessionBinding } from "./session-binding.js";
 import { closeCreatedAppTask } from "./task-closure.js";
 import { coordinationTaskIds } from "./task-coordination.js";
+import { reviewModelStop } from "./model-review.js";
 import { reviseAppTask, type TaskRevisionActor } from "./task-revision.js";
 
 function publishAppTaskTiming(
@@ -616,6 +617,9 @@ function installConventionTaskControllers(
                 dispatch,
                 reason: "task-controller",
               });
+          if (activeOpts.modelReview && await reviewModelStop(config, taskId, activeOpts.modelReview)) {
+            enqueueAppTask(controller, config, taskId, { promote: true });
+          }
           const dependentEntries = new Map(
             appTaskQueueEntries(config, dependentTaskIds).map((entry) => [entry.taskId, entry]),
           );
