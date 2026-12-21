@@ -14,6 +14,13 @@ This page maps the owning source and tests. App-specific designs belong to the
 App and may be supplied as context for a change; they are not a prerequisite
 for working on this repository.
 
+Execution usage snapshots include `finishRejectionsBeforeAcceptance` only
+when a live `finish` or `reconcile` result carries a canonical output.
+It counts distinct rejected call IDs before that acceptance within this
+invocation, without retaining call IDs, arguments or feedback in usage.
+Absence is unknown, not zero. Tool acceptance alone is not Task settlement:
+consumers must check the bound owner attempt and its accepted result.
+
 ## Reading order
 
 ```text
