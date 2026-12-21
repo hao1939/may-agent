@@ -112,6 +112,8 @@ docker exec "$root_container_id" /bin/sh -ec '
   test "$(stat -c %u:%g /tmp/may-agent-ttyd.sock)" = 0:0
   test "$HERDR_SESSION" = may-terminal2
   test "$PI_CLIPBOARD_OSC52" = 1
+  test "$(readlink -f "$(command -v python)")" = "$(readlink -f "$(command -v python3)")"
+  python -c "import sys; assert sys.version_info.major == 3"
   command -v xclip >/dev/null
   command -v xsel >/dev/null
   printf "smoke-clipboard" | xclip -selection clipboard

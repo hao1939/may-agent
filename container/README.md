@@ -35,6 +35,9 @@ Rather than spawning a chain of shell setup scripts on startup or intercepting C
 
 ## Runtime identity and `docker exec`
 
+Both `python` and `python3` run the image's system Python 3 interpreter.
+The `python` symlink is installed at image build time, not by a Host binary reload.
+
 The container runs as root. Docker exec, May Host, Herdr, ttyd, Chrome, nginx,
 and deployment helpers use the same identity; sockets are owned by root as well.
 There is no runtime-user switch, UID/GID remapping, or privilege-drop wrapper.
