@@ -2048,6 +2048,7 @@ export function appTaskQueueEntries(config: AppTaskContext, taskIds: Iterable<st
 }
 
 export type AppTaskRetryReceipt = {
+  modelApproval?: { actor: import("./task-actor.js").TaskControlActor; agent: string; reason: string };
   receiptId: string;
   action: "app.task.retry";
   disposition: "requeued";
@@ -2076,6 +2077,7 @@ export function retryFailedAppTask(
     expectedResourceVersion: number;
     controlKey?: string;
     operatorRetry?: boolean;
+    modelApproval?: NonNullable<AppTaskRetryReceipt["modelApproval"]> & { stoppedAttemptId: string };
   },
 ): AppTaskRetryReceipt {
   if (config.resourceStore.isCancelled(input.taskId)) {
@@ -2128,8 +2130,14 @@ export function retryFailedAppTask(
     );
   }
   const modelLimit = attempt.failureReason === "ModelCallLimitExceeded";
-  if (modelLimit && !input.operatorRetry) {
-    throw new Error("Assignment model call limit reached; explicit operator retry required");
+  if (input.modelApproval && (!modelLimit || resource.status.phase !== "attention" ||
+      resource.status.retryExhausted?.generation !== input.expectedGeneration ||
+      resource.status.retryExhausted.attemptId !== input.modelApproval.stoppedAttemptId ||
+      input.appId === input.modelApproval.actor.appId || attempt.owner === input.modelApproval.agent)) {
+    throw new Error("Approval requires the exact current model-limit stop");
+  }
+  if (modelLimit && !input.operatorRetry && !input.modelApproval) {
+    throw new Error("Assignment model call limit reached; supervisor approval or explicit operator retry required");
   }
 
   const previousResourceVersion = resource.metadata.resourceVersion;
@@ -2147,6 +2155,9 @@ export function retryFailedAppTask(
     currentAttemptId: undefined,
   });
   const receipt: AppTaskRetryReceipt = {
+    ...(input.modelApproval ? { modelApproval: {
+      actor: input.modelApproval.actor, agent: input.modelApproval.agent, reason: input.modelApproval.reason,
+    } } : {}),
     receiptId: randomUUID(),
     action: "app.task.retry",
     disposition: "requeued",

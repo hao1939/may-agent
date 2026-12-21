@@ -64,9 +64,19 @@ upgrade; historical usage is not charged retroactively.
 The next model call stops the attempt with `ModelCallLimitExceeded` and sends
 the Task to attention, even under unlimited automatic retries. The caller's
 input remains unanswered. This is an execution stop, not a judgment about the
-goal. Only explicit operator retry of that stop via the control socket or
-authorized reopening renews an exhausted allowance. The agent's `task_retry`
-cannot requeue a model-limit stop.
+goal. An operator can retry that stop via the control socket. Authorized
+reopening starts fresh. The ordinary `task_retry` tool cannot renew this limit.
+
+An installation may set `MAY_TASK_MODEL_SUPERVISOR=deputy/lead` (replace with
+the existing App/owner pair). Unset by default. Only direct attempts of that
+App's local owner get `approve_model_calls`, never helpers or workflows.
+Inspect the target and prior effects first. Supply the exact App, Task,
+generation, resource version, `retryExhausted.attemptId` and a brief reason.
+Each approval requeues one current model-limit stop in another active App
+with one fresh block of 1,200 calls. The receipt records the approving attempt
+and reason; replay cannot renew again. A later stop needs a new decision.
+The supervisor's own App still needs the operator. No automatic approval,
+new supervisor Task, change of owner or exemption is implied.
 
 ## Worker supervision
 

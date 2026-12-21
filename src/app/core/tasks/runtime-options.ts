@@ -21,6 +21,8 @@ export interface AppTaskRuntimeOptions {
   hostCapacity: HostCapacity;
   /** One explicit prompt-feedback pilot. No execution enforcement is enabled. */
   workloadFeedbackAppId?: string;
+  /** Installation-selected App owner (app/agent); never inferred from a Task or message. */
+  modelCallSupervisor?: string;
   /**
    * Optional execution boundary for one claimed Task attempt. Production uses
    * an isolated process; tests and explicit single-process tools may omit it.

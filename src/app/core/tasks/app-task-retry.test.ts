@@ -181,6 +181,82 @@ it("binds a single durable retry to the active direct App owner and returns the 
   expect(store.readTask("work")?.status.phase).toBe("attention");
 });
 
+it("a configured deputy can approve one block per exact model stop, never its own App", async () => {
+  const f = fixture(1);
+  const store = f.config.resourceStore;
+  const root = f.config.appDir;
+  const deputy = AppTaskResourceStore.fromDb(store.db, "deputy");
+  const source = appTaskTestContext({ appId: "deputy", appDir: root, resourceStore: deputy, agent: "lead",
+    tree: { root_task_id: "root", groups: { root: { id: "root", parent_id: null } } } });
+  const bus = new EventBus();
+  const wakes: string[] = [];
+  bus.subscribe(event => {
+    if (event.type === "app.task.ready") wakes.push(`${event.data.appId}/${event.data.taskId}`);
+  });
+  const target = defineApp({ id: "sample", version: 1, agent: "owner", inputSchema: Type.Object({}), tasks: {} });
+  const stop = (reason: string) => {
+    const claim = f.claim();
+    if (reason === "ModelCallLimitExceeded") store.db.exec("UPDATE app_tasks SET model_calls=1200 WHERE app_id='sample'");
+    failAppTaskAttempt(f.config, claim, "Stopped", { reason });
+    return { appId: "sample", taskId: "work", expectedGeneration: 1,
+      expectedResourceVersion: store.readTask("work")!.metadata.resourceVersion,
+      stoppedAttemptId: claim.attemptId, reason: "Confirmed safe work remains" };
+  };
+  const run = async (taskId: string, supervisor: string | undefined, agent: string,
+    review?: (approve: NonNullable<TaskAgentInput["approveModelCalls"]>) => void) => {
+    observeAppTaskIntent(source, { appAgent: "lead", intent: { ...f.intent, id: taskId, agent } });
+    await runTaskAttempt({
+      taskId,
+      descriptor: { id: "deputy", agent: "lead", appDir: root, projectDir: root, resourceStore: deputy,
+        reconciliationPaused: false, app: defineApp({ id: "deputy", version: 1, agent: "lead", inputSchema: Type.Object({}) }) },
+      opts: { projectsRoot: root, projectRoot: root, bus, hostCapacity: new HostCapacity(1), modelCallSupervisor: supervisor,
+        appRegistrySnapshot: { id: "test", generation: 1, entries: [{ appDir: root, definition: target }] },
+        agents: { available: () => true, prepare: async () => true, role: name => ({ agent: name, instructions: "" }),
+          snapshot() { return this; },
+          async execute(input) {
+            if (review) review(input.approveModelCalls!);
+            else expect(input.approveModelCalls).toBeUndefined();
+            return { handlerResult: { state: "converged", summary: "Reviewed", facts: [], actions: [] }, runId: taskId };
+          } } },
+      dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" }, reportTiming() {},
+    });
+    expect(deputy.readTask(taskId)?.status.phase).toBe("converged");
+  };
+  await run("disabled", undefined, "lead");
+  await run("helper", "deputy/lead", "helper");
+  const ordinary = stop("HandlerExecutionFailed");
+  await run("ordinary", "deputy/lead", "lead", approve => {
+    expect(() => approve(ordinary)).toThrow("exact current model-limit stop");
+  });
+  retryFailedAppTask(f.config, ordinary);
+  const first = stop("ModelCallLimitExceeded");
+  let stale: TaskAgentInput["approveModelCalls"];
+  await run("first", "deputy/lead", "lead", approve => {
+    stale = approve;
+    expect(() => approve({ ...first, appId: "deputy" })).toThrow("own App");
+    expect(() => approve({ ...first, stoppedAttemptId: "wrong" })).toThrow("exact current");
+    expect(() => approve({ ...first, expectedResourceVersion: 1 })).toThrow("version changed");
+    store.setProjectLifecycle("paused");
+    expect(() => approve(first)).toThrow("active Apps");
+    store.setProjectLifecycle("active");
+    const receipt = approve(first);
+    expect(receipt.modelApproval).toMatchObject({ agent: "deputy/lead", actor: { taskId: "first" }, reason: first.reason });
+    expect(approve(first)).toEqual(receipt);
+  });
+  expect(() => stale!(first)).toThrow("no longer current");
+  expect(store.db.prepare("SELECT model_calls FROM app_tasks WHERE app_id='sample' AND task_id='work'").get())
+    .toEqual({ model_calls: 0 });
+  const second = stop("ModelCallLimitExceeded");
+  await run("second", "deputy/lead", "lead", approve => {
+    expect(approve(first).previousAttemptId).toBe(first.stoppedAttemptId);
+    expect(store.readTask("work")?.status.phase).toBe("attention");
+    expect(approve(second).previousAttemptId).toBe(second.stoppedAttemptId);
+  });
+  expect(wakes).toEqual(["sample/work", "sample/work"]);
+  expect(store.readTask("work")?.status.phase).toBe("pending");
+  expect(readAppTaskAdmissionOutcome(f.config, "work", "ask:measure")).toBeNull();
+});
+
 it.each([false, true])("exhausts the current caller after success and clock rollback (legacy=%s)", (legacy) => {
   setSystemTime(new Date("2026-10-15T00:00:00Z"));
   const f = fixture("unlimited");

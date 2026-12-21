@@ -163,6 +163,7 @@ export async function prepareDaemonAgents(opts: {
       bus: opts.bus,
       hostCapacity: opts.hostCapacity,
       workloadFeedbackAppId: process.env.MAY_TASK_WORKLOAD_FEEDBACK_APP?.trim().replace(/\.app$/, "") || undefined,
+      modelCallSupervisor: process.env.MAY_TASK_MODEL_SUPERVISOR?.trim(),
       ...createTaskExecutionBackends({
         manager: opts.manager,
         bus: opts.bus,

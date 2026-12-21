@@ -274,7 +274,7 @@ function runtimeTaskAttempt(
       if (closed) throw new Error("Task attempt is closed");
       controller.signal.throwIfAborted();
       if (!descriptor.resourceStore.reserveModelCall(claim.taskId, claim.generation, claim.attemptId, MAX_ASSIGNMENT_MODEL_CALLS)) {
-        const error = new ModelCallLimitExceeded(`Assignment model call limit (${MAX_ASSIGNMENT_MODEL_CALLS}) reached; operator retry required`);
+        const error = new ModelCallLimitExceeded(`Assignment model call limit (${MAX_ASSIGNMENT_MODEL_CALLS}) reached; supervisor approval or operator retry required`);
         controller.abort(error);
         throw error;
       }
@@ -599,7 +599,11 @@ export async function runTaskExecutorAttempt(
   }
 }
 
-export async function runTaskAgent(input: TaskHandlerInput, retryTask?: TaskAgentInput["retryTask"]): Promise<TaskCapabilityRun> {
+export async function runTaskAgent(
+  input: TaskHandlerInput,
+  retryTask?: TaskAgentInput["retryTask"],
+  approveModelCalls?: TaskAgentInput["approveModelCalls"],
+): Promise<TaskCapabilityRun> {
   const { opts, descriptor, claim, ...execution } = input;
   const agentRunner = opts.agents ?? opts.runner;
   const taskAgent = claim.agent.includes("/") ? claim.agent : `${descriptor.id}/${claim.agent}`;
@@ -631,6 +635,7 @@ export async function runTaskAgent(input: TaskHandlerInput, retryTask?: TaskAgen
   const report = await agentRunner.execute({
     ...execution,
     retryTask,
+    approveModelCalls,
     attempt: { ...execution.attempt, role: agentRunner.role(taskAgent) },
     priorExecution() {
       const prior = descriptor.resourceStore.lastSessionAttempt(claim.taskId, claim.attemptId);
