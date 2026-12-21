@@ -115,18 +115,20 @@ function previewTaskInputBatch(value: unknown, pointer: string): unknown {
   if (bytes(value) <= SECTION_BYTES) return value;
   const batch = record(value);
   if (!batch) return preview(value, SECTION_BYTES, pointer);
+  const entries = Object.entries(batch);
+  const sections = entries.map(([key, item]) => [
+    key,
+    key === "items" || key === "continuedInputs"
+      ? previewTaskInputItems(item, `${pointer}/${pointerKey(key)}`)
+      : preview(item, 300, `${pointer}/${pointerKey(key)}`),
+  ] as const);
+  // Independent section budgets can preserve the entire batch without a detail read.
+  if (sections.every(([key, item]) => Object.is(item, batch[key]))) return value;
   return {
     omitted: true,
     pointer,
-    preview: Object.fromEntries(
-      Object.entries(batch).map(([key, item]) => [
-        key,
-        key === "items" || key === "continuedInputs"
-          ? previewTaskInputItems(item, `${pointer}/${pointerKey(key)}`)
-          : preview(item, 300, `${pointer}/${pointerKey(key)}`),
-      ]),
-    ),
-    totalItems: Object.keys(batch).length,
+    preview: Object.fromEntries(sections),
+    totalItems: entries.length,
   };
 }
 
