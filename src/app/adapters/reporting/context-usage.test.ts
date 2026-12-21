@@ -106,6 +106,45 @@ test("usage snapshots survive reopen, replace rather than add, and expose partia
   }
 });
 
+test("usage retains only distinct rejection counts before a later canonical finish in the same invocation", () => {
+  const root = mkdtempSync(join(tmpdir(), "usage-finish-"));
+  try {
+    const db = getDb(root);
+    const observer = observeExecutionUsage(root, {
+      sessionId: "owner", agent: "worker", configuredModel: "fixture/model-a",
+    }, error => { throw error; });
+    observer.preparation(preparationFixture);
+    const result = (toolName: string, toolCallId: string, accepted = false) =>
+      observer.observe({ type: "message_end", message: {
+        role: "toolResult", toolName, toolCallId, timestamp: 1, isError: false,
+        content: [{ type: "text", text: accepted ? "done" : "finish() error: private detail" }],
+        details: accepted ? { canonicalOutput: { summary: "private answer" } } : undefined,
+      } }, {} as never);
+    const read = () => JSON.parse(String(db.prepare("SELECT data FROM execution_usage").get()!.data));
+    result("read", "other");
+    result("finish", "first", true);
+    observer.observe({ type: "message_end", message: usageReply() }, {} as never);
+    expect(read().finishRejectionsBeforeAcceptance).toBe(0);
+    result("finish", "bad");
+    result("finish", "bad");
+    result("reconcile", "also-bad");
+    observer.observe({ type: "message_end", message: {
+      role: "toolResult", toolName: "finish", toolCallId: "blocked", timestamp: 2, isError: false,
+      content: [{ type: "text", text: "Blocked on a prerequisite" }],
+    } }, {} as never);
+    observer.observe({ type: "message_end", message: usageReply() }, {} as never);
+    expect(read().finishRejectionsBeforeAcceptance).toBeUndefined();
+    result("reconcile", "corrected", true);
+    observer.finish("done");
+    observer.finish("done");
+    expect(read().finishRejectionsBeforeAcceptance).toBe(2);
+    expect(JSON.stringify(read())).not.toContain("private");
+  } finally {
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("existing maintenance retires stale usage in bounded batches and preserves recent updates", () => {
   const root = mkdtempSync(join(tmpdir(), "usage-retention-"));
   try {

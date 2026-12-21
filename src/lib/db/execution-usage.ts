@@ -67,11 +67,17 @@ export function observeExecutionUsage(
 ) {
   const record = { ...identity, id: randomUUID(), startedAt: Date.now() };
   let collector: ReturnType<typeof createExecutionUsage> | undefined;
+  const rejectedFinishes = new Set<string>();
+  let acceptedAfterRejections: number | undefined;
   let reportedError = false;
   const save = (outcome: UsageOutcome | null = null) => {
     if (!collector) return;
     try {
-      saveExecutionUsage(getDb(persistDir), record, collector.snapshot(), outcome);
+      const usage = collector.snapshot();
+      const measured = acceptedAfterRejections === undefined ? usage : {
+        ...usage, finishRejectionsBeforeAcceptance: acceptedAfterRejections,
+      };
+      saveExecutionUsage(getDb(persistDir), record, measured, outcome);
     } catch (error) {
       if (!reportedError) {
         reportedError = true;
@@ -90,6 +96,19 @@ export function observeExecutionUsage(
     },
     observe: ((event, state) => {
       collector?.observe(event, state);
+      if (event.type === "message_end" && event.message.role === "toolResult") {
+        const message = event.message;
+        if (message.toolName === "finish" || message.toolName === "reconcile") {
+          // Contract feedback is a normal tool result, not necessarily an execution error.
+          if (message.content.some(block => block.type === "text" && block.text.trimStart().startsWith("finish() error:"))) {
+            rejectedFinishes.add(message.toolCallId);
+            acceptedAfterRejections = undefined;
+          } else if (!message.isError && message.details && typeof message.details === "object" &&
+              "canonicalOutput" in message.details && message.details.canonicalOutput) {
+            acceptedAfterRejections = rejectedFinishes.size;
+          }
+        }
+      }
       if (event.type === "message_end" && event.message.role === "assistant") save();
     }) satisfies AgentRuntimeListener,
     finish: (outcome: UsageOutcome) => save(outcome),
