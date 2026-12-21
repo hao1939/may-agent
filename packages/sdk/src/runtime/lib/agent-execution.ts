@@ -1091,11 +1091,12 @@ function estimateFullRequestInputTokens(
  * and aborts cleanly if uncompactable input (including instructions/tools/last message)
  * still exceeds the fallback model's contextWindow.
  */
-export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction): SimpleStreamFunction {
+export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction, reserveModelCall?: () => void): SimpleStreamFunction {
   return (model, context, options) => {
     const recovered = createAssistantMessageEventStream();
     void (async () => {
       const primary = model as ModelWithDeclaredFallback;
+      reserveModelCall?.();
       const response = stream(primary, context, options);
       let firstEvent = true;
       for await (const event of response) {
@@ -1163,6 +1164,7 @@ export function withGithubCopilotIdeTokenRecovery(stream: SimpleStreamFunction):
             }
           }
 
+          reserveModelCall?.();
           const fallbackResponse = stream(primary.fallbackModel, fallbackContext, options);
           for await (const fallbackEvent of fallbackResponse) {
             recovered.push(fallbackEvent as AssistantMessageEvent);
@@ -1256,7 +1258,7 @@ function normalizeContextForModel(model: Model<Api>, context: Parameters<SimpleS
   } as Parameters<SimpleStreamFunction>[1];
 }
 
-const boundedStreamSimple = withGithubCopilotIdeTokenRecovery((model, context, options) =>
+const boundedStreamSimple: SimpleStreamFunction = (model, context, options) =>
   streamSimple(model, normalizeContextForModel(model, context), {
     ...options,
     signal: options?.signal
@@ -1264,8 +1266,7 @@ const boundedStreamSimple = withGithubCopilotIdeTokenRecovery((model, context, o
       : AbortSignal.timeout(DEFAULT_MODEL_REQUEST_TIMEOUT_MS),
     timeoutMs: options?.timeoutMs ?? DEFAULT_MODEL_REQUEST_TIMEOUT_MS,
     maxRetries: options?.maxRetries ?? 1,
-  }),
-);
+  });
 
 export type PreparedAgentExecution = {
   preparation: PreparationMeasurement;
@@ -1287,6 +1288,8 @@ export type ToolDiscoveryMode = "off" | "auto";
 export const DEFAULT_DIRECT_TOOL_NAMES = ["bash", "read", "finish", "reconcile"] as const;
 
 export type AgentPreparationOptions = {
+  /** Host admission before each SDK-dispatched model stream, including fallback. */
+  reserveModelCall?: () => void;
   /** Passive evidence; failures in this observer cannot change execution. */
   onPreparation?: (measurement: PreparationMeasurement) => void;
   definition: SubagentDefinition;
@@ -1834,7 +1837,7 @@ function prepareExecution(options: AgentPreparationOptions): Omit<PreparedAgentE
     systemPrompt,
     tools,
     runner: {
-      streamFn: customMockStream ?? boundedStreamSimple,
+      streamFn: withGithubCopilotIdeTokenRecovery(customMockStream ?? boundedStreamSimple, options.reserveModelCall),
       sessionId: options.sessionId,
       initialState: {
         systemPrompt,

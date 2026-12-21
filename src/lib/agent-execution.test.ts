@@ -138,6 +138,18 @@ describe("GitHub Copilot IDE token recovery", () => {
     expect(context.messages).toHaveLength(2);
     expect(getCurrentSystemPrompt(context.messages)).toBe("Keep the current instructions");
     expect(getCurrentTools(context.messages).map((tool) => tool.name)).toEqual(["read"]);
+
+    calls.length = 0;
+    let remaining = 1;
+    const limited = await resultWithoutHang(
+      withGithubCopilotIdeTokenRecovery(provider, () => {
+        if (!remaining) throw new Error("Model call limit reached");
+        remaining--;
+      })(streamTestModel, context, options),
+    );
+    expect(limited.stopReason).toBe("error");
+    expect(limited.errorMessage).toContain("Model call limit reached");
+    expect(calls.map(call => call.model)).toEqual([streamTestModel]);
   });
 
   test("does not silently reroute generic auth or non-auth provider failures", async () => {
