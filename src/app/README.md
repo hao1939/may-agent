@@ -190,6 +190,18 @@ Use the source map above for the lifecycle and persistence owners. Include
 external requirements in a work item's context when the change spans an App;
 do not make these entry points depend on that App's name or manual location.
 
+`host.handler_result_invalid_count_1h` observes final result rejection every
+15 minutes without a default alert. Compare a fresh sample with retained Task
+attempts finishing in `[measuredAt - 1h, measuredAt)`: `sampleSize` counts
+completed, interrupted and failed attempts; only failed `HandlerResultInvalid`
+attempts count toward the value. Check up to three recent references in the
+sample note against attempt history. A later accepted retry does not erase a
+rejection or prove fulfillment. Admission failures and validation mistakes
+corrected before settlement are not rejections. Overlapping samples are not
+additive. Zero requires exposure; an idle check records no exposure, while a
+source failure emits `metric.measurement.failed`. Check freshness before using
+an older sample. Keep existing monitoring until this comparison succeeds.
+
 Routine Task checks increment bounded counters instead of publishing Task updates
 or timing without an attempt. Private workers return those counts with their result;
 the existing sampler records `task.skipped-check-rate` every five minutes. Its

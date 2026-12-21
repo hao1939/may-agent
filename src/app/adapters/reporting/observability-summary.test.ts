@@ -28,7 +28,7 @@ import {
   measureSourceMetrics,
   STALE_ACTIVE_SOURCE_QUERY,
 } from "../../metric-source-measurement.js";
-import { HOST_AUTH_REMAINING_METRIC_ID, HOST_HARNESS_METRICS, HOST_MODEL_RATE_LIMIT_METRIC_ID, buildAppEvolutionMetrics } from "./evolution-metrics.js";
+import { HOST_INVALID_RESULT_METRIC_ID, HOST_AUTH_REMAINING_METRIC_ID, HOST_HARNESS_METRICS, HOST_MODEL_RATE_LIMIT_METRIC_ID, buildAppEvolutionMetrics } from "./evolution-metrics.js";
 
 describe("top-down Host vs. Apps observability summary", () => {
   let db: SqliteDb;
@@ -620,7 +620,7 @@ describe("top-down Host vs. Apps observability summary", () => {
       if (!def.sourceQuery) continue;
       const emptyRow = db.prepare(def.sourceQuery).get() as { value: number | null; sampleSize: number };
       expect(emptyRow.sampleSize).toBe(0);
-      if (def.unit === "ratio" || def.unit === "usd" || def.unit === "seconds") {
+      if (def.id === HOST_INVALID_RESULT_METRIC_ID || def.unit === "ratio" || def.unit === "usd" || def.unit === "seconds") {
         expect(emptyRow.value).toBeNull(); // Prometheus 0/0 empty exposure -> NULL, never fake 0 or 1!
       } else {
         expect(emptyRow.value).toBe(0); // Outcomes count in empty window is 0

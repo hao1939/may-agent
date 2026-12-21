@@ -6,6 +6,7 @@ const WEEK_MS = 7 * DAY_MS;
 export const ATTEMPT_FINISH_LOOKBACK_SLACK_MS = 30 * DAY_MS;
 const NOW_SQL = `CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)`;
 
+export const HOST_INVALID_RESULT_METRIC_ID = "host.handler_result_invalid_count_1h";
 export const HOST_DISK_USED_METRIC_ID = "host.disk_used_ratio";
 export const HOST_AUTH_REMAINING_METRIC_ID = "host.auth_remaining_seconds";
 export const HOST_MODEL_RATE_LIMIT_METRIC_ID = "host.model_rate_limit_ratio_24h";
@@ -96,6 +97,30 @@ const UNRESOLVED_RECOVERY_SQL = `SELECT COUNT(DISTINCT i.id) AS unresolved
  * destinations via metric definitions or trusted installation configuration.
  */
 export const HOST_HARNESS_METRICS: MetricDefinition[] = [
+  {
+    id: HOST_INVALID_RESULT_METRIC_ID,
+    name: "Rejected final Task results (1h)",
+    owner: "system:host",
+    type: "gauge",
+    unit: "attempts",
+    measureInterval: EVOLUTION_MEASURE_INTERVAL_MS,
+    config: { scope: "host", alert: { disabled: true } },
+    source: "Failed Task attempts with HandlerResultInvalid by finish time, [now-1h, now)",
+    description:
+      "Rejected final handler results among all retained terminal attempts (sampleSize), even after successful retries. Not input admission failures, in-turn corrections or a measure of Task fulfillment. No sample without exposure.",
+    sourceQuery: `WITH cohort AS MATERIALIZED (
+        SELECT app_id, task_id, task_generation, attempt_id, ${attemptFinishMsSql()} AS finished,
+          state = 'failed' AND json_extract(attempt_json, '$.failureReason') = 'HandlerResultInvalid' AS rejected
+        FROM app_task_attempts
+        WHERE ${terminalAttemptWindowPredicateSql(`${NOW_SQL} - 3600000`, NOW_SQL)}
+      )
+      SELECT CASE WHEN COUNT(*) > 0 THEN COUNT(*) FILTER (WHERE rejected) END AS value,
+        COUNT(*) AS sampleSize, ${NOW_SQL} AS measuredAt,
+        json_object('examples', json((SELECT json_group_array(json_object(
+          'appId', app_id, 'taskId', task_id, 'generation', task_generation, 'attemptId', attempt_id))
+          FROM (SELECT * FROM cohort WHERE rejected ORDER BY finished DESC, app_id, attempt_id LIMIT 3)))) AS note
+      FROM cohort`,
+  },
   {
     id: "host.settlement_integrity_ratio",
     name: "Host settlement integrity (24h)",

@@ -9,6 +9,7 @@ import { createMetricService } from "../lib/metrics.js";
 import { buildRuntimeCtx } from "../lib/runtime-ctx.js";
 import { attachEventPersistence } from "./daemon-events.js";
 import { EventBus, EVENT_ROW_ID, EVENT_RECORD_ONLY, EVENT_DELIVERY_RESULT } from "./core/events/bus.js";
+import { HOST_INVALID_RESULT_METRIC_ID } from "./adapters/reporting/evolution-metrics.js";
 import { WORKFLOW_OUTCOME_METRICS } from "./adapters/reporting/workflow-metrics.js";
 import { TASK_FAILOVER_METRIC } from "./adapters/reporting/task-failover-metrics.js";
 import { METRIC_QUERY_DURATION_METRIC } from "./adapters/reporting/metric-query-metrics.js";
@@ -57,6 +58,64 @@ describe("source-query metric measurement", () => {
     else process.env.APP_ROOT = originalAppRoot;
     if (originalProjectsRoot === undefined) delete process.env.PROJECTS_ROOT;
     else process.env.PROJECTS_ROOT = originalProjectsRoot;
+  });
+
+  it("observes rejected finishes, not latest Task state, with bounded examples and independent exposure", async () => {
+    const db = getDb(persistDir);
+    const metrics = createMetricService({ getDb: () => db });
+    const id = HOST_INVALID_RESULT_METRIC_ID;
+    const { source_query: sql } = db.prepare("SELECT source_query FROM metrics WHERE id = ?").get(id) as { source_query: string };
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all();
+    expect(JSON.stringify(plan)).toContain("SEARCH app_task_attempts USING INDEX idx_app_task_attempts_finished_ms (<expr>>? AND <expr><?)");
+    const cut = Date.now() - 1000;
+    const start = cut - 3_600_000;
+    const atCut = db.prepare(sql.replaceAll("unixepoch('subsec')", `(${cut} / 1000.0)`));
+    const insert = db.prepare(`INSERT INTO app_task_attempts
+      (app_id, task_id, task_generation, attempt_id, started_at, state, attempt_json)
+      VALUES ('demo', 'job', 2, ?, ?, ?, ?)`);
+    const invalid = "HandlerResultInvalid";
+    function add(attemptId: string, finish: number, state = "failed", failureReason = invalid, handler = "agent:writer") {
+      insert.run(attemptId, start - 86_400_000, state, JSON.stringify({
+        handler, finishedAt: new Date(finish).toISOString(), failureReason: failureReason || undefined,
+        acceptedResult: state === "completed" ? { state: "converged" } : undefined,
+      }));
+    }
+    const sample = () => measureSourceMetrics({ bus, persistDir, isDue: row => row.id === id });
+    expect((await sample()).skipped).toContain(id);
+    expect(metrics.get(id)!.observation).toBeNull();
+    add("early", start - 1);
+    add("end", cut);
+    add("active", cut - 1, "running");
+    expect(atCut.get()).toMatchObject({ measuredAt: cut, value: null, sampleSize: 0 });
+    add("other", start, "failed", "HandlerExecutionFailed");
+    add("stopped", start, "interrupted");
+    expect(atCut.get()).toMatchObject({ value: 0, sampleSize: 2 });
+    add("first", start);
+    for (let i = 1; i <= 30; i++) add(`retry-${i}`, cut - 100 + i, "failed", invalid, "workflow:write");
+    add("accepted", cut - 1, "completed", "");
+    const rows = db.prepare("SELECT state, attempt_json FROM app_task_attempts").all() as { state: string; attempt_json: string }[];
+    const terminal = rows.filter(row => {
+      const finish = Date.parse(JSON.parse(row.attempt_json).finishedAt);
+      return row.state !== "running" && finish >= start && finish < cut;
+    });
+    const rejected = terminal.filter(row => row.state === "failed" && JSON.parse(row.attempt_json).failureReason === invalid);
+    const result = atCut.get() as { note: string };
+    expect(result).toMatchObject({ value: rejected.length, sampleSize: terminal.length });
+    expect(JSON.parse(result.note).examples).toEqual([30, 29, 28].map(n => ({
+      appId: "demo", taskId: "job", generation: 2, attemptId: `retry-${n}`,
+    })));
+    // The moving clock now includes the attempt at cut but not the one at start.
+    for (let pass = 0; pass < 2; pass++) {
+      expect((await sample()).measured).toEqual([id]);
+      expect(metrics.get(id)!.observation).toMatchObject({ value: 31, sampleSize: 32 });
+    }
+    const previous = metrics.get(id)!.observation;
+    db.run("UPDATE metrics SET source_query = 'SELECT missing_column FROM app_task_attempts' WHERE id = ?", [id]);
+    metrics.define({ id: "z-witness", type: "gauge", sourceQuery: "SELECT 42 AS value" });
+    const pass = await measureSourceMetrics({ bus, persistDir, isDue: row => row.id === id || row.id === "z-witness" });
+    expect(pass.failures).toMatchObject([{ id }]);
+    expect(pass.measured).toEqual(["z-witness"]);
+    expect(metrics.get(id)!.observation).toEqual(previous);
   });
 
   it("retains actual query cost and plans quietly, including failed sources, and does not fabricate idle recovery", async () => {
