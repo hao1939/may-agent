@@ -227,6 +227,26 @@ test("initial failure and a changed generation preserve known scope without clai
   }
 });
 
+test("a complete batch split across current and continued inputs needs no omission marker", async () => {
+  const root = mkdtempSync(join(tmpdir(), "decision-complete-"));
+  try {
+    const f = fixture(root);
+    const events = f.context.reconciliation.events;
+    events.items = [inputEvent("current", "a".repeat(850), 72)];
+    events.continuedInputs = [inputEvent("prior", "b".repeat(850), 71)];
+    const read = createTaskDecisionContext(f.context);
+    expect(packet(await read()).events.attemptInput).toEqual(events);
+
+    events.items = [inputEvent("current", "a".repeat(3000), 72)];
+    const partial = packet(await read()).events.attemptInput;
+    expect(partial.omitted).toBe(true);
+    expect(partial.preview.items.pointer).toBe("/events/attemptInput/items");
+    expect(partial.preview.continuedInputs).toEqual(events.continuedInputs);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("long assigned and pending messages keep actionable identity beside independent state", async () => {
   const root = mkdtempSync(join(tmpdir(), "decision-inputs-"));
   try {
