@@ -180,6 +180,7 @@ export type AppTaskControlReceipt = {
 
 export type AppTaskResourceMutation = {
   fences: TaskMutationFence[];
+  resetModelCallsFor?: string;
   /** Check background pause against current input inside the claim transaction. */
   requireUnpausedTask?: string;
   expectMissingTaskIds?: string[];
@@ -263,6 +264,18 @@ export class AppTaskResourceStore {
     this.db
       .prepare("INSERT OR REPLACE INTO app_task_store_meta(app_id, key, value) VALUES (?, ?, ?)")
       .run(this.appId, key, value);
+  }
+
+  /** Reserve before dispatch, independently of snapshots, session usage and attempt settlement. */
+  reserveModelCall(taskId: string, generation: number, attemptId: string, limit: number): boolean {
+    const result = this.db.prepare(`UPDATE app_tasks SET model_calls = model_calls + 1
+      WHERE app_id = ? AND task_id = ? AND generation = ? AND current_attempt_id = ?
+        AND phase = 'running' AND model_calls < ?`).run(this.appId, taskId, generation, attemptId, limit);
+    if (result.changes) return true;
+    const current = this.readTask(taskId);
+    if (current?.metadata.generation !== generation || current.status.currentAttemptId !== attemptId ||
+        current.status.phase !== "running") throw new Error("Task model call is no longer current");
+    return false;
   }
 
   private putTask(
@@ -1552,6 +1565,11 @@ export class AppTaskResourceStore {
           throw new Error("Task reopening requires its exact closure, next generation and durable control receipt");
         }
         this.db.prepare("DELETE FROM app_task_cancellations WHERE app_id = ? AND task_id = ?").run(this.appId, taskId);
+      }
+      const renewals = new Set(mutation.reopenTaskIds);
+      if (mutation.resetModelCallsFor) renewals.add(mutation.resetModelCallsFor);
+      for (const taskId of renewals) {
+        this.db.prepare("UPDATE app_tasks SET model_calls = 0 WHERE app_id = ? AND task_id = ?").run(this.appId, taskId);
       }
       for (const taskId of new Set(mutation.deleteTaskIds ?? [])) {
         this.db

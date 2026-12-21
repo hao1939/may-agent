@@ -761,7 +761,7 @@ export function readAppTaskAdmissionOutcome(
 export function appTaskAttemptReport(attempt: AppTaskAttempt) {
   const accepted = attempt.acceptedResult;
   const exhaustion = attempt.retryExhausted;
-  const prefix = exhaustion
+  const prefix = exhaustion && attempt.failureReason !== "ModelCallLimitExceeded"
     ? `Automatic retries exhausted after ${exhaustion.failures} unsuccessful attempts (limit ${exhaustion.limit}); owner repair or explicit retry required. `
     : "";
   if (accepted?.state === "incomplete" || (accepted?.state === "waiting" && accepted.report))
@@ -1803,6 +1803,9 @@ export function readPendingAppTaskTrigger(config: AppTaskContext, taskId: string
 
 function nextTaskCheckAt(tree: TaskTree, resource: AppTaskResource): number | null {
   const deadlines = [
+    // The controller normally handles the stop immediately. Recover a lost worker return or notice.
+    resource.status.phase === "attention" && resource.status.modelReview && !resource.status.modelReview.notified
+      ? Date.now() + 60_000 : null,
     // Recovery rereads saved facts in code; only reviewAt authorizes an agent review.
     (resource.status.phase === "waiting" || taskExecutionRetryExhausted(resource)) &&
       openTaskConditionIds(tree, resource.metadata.id).length
@@ -2047,7 +2050,27 @@ export function appTaskQueueEntries(config: AppTaskContext, taskIds: Iterable<st
   });
 }
 
+export function recordModelReview(
+  config: AppTaskContext, taskId: string, attemptId: string,
+  update: { reviewing: true } | { notice: string; notified?: true },
+) {
+  const tree = config.resourceStore.readTaskContext({ taskIds: [taskId] });
+  const resource = tree.resources?.[taskId];
+  const review = resource?.status.modelReview;
+  if (!resource || !review || review.attemptId !== attemptId || review.notified ||
+      resource.status.phase !== "attention" || resource.status.retryExhausted?.attemptId !== attemptId ||
+      tree.cancellations?.[taskId] || ("reviewing" in update && (review.reviewing || review.notice))) return;
+  const scope = beginResourceMutationScopeForTasks(tree, [taskId]);
+  touchResource(resource, {
+    modelReview: { attemptId, ...update },
+    ...("notice" in update ? { summary: update.notice } : {}),
+  });
+  commitTaskMutation(config, tree, { resourceMutation: finishResourceMutationScope(scope, tree) });
+  return resource;
+}
+
 export type AppTaskRetryReceipt = {
+  modelApproval?: { agent: string; sessionId: string; reason: string };
   receiptId: string;
   action: "app.task.retry";
   disposition: "requeued";
@@ -2075,6 +2098,8 @@ export function retryFailedAppTask(
     expectedGeneration: number;
     expectedResourceVersion: number;
     controlKey?: string;
+    operatorRetry?: boolean;
+    modelApproval?: NonNullable<AppTaskRetryReceipt["modelApproval"]> & { attemptId: string };
   },
 ): AppTaskRetryReceipt {
   if (config.resourceStore.isCancelled(input.taskId)) {
@@ -2126,6 +2151,16 @@ export function retryFailedAppTask(
       `Task ${input.appId}/${input.taskId} is not eligible for retry: its current generation has no completed failed attempt`,
     );
   }
+  const modelLimit = attempt.failureReason === "ModelCallLimitExceeded";
+  if (input.modelApproval && (!modelLimit || resource.status.phase !== "attention" ||
+      resource.status.modelReview?.attemptId !== input.modelApproval.attemptId ||
+      !resource.status.modelReview.reviewing || attempt.metadata.id !== input.modelApproval.attemptId ||
+      attempt.taskGeneration !== input.expectedGeneration)) {
+    throw new Error("Model review no longer matches the current stop");
+  }
+  if (modelLimit && !input.operatorRetry && !input.modelApproval) {
+    throw new Error("Assignment model call limit reached; supervisor approval or explicit operator retry required");
+  }
 
   const previousResourceVersion = resource.metadata.resourceVersion;
   const acceptedAt = new Date().toISOString();
@@ -2138,10 +2173,12 @@ export function retryFailedAppTask(
     rateLimitDeferrals: undefined,
     executionRetryAt: undefined,
     retryExhausted: undefined,
+    modelReview: undefined,
     observedGeneration: Math.max(0, resource.metadata.generation - 1),
     currentAttemptId: undefined,
   });
   const receipt: AppTaskRetryReceipt = {
+    ...(input.modelApproval ? { modelApproval: input.modelApproval } : {}),
     receiptId: randomUUID(),
     action: "app.task.retry",
     disposition: "requeued",
@@ -2156,6 +2193,7 @@ export function retryFailedAppTask(
   commitTaskMutation(config, tree, {
     resourceMutation: {
       ...finishResourceMutationScope(mutationScope, tree),
+      ...(modelLimit ? { resetModelCallsFor: input.taskId } : {}),
       ...(input.controlKey
         ? {
             controlReceipts: [
@@ -2469,7 +2507,7 @@ function failedExecutionState(
 ): Partial<AppTaskResource["status"]> {
   // Spec changes are not evidence that the failed operation recovered.
   const failures = (executionFailureSequence(config, resource).executionFailures ?? 0) + 1;
-  const limit = attempt.failureReason === "UnsafeTaskWorkspace" ? 1
+  const limit = attempt.failureReason === "UnsafeTaskWorkspace" || attempt.failureReason === "ModelCallLimitExceeded" ? 1
     : resource.status.retryExhausted?.limit ?? config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
   const exhausted = limit !== "unlimited" && failures >= limit;
   if (exhausted) attempt.retryExhausted = {
@@ -3247,13 +3285,14 @@ export function failAppTaskAttempt(
   const retry = failedExecutionState(config, resource, attempt, now);
   const admissions = inputOutcomeAdmissions(config, tree, claim,
     attempt.retryExhausted ? { report: true } : {}, "failure").writes;
-  const summary = attempt.retryExhausted
+  const summary = attempt.retryExhausted && attempt.failureReason !== "ModelCallLimitExceeded"
     ? `Automatic retries exhausted; owner repair or explicit retry required. ${failure}` : failure;
   restoreAttemptEvents(tree, claim.taskId, resource, attempt, now);
   finishAttempt(tree, resource, "failed", failure, now);
   if (details.unacceptedResult) attempt.unacceptedResult = structuredClone(details.unacceptedResult);
   touchResource(resource, {
     ...retry,
+    modelReview: attempt.failureReason === "ModelCallLimitExceeded" ? { attemptId: claim.attemptId } : undefined,
     observedGeneration: claim.generation,
     currentAttemptId: undefined,
     summary,
@@ -3718,6 +3757,7 @@ function applyTaskActions(
       continue;
     }
     const resource = mutableActionResource(tree, action);
+    if (resource.status.modelReview) throw new Error("Cannot unblock an exhausted model allowance");
     assertResourceCreator(resource.metadata.creator, {
       appId: config.resourceStore.appId,
       taskId: claim.taskId,
@@ -4085,6 +4125,8 @@ export function completeAppTask(
   });
   const commit = () => commitTaskMutation(config, tree, { resourceMutation: {
     ...resourceMutation,
+    ...(resource.status.phase === "converged" && !Object.keys(resource.status.inputWaits ?? {}).length
+      ? { resetModelCallsFor: claim.taskId } : {}),
     admissions,
     ...(closure ? { cancellations: [closure] } : {}),
   } });

@@ -11,8 +11,14 @@ import type { TaskCapabilityRun } from "./result.js";
 /** Read-only App declaration, never its mutable Task store. */
 export type TaskExecutionApp = { id: string; appDir: string; projectDir: string; app: AppDefinition };
 
+export type TaskCallScope = {
+  attemptNumber: number;
+  reserveModelCall(): void;
+};
+
 /** Attempt owns identity, desired work and outputs; the rest is Host-only execution context. */
 type TaskExecutionInput = {
+  callScope?: TaskCallScope;
   descriptor: TaskExecutionApp;
   attempt: TaskAttempt;
   executionPaths: AppTaskExecutionPaths;

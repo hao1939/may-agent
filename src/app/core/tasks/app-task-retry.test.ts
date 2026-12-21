@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { defineApp, Type } from "@may-agent/sdk/app";
 import { EventBus } from "../events/bus.js";
 import { runTaskAttempt } from "./attempt-runner.js";
+import { reviewModelStop } from "./model-review.js";
 import type { TaskAgentInput } from "./execution.js";
 import { matchingAppTaskConditionTaskIds, trackAppTaskConditionEventForTasks } from "./app-task-condition-tracker.js";
 import { AppTaskResourceStore } from "../state/app-task-resource-store.js";
@@ -25,6 +26,7 @@ import {
   observeAppTaskIntent,
   readAppTaskAdmissionOutcome,
   recordAppTaskTrigger,
+  recordModelReview,
   retryFailedAppTask,
   reportAppTaskFailure,
   releaseStaleAppTaskResult,
@@ -65,6 +67,110 @@ function fixture(maxConsecutiveFailures?: number | "unlimited") {
     },
   };
 }
+
+it("keeps spent calls across retry, restart and a different input's answer until full settlement", () => {
+  const f = fixture();
+  const reserve = (claim: ReturnType<typeof f.claim>) =>
+    f.config.resourceStore.reserveModelCall(claim.taskId, claim.generation, claim.attemptId, 2);
+  const first = f.claim();
+  expect(reserve(first)).toBe(true);
+  reportAppTaskFailure(f.config, first, { summary: "Unavailable", facts: ["offline"] });
+  setSystemTime(f.config.resourceStore.readTask("work")!.status.executionRetryAt!);
+  f.reopen();
+  const second = f.claim();
+  expect(() => reserve(first)).toThrow("no longer current");
+  expect(reserve(second)).toBe(true);
+  deferAppTask(f.config, second, { disposition: "waiting", summary: "Check later", reviewAt: Date.now() + 60000 });
+  admitHuman(f);
+  const other = f.claim();
+  expect(reserve(other)).toBe(false);
+  completeAppTask(f.config, other, { summary: "Answered only the new input" });
+  f.reopen();
+  setSystemTime(Date.now() + 60001);
+  const due = f.claim();
+  expect(reserve(due)).toBe(false);
+  completeAppTask(f.config, due, { summary: "Original answered" });
+  admitHuman(f, "new-assignment");
+  expect(reserve(f.claim())).toBe(true);
+});
+
+it("recovers an interrupted model review and retries only the human notice after restart", async () => {
+  const f = fixture();
+  const stopped = f.claim();
+  failAppTaskAttempt(f.config, stopped, "Limit", { reason: "ModelCallLimitExceeded" });
+  recordModelReview(f.config, "work", stopped.attemptId, { reviewing: true });
+  f.reopen();
+  let reviews = 0;
+  const notices: string[] = [];
+  const run = () => reviewModelStop(f.config, "work", {
+    agent: "deputy/lead",
+    async decide() { reviews++; throw new Error("Unexpected second review"); },
+    notify(_appId, _taskId, attemptId, message) {
+      notices.push(`${attemptId}:${message}`);
+      if (notices.length === 1) throw new Error("Delivery unavailable");
+    },
+  });
+  await expect(run()).rejects.toThrow("Delivery unavailable");
+  f.reopen();
+  expect(f.config.resourceStore.nextDueAt()).not.toBeNull();
+  await run();
+  await run();
+  expect(notices).toHaveLength(2);
+  expect(notices[1]).toBe(notices[0]);
+  expect(reviews).toBe(0);
+  expect(f.config.resourceStore.nextDueAt()).toBeNull();
+  expect(() => f.claim()).toThrow("attention");
+  expect(readAppTaskAdmissionOutcome(f.config, "work", "ask:measure")).toBeNull();
+});
+
+it.each(["declined", "stale"] as const)("keeps a %s decision on its exact stop across restart and operator retry", async outcome => {
+  const f = fixture();
+  const stopped = f.claim();
+  failAppTaskAttempt(f.config, stopped, "Limit", { reason: "ModelCallLimitExceeded" });
+  const decision = { allowed: outcome === "stale", reason: "Checked prior effects", sessionId: "review-session" };
+  expect(await reviewModelStop(f.config, "work", {
+    agent: "deputy/lead",
+    async decide() {
+      if (decision.allowed) admitHuman(f);
+      return decision;
+    },
+    notify() {},
+  })).toBe(false);
+  f.reopen();
+  const task = f.config.resourceStore.readTask("work")!;
+  expect(task.status.phase).toBe("attention");
+  retryFailedAppTask(f.config, { appId: "sample", taskId: "work", operatorRetry: true,
+    expectedGeneration: task.metadata.generation, expectedResourceVersion: task.metadata.resourceVersion });
+  f.reopen();
+  expect(f.config.resourceStore.readTask("work")!.status.modelReview).toBeUndefined();
+  expect(f.config.resourceStore.readAttempt(stopped.attemptId)?.modelDecision)
+    .toEqual({ ...decision, outcome, agent: "deputy/lead" });
+  expect(f.config.resourceStore.readAttempt(f.claim().attemptId)?.modelDecision).toBeUndefined();
+});
+
+it("a late model approval cannot resume changed work or repeat a prior grant", async () => {
+  const f = fixture();
+  const notices: string[] = [];
+  const run = (change: boolean) => reviewModelStop(f.config, "work", {
+    agent: "deputy/lead",
+    async decide() {
+      if (change) admitHuman(f);
+      return { allowed: true, reason: "Verified partial work", sessionId: "decision" };
+    },
+    notify(_appId, _taskId, _attemptId, message) { notices.push(message); },
+  });
+  const first = f.claim();
+  failAppTaskAttempt(f.config, first, "Limit", { reason: "ModelCallLimitExceeded" });
+  expect(await run(false)).toBe(true);
+  f.reopen();
+  expect(f.config.resourceStore.readAttempt(first.attemptId)?.modelDecision)
+    .toMatchObject({ outcome: "resumed", sessionId: "decision", allowed: true });
+  expect(await run(false)).toBe(false);
+  failAppTaskAttempt(f.config, f.claim(), "Next limit", { reason: "ModelCallLimitExceeded" });
+  expect(await run(true)).toBe(false);
+  expect(notices).toEqual([expect.stringContaining("changed during review")]);
+  expect(() => f.claim()).toThrow("attention");
+});
 
 function retainLegacyFailureCounter(f: ReturnType<typeof fixture>, count: number) {
   f.config.resourceStore.db.prepare(`UPDATE app_tasks SET resource_json = json_set(

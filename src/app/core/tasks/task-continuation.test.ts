@@ -1,9 +1,10 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { defineObserver, Type } from "@may-agent/sdk/app";
-import { createAgentRun } from "@may-agent/sdk/runtime";
+import { defineApp, defineObserver, Type } from "@may-agent/sdk/app";
+import { createAgentRun, currentAgentSessionId } from "@may-agent/sdk/runtime";
+import { mockModel } from "@may-agent/sdk/testing";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { usageReply } from "../../../../test/fixtures/execution-usage.js";
 import { fakeModel } from "../../../../test/fixtures/model.js";
@@ -12,6 +13,8 @@ import { DbWriter } from "../../../lib/db-writer.js";
 import { closeDb, getDb } from "../../../lib/db/connection.js";
 import { createTaskAgentRunner } from "../../adapters/executors/managed-agent.js";
 import { EVENT_ROW_ID, EventBus } from "../events/bus.js";
+import { HostCapacity } from "../scheduling/host-capacity.js";
+import { runTaskAttempt } from "./attempt-runner.js";
 import { runTaskAgent, runTaskExecutorAttempt, type TaskAttemptInput } from "./attempt-execution.js";
 import { applyTaskChanges } from "./task-changes.js";
 import { recoverTaskConditions } from "./dependency-admission.js";
@@ -28,9 +31,90 @@ import {
   cancelAppTask,
   observeAppTaskIntent,
   readAppTaskAdmissionOutcome,
+  retryFailedAppTask,
 } from "./app-task-reconciler.js";
 
 afterEach(() => setSystemTime());
+
+test("owner, workflow and helper share attempt identity and stop before model call 1201", async () => {
+  const root = mkdtempSync(join(tmpdir(), "task-model-fuse-"));
+  const db = getDb(root);
+  const resourceStore = AppTaskResourceStore.fromDb(db, "sample");
+  const config = appTaskTestContext({ appDir: root, agent: "owner", resourceStore,
+    tree: { root_task_id: "root", groups: { root: { id: "root", parent_id: null } } } });
+  const manager = new SubagentManager({ persistDir: root });
+  try {
+    const agentDir = join(root, "owner");
+    mkdirSync(join(agentDir, "workflows"), { recursive: true });
+    writeFileSync(join(agentDir, "workflows", "measure.ts"), `
+      export const name = "measure";
+      export const description = "Ask for a measurement";
+      export async function execute(ctx) {
+        const result = await ctx.call("sample/helper", { prompt: "Measure on attempt " + ctx.task.attemptNumber });
+        return ctx.done(result.summary);
+      }
+    `);
+    const calls: string[] = [];
+    const common = { description: "fixture", domain: "test", appLocal: true, projectId: "sample", projectRoot: root };
+    manager.register({ ...common, name: "helper", tools: [],
+      model: Object.assign(mockModel(({ userMessages }) => {
+        calls.push(userMessages.join("\n"));
+        return { finish: { summary: "Measured" } };
+      }), fakeModel()) });
+    manager.register({ ...common, name: "owner", agentDir,
+      tools: [manager.createAgentsTool({ getCallerSessionId: () => currentAgentSessionId("owner") })],
+      model: Object.assign(mockModel(({ toolResults }) => {
+        calls.push("owner");
+        if (calls.length > 3) throw new Error(`Unexpected model call: ${toolResults.at(-1)?.text}`);
+        if (calls.length > 1) return { finish: { summary: "Checked", facts: ["Measured"] } };
+        return { toolCalls: [{ name: "agents", input: { action: "call", agent: "sample/measure", input: { prompt: "Check" } } }] };
+      }), fakeModel()) });
+    observeAppTaskIntent(config, { appAgent: "owner",
+      intent: { id: "work", parentId: "root", outcome: "Check", acceptance: ["Measured"] } });
+    admitTaskInput(config, { appId: "sample", attachment: { kind: "existing", taskId: "work" },
+      idempotencyKey: "ask", inputContext: { id: "ask", source: { kind: "app", id: "caller" },
+        input: { kind: "message", data: { message: "Check" } } } });
+    db.exec("UPDATE app_tasks SET model_calls = 1198 WHERE task_id = 'work'");
+    for (let n = 0; n < 3; n++) {
+      const claim = claimObservedAppTask(config, { taskId: "work", appAgent: "owner", handler: "auto" });
+      if (claim.kind !== "claimed") throw new Error(claim.kind);
+      deferAppTask(config, claim, { disposition: "waiting", continue: true, summary: "Resume" });
+    }
+    const run = () => runTaskAttempt({
+      taskId: "work",
+      descriptor: { id: "sample", agent: "owner", appDir: root, projectDir: root, resourceStore, reconciliationPaused: false,
+        app: defineApp({ id: "sample", version: 1, agent: "owner", inputSchema: Type.Object({}),
+          tasks: { maxConsecutiveFailures: "unlimited" } }) },
+      opts: { projectRoot: root, projectsRoot: root, persistDir: root, bus: new EventBus(),
+        agents: createTaskAgentRunner({ manager }), hostCapacity: new HostCapacity(1) },
+      dispatch: { enqueuedAt: 1, startedAt: 2, readyWaitMs: 1, lane: "normal" }, reportTiming() {},
+    });
+    await run();
+    const task = resourceStore.readTask("work")!;
+    expect(calls).toEqual(["owner", expect.stringContaining("Measure on attempt 4")]);
+    expect(task.status.phase).toBe("attention");
+    expect(task.status.summary).toContain("model call limit (1200)");
+    expect(readAppTaskAdmissionOutcome(config, "work", "ask")).toBeNull();
+    const failure = readAppTaskAdmissionOutcome(config, "work", "ask", "failure");
+    expect(failure?.summary).toContain("model call limit (1200)");
+    expect(failure?.summary).not.toContain("unsuccessful attempts");
+    await run();
+    expect(calls).toHaveLength(2);
+    const retry = { appId: "sample", taskId: "work", expectedGeneration: task.metadata.generation,
+      expectedResourceVersion: task.metadata.resourceVersion };
+    expect(() => retryFailedAppTask(config, retry)).toThrow("explicit operator retry required");
+    retryFailedAppTask(config, { ...retry, operatorRetry: true });
+    await run();
+    expect(calls).toHaveLength(3);
+    expect(readAppTaskAdmissionOutcome(config, "work", "ask")?.state).toBe("converged");
+  } finally {
+    for (const session of manager.status()) manager.cancel(session.sessionId);
+    await Promise.allSettled(manager.status().map((session) => manager.waitFor(session.sessionId)));
+    resourceStore.close();
+    closeDb(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test.each(["finish", "close"])("continuation survives reopen and retains the original input through %s", (end) => {
   const root = mkdtempSync(join(tmpdir(), "task-continuation-"));

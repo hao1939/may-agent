@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS app_tasks (
   changed INTEGER NOT NULL CHECK (changed IN (0, 1)),
   ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
   next_check_at INTEGER, lease_until INTEGER, current_attempt_id TEXT,
+  model_calls INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL, resource_json TEXT NOT NULL, trigger_json TEXT,
   PRIMARY KEY(app_id, task_id)
 );
@@ -293,6 +294,7 @@ function isTaskResourceSchemaCurrent(db: SqliteDb): boolean {
   }
   const columns = db.prepare("PRAGMA table_info(app_task_attempts)").all() as Array<{ name?: unknown }>;
   if (!columns.some((item) => item.name === "accepted_result_state")) return false;
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('app_tasks') WHERE name = 'model_calls'").get()) return false;
   if (!tables.has("host_schema_migrations")) return false;
   return Boolean(db.prepare("SELECT 1 FROM host_schema_migrations WHERE id = 'task-formats-20261118'").get());
 }
@@ -382,6 +384,9 @@ export function ensureTaskResourceSchema(db: SqliteDb): void {
           AND json_extract(recovery_json, '$."input-admission".suppressedAt') IS NULL`);
       const { hadAttemptsTable, needsAcceptedResultStateBackfill } = ensureExistingAppTaskAttemptColumns(db);
       db.exec(TASK_RESOURCE_SCHEMA);
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('app_tasks') WHERE name = 'model_calls'").get()) {
+        db.exec("ALTER TABLE app_tasks ADD COLUMN model_calls INTEGER NOT NULL DEFAULT 0");
+      }
       if (hadAttemptsTable && needsAcceptedResultStateBackfill) {
         db.exec(`
           UPDATE app_task_attempts

@@ -33,6 +33,7 @@ export async function prepareDaemonAgents(opts: {
   taskRuntimeMode: "controllers" | "manual" | "none";
   executeTaskAttempt?: AppTaskRuntimeOptions["executeAttempt"];
   executeTaskRecovery?: AppTaskRuntimeOptions["executeRecovery"];
+  modelReview?: AppTaskRuntimeOptions["modelReview"];
   taskAppIds?: readonly string[];
   agentNames?: readonly string[];
 }): Promise<{
@@ -163,6 +164,7 @@ export async function prepareDaemonAgents(opts: {
       bus: opts.bus,
       hostCapacity: opts.hostCapacity,
       workloadFeedbackAppId: process.env.MAY_TASK_WORKLOAD_FEEDBACK_APP?.trim().replace(/\.app$/, "") || undefined,
+      modelReview: opts.modelReview,
       ...createTaskExecutionBackends({
         manager: opts.manager,
         bus: opts.bus,

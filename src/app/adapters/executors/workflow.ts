@@ -179,13 +179,6 @@ async function executeTaskWorkflow(
       agentName,
     });
     const taskContext = taskExecutionContext(input, definitions);
-    const attemptCountRow = runtimeCtx
-      .getDb()
-      .prepare(
-        "SELECT COUNT(*) AS n FROM app_task_attempts WHERE app_id = ? AND task_id = ? AND task_generation = ?",
-      )
-      .get(descriptor.id, taskDetail.id, taskDetail.generation) as { n?: number } | null;
-    const attemptNumber = Math.max(1, Number(attemptCountRow?.n ?? 1));
     const { result, runId, verifier } = await runWorkflowDirect({
       workflowName: capability.workflow,
       task,
@@ -203,7 +196,6 @@ async function executeTaskWorkflow(
       persistDir: runtime.persistDir,
       workflowDir: paths.workflowDir,
       projectId: descriptor.id,
-      attemptNumber,
       ...taskContext,
       taskContext,
       trace,

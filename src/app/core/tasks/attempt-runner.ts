@@ -373,8 +373,8 @@ async function runClaimedTask(
       const execution = { opts, descriptor, claim, executionPaths, childContext, taskSnapshot, event, dispatch };
       report = await runTaskExecutorAttempt({
         ...execution,
-        execute: (attempt, taskEvents, acceptedLiveEventIds) =>
-          executeTaskHandler({ ...execution, attempt, taskEvents, acceptedLiveEventIds }, requeued),
+        execute: (attempt, taskEvents, acceptedLiveEventIds, callScope) =>
+          executeTaskHandler({ ...execution, attempt, taskEvents, acceptedLiveEventIds, callScope }, requeued),
       });
     }
     const result = report.handlerResult;
@@ -797,7 +797,9 @@ async function runClaimedTask(
       run.workspacePreparationFailed ||
       run.workspaceFinalizationFailed ||
       result.resultRejected;
-    const details = diagnostic
+    const details = run.modelCallLimitExceeded
+      ? { reason: "ModelCallLimitExceeded" }
+      : diagnostic
       ? {
           // Rejected proposed actions cannot be accepted through the diagnostic path.
           result: result.actions.length ? undefined : result.result,

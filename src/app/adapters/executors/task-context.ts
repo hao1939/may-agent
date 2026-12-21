@@ -5,12 +5,13 @@ import { APP_TASK_RECOVERY_OWNER } from "../../core/tasks/session-binding.js";
 
 /** Both entry points expose the same owning Task and fenced capabilities. */
 export function taskExecutionContext(
-  input: Pick<TaskAgentInput, "descriptor" | "attempt" | "executionPaths" | "taskEvents" | "taskSnapshot"> & Partial<Pick<TaskAgentInput, "dependencies">>,
+  input: Pick<TaskAgentInput, "descriptor" | "attempt" | "executionPaths" | "taskEvents" | "taskSnapshot" | "callScope"> & Partial<Pick<TaskAgentInput, "dependencies">>,
   definitions?: ReadonlyMap<string, SubagentDefinition>,
 ): TaskExecutionContext {
   const { attempt, descriptor } = input;
   const task = attempt.task;
   return {
+    ...input.callScope,
     taskBinding: { appId: descriptor.id, taskId: task.id, generation: task.generation, attemptId: attempt.attemptId },
     recoveryOwner: APP_TASK_RECOVERY_OWNER,
     executionPaths: input.executionPaths,

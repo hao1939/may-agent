@@ -101,6 +101,8 @@ export type AppTaskResource = {
     workspaceConstraint?: import("./workspace.js").TaskWorkspaceConstraint;
     /** Stops automatic execution, independently of unfinished input and Conditions. */
     retryExhausted?: AppTaskRetryExhaustion;
+    /** Pending supervisor decision or undelivered human notice for this exact stop. */
+    modelReview?: { attemptId: string; reviewing?: true; notice?: string; notified?: true };
     /** Earliest next attempt after execution failure; ordinary wakes do not waive it. */
     executionRetryAt?: number;
     /** Absolute Task reconsideration deadline; elapsed time only makes another attempt eligible. */
@@ -130,7 +132,7 @@ export type AppTaskRetryExhaustion = NonNullable<TaskView["retryExhausted"]>;
 
 /** A fresh human admission permits one claim, without erasing the failed episode. */
 export function taskExecutionRetryExhausted(resource: AppTaskResource): boolean {
-  return Boolean(resource.status.retryExhausted) && !resource.status.freshHumanInput;
+  return Boolean(resource.status.retryExhausted) && (!resource.status.freshHumanInput || !!resource.status.modelReview);
 }
 
 /** Cheap admission and delivery recovery retains its quick transient retry. */
@@ -229,6 +231,14 @@ export type AppTaskAttempt = {
   finishedAt?: string;
   summary?: string;
   failureReason?: string;
+  /** The supervisor's decision and its disposition belong to this stop, not the next attempt. */
+  modelDecision?: {
+    agent: string;
+    sessionId: string;
+    reason: string;
+    allowed: boolean;
+    outcome: "resumed" | "declined" | "stale";
+  };
   /** Immutable evidence of reaching the App's automatic execution limit. */
   retryExhausted?: AppTaskRetryExhaustion;
   /** Retained separately from acceptance so recovery can reuse execution evidence. */

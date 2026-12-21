@@ -20,6 +20,7 @@ export type TaskCapabilityRun = {
   unavailable?: boolean;
   executionFailed?: boolean;
   modelRateLimited?: true;
+  modelCallLimitExceeded?: true;
   /** The workflow reported a blocker; retain its diagnosis for the next reconciliation. */
   handlerBlocked?: true;
   /** Host provenance: a Task-blind public run explicitly returned done. */

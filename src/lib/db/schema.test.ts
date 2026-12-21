@@ -78,6 +78,21 @@ describe("canonical database schema", () => {
     } finally { db.close(); }
   });
 
+  it("upgrades retained Tasks once without resetting later model reservations", () => {
+    const db = openDatabase(":memory:");
+    try {
+      applyDbSchema(db);
+      db.exec(`ALTER TABLE app_tasks DROP COLUMN model_calls;
+        INSERT INTO app_tasks (app_id, task_id, generation, resource_version, observed_generation, phase,
+          lane, changed, ready, updated_at, resource_json) VALUES ('sample','work',1,1,1,'waiting','normal',0,0,0,'{}')`);
+      applyDbSchema(db);
+      expect(db.prepare("SELECT model_calls FROM app_tasks").get()).toEqual({ model_calls: 0 });
+      db.exec("UPDATE app_tasks SET model_calls = 45");
+      applyDbSchema(db);
+      expect(db.prepare("SELECT model_calls FROM app_tasks").get()).toEqual({ model_calls: 45 });
+    } finally { db.close(); }
+  });
+
   it("extends the deployed finish-time index once, preserving its existing reader prefix", () => {
     const db = openDatabase(":memory:");
     try {

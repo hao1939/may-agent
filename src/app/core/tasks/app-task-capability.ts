@@ -81,6 +81,7 @@ export type AppTaskCapability = {
   retry(input: {
     appId: string;
     taskId: string;
+    operatorRetry?: boolean;
     expectedGeneration: number;
     expectedResourceVersion: number;
     controlKey?: string;
@@ -224,15 +225,7 @@ export function createAppTaskCapability(options: {
         appId,
         taskIds,
       }),
-    retry: ({ appId, taskId, expectedGeneration, expectedResourceVersion, controlKey }) =>
-      retryLoadedFailedAppTask({
-        bus: options.bus,
-        appId,
-        taskId,
-        expectedGeneration,
-        expectedResourceVersion,
-        ...(controlKey ? { controlKey } : {}),
-      }),
+    retry: (input) => retryLoadedFailedAppTask({ ...input, bus: options.bus }),
     cancel: ({ appId, taskId, expectedGeneration, expectedResourceVersion, reason, decision, controlKey }) =>
       cancelLoadedAppTask({
         bus: options.bus,

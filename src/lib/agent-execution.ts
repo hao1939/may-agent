@@ -60,6 +60,7 @@ export function prepareAgentExecution(options: AgentPreparationOptions): Prepare
   const finishFactory = createFinish ?? (originalFinish ? () => originalFinish : undefined);
   return prepareSdkAgentExecution({
     ...sdkOptions,
+    reserveModelCall: taskContext?.reserveModelCall,
     definition: registeredDefinition,
     toolPolicy,
     sourceRoot,

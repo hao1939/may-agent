@@ -47,6 +47,41 @@ Replay of the same request returns the original receipt. The ordinary retry
 policy then applies. A second exhaustion needs operator attention. Requeue
 is not completion: verify the outcome and outstanding caller returns.
 
+### Assignment model-call fuse
+
+The Host reserves up to 1,200 managed model calls per outstanding assignment,
+before starting each model stream. The owner and nested agents share the same
+counter and Task attempt number, whether called directly or through workflows.
+Workflow steps without model calls spend nothing. Provider-internal transport
+retries and models run outside the managed runtime are not counted.
+
+Automatic retries, continuations, waits, restart, new messages and partial
+answers do not renew the allowance. Full convergence with no outstanding input
+waits resets it. A standing Task that never fully settles can therefore hit the
+limit across many scheduled reviews. Existing installations start counting at
+upgrade; historical usage is not charged retroactively.
+
+The next model call stops the attempt with `ModelCallLimitExceeded` and sends
+the Task to attention, even under unlimited automatic retries. The caller's
+input remains unanswered. This is an execution stop, not a judgment about the
+goal. Neither the worker nor its workflow requests review or manages renewal.
+
+Set `MAY_TASK_MODEL_SUPERVISOR=deputy/lead` to select an existing App agent.
+The controller submits each stop to that agent for a bounded, read-only
+decision. Approval automatically requeues the same assignment with one fresh
+block, only if the reviewed generation, version and stopped attempt still
+match. The stopped attempt retains the reviewer, session, reason, decision
+and actual outcome (resumed, declined or stale) even after operator retry. Each subsequent
+stop requires its own decision; ordinary `task_retry` cannot renew the limit.
+
+Declined, stale, interrupted or unavailable review leaves the Task paused and
+posts a notice to the configured human Conversation (`CONVERSATION_APP` and
+optional `CONVERSATION_ID`). The supervisor's own App goes directly to the
+human. Recovery retries an undelivered notice with the same message key, not
+the model decision. Without a configured destination, delivery stays pending
+and reports an error. Conversation acceptance does not prove external transport
+delivery. The operator can retry a paused stop through the control socket.
+
 ## Worker supervision
 
 Execution adapters enforce the effective App `tasks.maxAttemptMs`, their bounded

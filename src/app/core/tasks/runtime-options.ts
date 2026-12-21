@@ -19,6 +19,7 @@ export interface AppTaskRuntimeOptions {
   sessions?: TaskSessionRecovery;
   bus: EventBus;
   hostCapacity: HostCapacity;
+  modelReview?: import("./model-review.js").ModelReview;
   /** One explicit prompt-feedback pilot. No execution enforcement is enabled. */
   workloadFeedbackAppId?: string;
   /**

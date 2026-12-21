@@ -13,7 +13,7 @@ function positiveInteger(value: unknown, field: string): number {
 export function attachTaskControlEventRoute(
   bus: EventBus,
   access: {
-    retryTask(input: ExactTask & { controlKey: string }): unknown;
+    retryTask(input: ExactTask & { controlKey: string; operatorRetry: boolean }): unknown;
     cancelTask(input: ExactTask & { reason: string; controlKey: string; decision: "human" | "app-policy" }): unknown;
     closeTask(input: ExactTask & { afterResult: string; reason: string; controlKey: string }): unknown;
     reopenTask(input: ExactTask & { reason: string; controlKey: string; input?: AppInput }): unknown;
@@ -53,7 +53,7 @@ export function attachTaskControlEventRoute(
           break;
         }
         case "retry":
-          access.retryTask({ ...exact, controlKey });
+          access.retryTask({ ...exact, controlKey, operatorRetry: "source" in event && event.source === "control-socket" });
           break;
         case "close": {
           const reason = typeof data.reason === "string" ? data.reason.trim() : "";
