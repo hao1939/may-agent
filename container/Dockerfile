@@ -90,6 +90,7 @@ RUN set -eux; \
     else \
       apt-get install -y --no-install-recommends chromium; \
     fi; \
+    ln -s /usr/bin/python3 /usr/local/bin/python; \
     apt-get clean -y; \
     rm -rf /var/lib/apt/lists/* /tmp/*
 
