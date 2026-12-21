@@ -66,6 +66,32 @@ function fixture(maxConsecutiveFailures?: number | "unlimited") {
   };
 }
 
+it("keeps spent calls across retry, restart and a different input's answer until full settlement", () => {
+  const f = fixture();
+  const reserve = (claim: ReturnType<typeof f.claim>) =>
+    f.config.resourceStore.reserveModelCall(claim.taskId, claim.generation, claim.attemptId, 2);
+  const first = f.claim();
+  expect(reserve(first)).toBe(true);
+  reportAppTaskFailure(f.config, first, { summary: "Unavailable", facts: ["offline"] });
+  setSystemTime(f.config.resourceStore.readTask("work")!.status.executionRetryAt!);
+  f.reopen();
+  const second = f.claim();
+  expect(() => reserve(first)).toThrow("no longer current");
+  expect(reserve(second)).toBe(true);
+  deferAppTask(f.config, second, { disposition: "waiting", summary: "Check later", reviewAt: Date.now() + 60000 });
+  admitHuman(f);
+  const other = f.claim();
+  expect(reserve(other)).toBe(false);
+  completeAppTask(f.config, other, { summary: "Answered only the new input" });
+  f.reopen();
+  setSystemTime(Date.now() + 60001);
+  const due = f.claim();
+  expect(reserve(due)).toBe(false);
+  completeAppTask(f.config, due, { summary: "Original answered" });
+  admitHuman(f, "new-assignment");
+  expect(reserve(f.claim())).toBe(true);
+});
+
 function retainLegacyFailureCounter(f: ReturnType<typeof fixture>, count: number) {
   f.config.resourceStore.db.prepare(`UPDATE app_tasks SET resource_json = json_set(
     json_remove(resource_json, '$.status.executionFailureAttemptId', '$.status.admissionFailures'),

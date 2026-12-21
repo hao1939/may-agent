@@ -761,7 +761,7 @@ export function readAppTaskAdmissionOutcome(
 export function appTaskAttemptReport(attempt: AppTaskAttempt) {
   const accepted = attempt.acceptedResult;
   const exhaustion = attempt.retryExhausted;
-  const prefix = exhaustion
+  const prefix = exhaustion && attempt.failureReason !== "ModelCallLimitExceeded"
     ? `Automatic retries exhausted after ${exhaustion.failures} unsuccessful attempts (limit ${exhaustion.limit}); owner repair or explicit retry required. `
     : "";
   if (accepted?.state === "incomplete" || (accepted?.state === "waiting" && accepted.report))
@@ -2075,6 +2075,7 @@ export function retryFailedAppTask(
     expectedGeneration: number;
     expectedResourceVersion: number;
     controlKey?: string;
+    operatorRetry?: boolean;
   },
 ): AppTaskRetryReceipt {
   if (config.resourceStore.isCancelled(input.taskId)) {
@@ -2126,6 +2127,10 @@ export function retryFailedAppTask(
       `Task ${input.appId}/${input.taskId} is not eligible for retry: its current generation has no completed failed attempt`,
     );
   }
+  const modelLimit = attempt.failureReason === "ModelCallLimitExceeded";
+  if (modelLimit && !input.operatorRetry) {
+    throw new Error("Assignment model call limit reached; explicit operator retry required");
+  }
 
   const previousResourceVersion = resource.metadata.resourceVersion;
   const acceptedAt = new Date().toISOString();
@@ -2156,6 +2161,7 @@ export function retryFailedAppTask(
   commitTaskMutation(config, tree, {
     resourceMutation: {
       ...finishResourceMutationScope(mutationScope, tree),
+      ...(modelLimit ? { resetModelCallsFor: input.taskId } : {}),
       ...(input.controlKey
         ? {
             controlReceipts: [
@@ -2469,7 +2475,7 @@ function failedExecutionState(
 ): Partial<AppTaskResource["status"]> {
   // Spec changes are not evidence that the failed operation recovered.
   const failures = (executionFailureSequence(config, resource).executionFailures ?? 0) + 1;
-  const limit = attempt.failureReason === "UnsafeTaskWorkspace" ? 1
+  const limit = attempt.failureReason === "UnsafeTaskWorkspace" || attempt.failureReason === "ModelCallLimitExceeded" ? 1
     : resource.status.retryExhausted?.limit ?? config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
   const exhausted = limit !== "unlimited" && failures >= limit;
   if (exhausted) attempt.retryExhausted = {
@@ -3247,7 +3253,7 @@ export function failAppTaskAttempt(
   const retry = failedExecutionState(config, resource, attempt, now);
   const admissions = inputOutcomeAdmissions(config, tree, claim,
     attempt.retryExhausted ? { report: true } : {}, "failure").writes;
-  const summary = attempt.retryExhausted
+  const summary = attempt.retryExhausted && attempt.failureReason !== "ModelCallLimitExceeded"
     ? `Automatic retries exhausted; owner repair or explicit retry required. ${failure}` : failure;
   restoreAttemptEvents(tree, claim.taskId, resource, attempt, now);
   finishAttempt(tree, resource, "failed", failure, now);
@@ -4085,6 +4091,8 @@ export function completeAppTask(
   });
   const commit = () => commitTaskMutation(config, tree, { resourceMutation: {
     ...resourceMutation,
+    ...(resource.status.phase === "converged" && !Object.keys(resource.status.inputWaits ?? {}).length
+      ? { resetModelCallsFor: claim.taskId } : {}),
     admissions,
     ...(closure ? { cancellations: [closure] } : {}),
   } });

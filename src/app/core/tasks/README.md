@@ -47,6 +47,27 @@ Replay of the same request returns the original receipt. The ordinary retry
 policy then applies. A second exhaustion needs operator attention. Requeue
 is not completion: verify the outcome and outstanding caller returns.
 
+### Assignment model-call fuse
+
+The Host reserves up to 1,200 managed model calls per outstanding assignment,
+before starting each model stream. The owner and nested agents share the same
+counter and Task attempt number, whether called directly or through workflows.
+Workflow steps without model calls spend nothing. Provider-internal transport
+retries and models run outside the managed runtime are not counted.
+
+Automatic retries, continuations, waits, restart, new messages and partial
+answers do not renew the allowance. Full convergence with no outstanding input
+waits resets it. A standing Task that never fully settles can therefore hit the
+limit across many scheduled reviews. Existing installations start counting at
+upgrade; historical usage is not charged retroactively.
+
+The next model call stops the attempt with `ModelCallLimitExceeded` and sends
+the Task to attention, even under unlimited automatic retries. The caller's
+input remains unanswered. This is an execution stop, not a judgment about the
+goal. Only explicit operator retry of that stop via the control socket or
+authorized reopening renews an exhausted allowance. The agent's `task_retry`
+cannot requeue a model-limit stop.
+
 ## Worker supervision
 
 Execution adapters enforce the effective App `tasks.maxAttemptMs`, their bounded

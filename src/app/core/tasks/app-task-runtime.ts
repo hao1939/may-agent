@@ -730,6 +730,7 @@ export async function closeInstalledAppTaskRuntimes(bus: EventBus): Promise<void
 }
 
 export function retryLoadedFailedAppTask(input: {
+  operatorRetry?: boolean;
   bus: EventBus;
   appId: string;
   taskId: string;
@@ -756,6 +757,7 @@ export function retryLoadedFailedAppTask(input: {
   const receipt = retryFailedAppTask(config, {
     appId,
     taskId,
+    operatorRetry: input.operatorRetry,
     expectedGeneration: input.expectedGeneration,
     expectedResourceVersion: input.expectedResourceVersion,
     ...(input.controlKey ? { controlKey: input.controlKey } : {}),

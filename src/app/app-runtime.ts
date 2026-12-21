@@ -223,10 +223,11 @@ export async function runAppRuntime(opts: {
     runtime: appTaskOptions,
   });
   attachTaskControlEventRoute(bus, {
-    retryTask: ({ appId, taskId, generation, resourceVersion, controlKey }) =>
+    retryTask: ({ appId, taskId, generation, resourceVersion, controlKey, operatorRetry }) =>
       appTasks.retry({
         appId,
         taskId,
+        operatorRetry,
         expectedGeneration: generation,
         expectedResourceVersion: resourceVersion,
         controlKey,

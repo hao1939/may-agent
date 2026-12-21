@@ -34,6 +34,8 @@ export type TaskAttemptEventInterface = {
 /** Live capabilities of one owning attempt. Never serialized or recovered from a session. */
 export interface TaskExecutionContext {
   taskBinding: TaskBinding;
+  attemptNumber?: number;
+  reserveModelCall?: () => void;
   recoveryOwner: string;
   reconciliation: TaskReconciliationContext;
   executionPaths: { appDir: string; projectDir: string; workspaceDir: string };

@@ -65,6 +65,7 @@ describe("Task control Event boundary", () => {
       },
     } as AgentEvent;
     expect(bus.emit(retry)).toHaveProperty("type", "app.task.retry.requested");
+    bus.emit({ ...retry, source: "app-task:sample", data: { ...retry.data, operatorRetry: true } } as AgentEvent);
 
     const cancel = {
       ...taskCancelRequestedEvent(task, "done"),
@@ -96,6 +97,13 @@ describe("Task control Event boundary", () => {
       {
         action: "retry",
         ...task,
+        operatorRetry: true,
+        controlKey: taskRetryRequestedEvent(task).idempotencyKey,
+      },
+      {
+        action: "retry",
+        ...task,
+        operatorRetry: false,
         controlKey: taskRetryRequestedEvent(task).idempotencyKey,
       },
       {

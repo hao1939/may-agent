@@ -58,7 +58,7 @@ export function prepareAgentExecution(options: AgentPreparationOptions): Prepare
 
   const originalFinish = registeredDefinition.tools.find((tool) => tool.name === "finish");
   const finishFactory = createFinish ?? (originalFinish ? () => originalFinish : undefined);
-  return prepareSdkAgentExecution({
+  const prepared = prepareSdkAgentExecution({
     ...sdkOptions,
     definition: registeredDefinition,
     toolPolicy,
@@ -66,4 +66,14 @@ export function prepareAgentExecution(options: AgentPreparationOptions): Prepare
     contextMessages,
     ...(finishFactory ? { createFinish: finishFactory } : {}),
   });
+  const reserve = taskContext?.reserveModelCall;
+  if (reserve) {
+    const stream = prepared.runner.streamFn;
+    if (!stream) throw new Error("Managed Task execution requires a model stream");
+    prepared.runner.streamFn = (...args) => {
+      reserve();
+      return stream(...args);
+    };
+  }
+  return prepared;
 }

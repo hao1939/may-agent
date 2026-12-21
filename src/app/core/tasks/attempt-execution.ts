@@ -45,7 +45,7 @@ import {
   type AppTaskLiveSnapshot,
 } from "./app-task-reconciler.js";
 import { ResourceTaskMutationStaleError } from "./app-task-store.js";
-import type { TaskAgentInput, WorkflowCapability } from "./execution.js";
+import type { TaskAgentInput, TaskCallScope, WorkflowCapability } from "./execution.js";
 import { normalizeTaskHandlerResult, type TaskCapabilityRun } from "./result.js";
 import { appTaskConfig, configuredRegistryEntries, type AppTaskRuntimeDescriptor } from "./runtime-definition.js";
 import type { AppTaskRuntimeOptions } from "./runtime-options.js";
@@ -62,6 +62,9 @@ const APP_TASK_AGENT_TIMEOUT_MS = 15 * 60_000;
 const APP_TASK_WORKFLOW_TIMEOUT_MS = 30 * 60_000;
 
 const MAX_TASK_ATTEMPT_MS = 2 ** 31 - 1;
+const MAX_ASSIGNMENT_MODEL_CALLS = 1_200;
+
+class ModelCallLimitExceeded extends Error {}
 
 function resolveTaskMaxAttemptMs(
   descriptor: AppTaskRuntimeDescriptor,
@@ -96,6 +99,7 @@ export type TaskAttemptInput = {
 
 /** The selected adapter uses the already-open attempt; it does not own its lifetime. */
 export type TaskHandlerInput = TaskAttemptInput & {
+  callScope?: TaskCallScope;
   attempt: TaskAttempt;
   taskEvents: AppTaskEvents;
   acceptedLiveEventIds(): number[];
@@ -185,6 +189,7 @@ export async function runTaskWorkflow(
 }
 
 type RuntimeTaskAttempt = {
+  callScope: TaskCallScope;
   attempt: TaskAttempt;
   events: AppTaskEvents;
   acceptedLiveEventIds(): number[];
@@ -260,6 +265,21 @@ function runtimeTaskAttempt(
   const selfPublishedEventIds = new Set<number>();
   const controller = new AbortController();
   let closed = false;
+  const count = descriptor.resourceStore.db.prepare(
+    "SELECT COUNT(*) AS n FROM app_task_attempts WHERE app_id = ? AND task_id = ? AND task_generation = ?",
+  ).get(descriptor.id, claim.taskId, claim.generation) as { n: number };
+  const callScope: TaskCallScope = {
+    attemptNumber: count.n,
+    reserveModelCall() {
+      if (closed) throw new Error("Task attempt is closed");
+      controller.signal.throwIfAborted();
+      if (!descriptor.resourceStore.reserveModelCall(claim.taskId, claim.generation, claim.attemptId, MAX_ASSIGNMENT_MODEL_CALLS)) {
+        const error = new ModelCallLimitExceeded(`Assignment model call limit (${MAX_ASSIGNMENT_MODEL_CALLS}) reached; operator retry required`);
+        controller.abort(error);
+        throw error;
+      }
+    },
+  };
   const trustedEventIds = () =>
     [...new Set([...acceptedLiveEventIds, ...selfPublishedEventIds])].sort((left, right) => left - right);
   // Finish fallible context reads before acquiring subscriptions. If preparation
@@ -502,6 +522,7 @@ function runtimeTaskAttempt(
   return {
     events,
     attempt,
+    callScope,
     acceptedLiveEventIds: trustedEventIds,
     close() {
       if (closed) return;
@@ -524,6 +545,7 @@ export async function runTaskExecutorAttempt(
       attempt: TaskAttempt,
       events: AppTaskEvents,
       acceptedLiveEventIds: () => number[],
+      callScope: TaskCallScope,
     ) => Promise<TaskCapabilityRun>;
   },
 ): Promise<TaskCapabilityRun> {
@@ -555,11 +577,22 @@ export async function runTaskExecutorAttempt(
   );
   leaseTimer.unref();
   try {
-    const result = await input.execute(taskAttempt.attempt, taskAttempt.events, taskAttempt.acceptedLiveEventIds);
+    // A nested call may translate cancellation into an ordinary contribution.
+    // The enclosing attempt still stops, even if the caller catches the error.
+    const result = await input.execute(taskAttempt.attempt, taskAttempt.events, taskAttempt.acceptedLiveEventIds, taskAttempt.callScope);
+    if (taskAttempt.attempt.signal.reason instanceof ModelCallLimitExceeded) throw taskAttempt.attempt.signal.reason;
     if (result.acceptedLiveEventIds !== undefined) return result;
     const acceptedLiveEventIds = taskAttempt.acceptedLiveEventIds();
     return acceptedLiveEventIds.length > 0 ? { ...result, acceptedLiveEventIds } : result;
 
+  } catch (error) {
+    const reason = taskAttempt.attempt.signal.reason;
+    if (!(reason instanceof ModelCallLimitExceeded)) throw error;
+    return {
+      handlerResult: { state: "error", summary: reason.message, facts: [], actions: [] },
+      runId: null,
+      modelCallLimitExceeded: true,
+    };
   } finally {
     clearInterval(leaseTimer);
     taskAttempt.close();
