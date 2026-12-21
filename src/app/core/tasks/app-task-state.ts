@@ -231,6 +231,14 @@ export type AppTaskAttempt = {
   finishedAt?: string;
   summary?: string;
   failureReason?: string;
+  /** The supervisor's decision and its disposition belong to this stop, not the next attempt. */
+  modelDecision?: {
+    agent: string;
+    sessionId: string;
+    reason: string;
+    allowed: boolean;
+    outcome: "resumed" | "declined" | "stale";
+  };
   /** Immutable evidence of reaching the App's automatic execution limit. */
   retryExhausted?: AppTaskRetryExhaustion;
   /** Retained separately from acceptance so recovery can reuse execution evidence. */

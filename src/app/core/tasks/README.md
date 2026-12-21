@@ -70,7 +70,8 @@ Set `MAY_TASK_MODEL_SUPERVISOR=deputy/lead` to select an existing App agent.
 The controller submits each stop to that agent for a bounded, read-only
 decision. Approval automatically requeues the same assignment with one fresh
 block, only if the reviewed generation, version and stopped attempt still
-match. The receipt records the review session and reason. Each subsequent
+match. The stopped attempt retains the reviewer, session, reason, decision
+and actual outcome (resumed, declined or stale) even after operator retry. Each subsequent
 stop requires its own decision; ordinary `task_retry` cannot renew the limit.
 
 Declined, stale, interrupted or unavailable review leaves the Task paused and

@@ -123,6 +123,31 @@ it("recovers an interrupted model review and retries only the human notice after
   expect(readAppTaskAdmissionOutcome(f.config, "work", "ask:measure")).toBeNull();
 });
 
+it.each(["declined", "stale"] as const)("keeps a %s decision on its exact stop across restart and operator retry", async outcome => {
+  const f = fixture();
+  const stopped = f.claim();
+  failAppTaskAttempt(f.config, stopped, "Limit", { reason: "ModelCallLimitExceeded" });
+  const decision = { allowed: outcome === "stale", reason: "Checked prior effects", sessionId: "review-session" };
+  expect(await reviewModelStop(f.config, "work", {
+    agent: "deputy/lead",
+    async decide() {
+      if (decision.allowed) admitHuman(f);
+      return decision;
+    },
+    notify() {},
+  })).toBe(false);
+  f.reopen();
+  const task = f.config.resourceStore.readTask("work")!;
+  expect(task.status.phase).toBe("attention");
+  retryFailedAppTask(f.config, { appId: "sample", taskId: "work", operatorRetry: true,
+    expectedGeneration: task.metadata.generation, expectedResourceVersion: task.metadata.resourceVersion });
+  f.reopen();
+  expect(f.config.resourceStore.readTask("work")!.status.modelReview).toBeUndefined();
+  expect(f.config.resourceStore.readAttempt(stopped.attemptId)?.modelDecision)
+    .toEqual({ ...decision, outcome, agent: "deputy/lead" });
+  expect(f.config.resourceStore.readAttempt(f.claim().attemptId)?.modelDecision).toBeUndefined();
+});
+
 it("a late model approval cannot resume changed work or repeat a prior grant", async () => {
   const f = fixture();
   const notices: string[] = [];
@@ -134,9 +159,12 @@ it("a late model approval cannot resume changed work or repeat a prior grant", a
     },
     notify(_appId, _taskId, _attemptId, message) { notices.push(message); },
   });
-  failAppTaskAttempt(f.config, f.claim(), "Limit", { reason: "ModelCallLimitExceeded" });
+  const first = f.claim();
+  failAppTaskAttempt(f.config, first, "Limit", { reason: "ModelCallLimitExceeded" });
   expect(await run(false)).toBe(true);
   f.reopen();
+  expect(f.config.resourceStore.readAttempt(first.attemptId)?.modelDecision)
+    .toMatchObject({ outcome: "resumed", sessionId: "decision", allowed: true });
   expect(await run(false)).toBe(false);
   failAppTaskAttempt(f.config, f.claim(), "Next limit", { reason: "ModelCallLimitExceeded" });
   expect(await run(true)).toBe(false);
