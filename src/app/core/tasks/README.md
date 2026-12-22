@@ -316,6 +316,13 @@ without publishing or changing their historical identities. Transport success
 does not consume input; accepted results still determine coverage, including
 explicit `inputKeys` for input arriving after the attempt-start snapshot.
 
+The connected ownership replay in `task-communication.test.ts` distinguishes
+publication from fulfillment. After an interruption, retrying the same operation
+returns the original message ID. Only the answered input and its Request settle;
+the other Request keeps its deadline across reopen and receives its own reply.
+The owner is scripted: this tests Host admission, recovery and persisted
+Conversation delivery, not model judgment or Telegram receipt.
+
 Host attempts also supply optional `validateResult` preflight. It reuses final
 change/settlement admission in a transaction that rolls back, returning a finding
 without publishing effects, recording waits or consuming input. Native adapters
