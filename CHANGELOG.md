@@ -1,5 +1,18 @@
 # Changelog
 
+## [6.3.0](https://github.com/hao1939/may-agent/compare/v6.2.0...v6.3.0) (2026-12-22)
+
+
+### Features
+
+* **webui:** surface human decisions, activity timeline and task obligations on Overview ([#708](https://github.com/hao1939/may-agent/issues/708)) ([96a6133](https://github.com/hao1939/may-agent/commit/96a613336dc274e183e55e2e4a04c40d6a593a0a))
+
+
+### Bug Fixes
+
+* **tasks:** share attempt identity and bound managed model calls per assignment ([#706](https://github.com/hao1939/may-agent/issues/706)) ([f0bcd06](https://github.com/hao1939/may-agent/commit/f0bcd063227d367a93bbf321a221ed4561c802c0))
+* **webui:** focus the rendered Task instead of scrolling to its placeholder ([#709](https://github.com/hao1939/may-agent/issues/709)) ([aa4042c](https://github.com/hao1939/may-agent/commit/aa4042cc63983fb2d0255d9cd286b81d8eb1d82d))
+
 ## [6.2.0](https://github.com/hao1939/may-agent/compare/v6.1.0...v6.2.0) (2026-12-20)
 
 
