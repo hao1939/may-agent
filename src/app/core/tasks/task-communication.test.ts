@@ -866,6 +866,78 @@ async function until(check: () => boolean) {
   }
 }
 
+test("a timed input without a reply route survives independent work and a retried handoff", async () => {
+  const due = Date.now() + 3_600_000;
+  const handoff = {
+    requests: [{ id: "offline", appId: "sample", input: { kind: "review", data: { outcome: "Verify offline" } } }],
+    conditions: [{ requestId: "offline" }],
+  };
+  let attempts = 0;
+  let reviews = 0;
+  let receivedResult = false;
+  const release = Promise.withResolvers<void>();
+  const f = await fixture(async (attempt) => {
+    if (attempt.task.id === "reviewer") {
+      reviews++;
+      await release.promise;
+      return { state: "converged", summary: "Verified offline", facts: ["verified"] };
+    }
+    attempts++;
+    if (attempts === 1) {
+      expect(attempt.events.inputs?.find(i => i.id === "notice")?.communication).toBeUndefined();
+      await attempt.apply(handoff);
+      throw new Error("Interrupted after the handoff");
+    }
+    receivedResult = attempt.events.items.some(
+      ({ event }) => event.type === "app.dependency.updated" && event.data.status === "done",
+    );
+    return {
+      state: "waiting",
+      inputKeys: ["task:notice"],
+      reviewAt: due,
+      summary: "Human decision still pending",
+      facts: ["route:unavailable"],
+      ...(attempts === 2 ? handoff : {}),
+    };
+  });
+  const deliveries = () => listAppInboxItems(f.db, { appId: "sample" }).filter(i => i.id !== "notice");
+  try {
+    f.inbox.host.admit({
+      id: "notice",
+      appId: "sample",
+      source: { kind: "app", id: "monitor" },
+      input: { kind: "evidence", data: { outcome: "Review the publication blocker" } },
+    });
+    await f.run();
+    const retryAt = f.store.readTask("work")!.status.executionRetryAt!;
+    await until(() => Boolean(f.store.readTask("reviewer")));
+    const original = deliveries().map(i => i.id);
+    expect(original).toHaveLength(1);
+    setSystemTime(retryAt + 1);
+    await f.run();
+    expect(deliveries().map(i => i.id)).toEqual(original);
+    expect(f.store.readTask("work")?.status.inputWaits?.["task:notice"]?.reviewAt).toBe(due);
+    const review = f.run("reviewer");
+    release.resolve();
+    await review;
+    await until(() => f.store.readTask("reviewer")?.status.observedGeneration === 1);
+    await f.inbox.host.refreshTaskResults("sample", "reviewer");
+    await f.run();
+    expect(reviews).toBe(1);
+    expect(attempts).toBe(3);
+    expect(receivedResult).toBe(true);
+    await f.reopen();
+    expect(f.inbox.host.get("notice")?.status).toBe("handling");
+    expect(f.store.readTask("work")?.status.inputWaits?.["task:notice"]?.reviewAt).toBe(due);
+    expect(deliveries().map(i => i.id)).toEqual(original);
+    expect(listAppConversationMessages(f.db, "sample", "discussion")).toHaveLength(0);
+  } finally {
+    release.resolve();
+    setSystemTime();
+    await f.close();
+  }
+});
+
 test("one ordinary Task asks for review, continues testing, and answers through its original context", async () => {
   let parentCalls = 0;
   let reviewed = false;
