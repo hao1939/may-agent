@@ -323,6 +323,13 @@ the other Request keeps its deadline across reopen and receives its own reply.
 The owner is scripted: this tests Host admission, recovery and persisted
 Conversation delivery, not model judgment or Telegram receipt.
 
+The timed-input replay uses an ordinary App input with no Conversation
+route. A scripted owner requests independent work, loses its acknowledgment
+and retries the same request with a return Condition and review deadline.
+One helper runs. Its return does not settle the original input: the owner
+retains the deadline through restart. The Host neither invents a recipient
+nor decides which work is independent.
+
 Host attempts also supply optional `validateResult` preflight. It reuses final
 change/settlement admission in a transaction that rolls back, returning a finding
 without publishing effects, recording waits or consuming input. Native adapters
