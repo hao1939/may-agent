@@ -269,6 +269,13 @@ describe("HTTP human Task reads and board", () => {
       expect(await page.$eval("#task-detail-drawer", el => el.textContent)).toContain("Next review");
       for (const width of [390, 768, 1440]) {
         await page.setViewport({ width, height: 900 });
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await page.waitForSelector("#task-detail-drawer .needs-human");
+        expect(await page.$eval(".needs-human", el => {
+          const rect = el.getBoundingClientRect();
+          return rect.top >= 0 && rect.bottom <= innerHeight;
+        })).toBe(true);
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe("task-detail-drawer");
         expect(await page.$eval("#task-detail-drawer", el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
       }
       await notificationBarrier(page);
