@@ -145,7 +145,7 @@ async function renderProjectKanban(el, options = {}) {
         <input id="project-task-filter" type="search" placeholder="goal, Task ID, reference, summary" oninput="filterProjectTasks(this.value)">
       </div>
       <div class="kanban-board">${taskLanes(page.items)}</div>
-      <div id="task-detail-drawer" class="task-detail-drawer hidden"></div>
+      <section id="task-detail-drawer" class="task-detail-drawer hidden" tabindex="-1" aria-label="Task details"></section>
     </div>`;
     const selected = new URLSearchParams(location.search).get("task");
     if (selected) await showTaskDetail(selected, false);
@@ -291,8 +291,8 @@ async function showTaskDetail(taskId, updateUrl = true, background = false) {
     syncRealtimeSubscriptions();
     board.task = null;
     drawer.classList.remove("hidden");
+    drawer.setAttribute("aria-busy", "true");
     drawer.innerHTML = '<button onclick="closeTaskDetail()">Close</button><p>Loading Task…</p>';
-    drawer.scrollIntoView({ block: "nearest" });
   }
   if (updateUrl) projectTaskSetSelection(taskId);
   const current = () => projectTaskBoardIsCurrent(board) && board.detailRead === read && drawer.isConnected;
@@ -307,7 +307,7 @@ async function showTaskDetail(taskId, updateUrl = true, background = false) {
         return;
       }
       const draft = drawer.querySelector("textarea");
-      if (draft?.value || draft?.disabled || drawer.contains(document.activeElement) || drawer.querySelector("#kanban-steer-status")?.textContent) {
+      if (draft?.value || draft?.disabled || drawer.querySelector(":focus") || drawer.querySelector("#kanban-steer-status")?.textContent) {
         previous.textContent = "New data available. Copy any unsent feedback before refreshing.";
         return;
       }
@@ -319,6 +319,12 @@ async function showTaskDetail(taskId, updateUrl = true, background = false) {
       drawer.querySelector("#detail-read-status").textContent = `Showing previous detail. Refresh failed: ${error.message}`;
     } else if (current())
       drawer.innerHTML = `<button onclick="closeTaskDetail()">Close</button><p>Task read unavailable: ${esc(error.message)}</p>`;
+  }
+  if (current() && drawer.hasAttribute("aria-busy")) {
+    drawer.removeAttribute("aria-busy");
+    drawer.scrollTop = 0;
+    drawer.focus({ preventScroll: true });
+    drawer.scrollIntoView({ block: "start" });
   }
 }
 

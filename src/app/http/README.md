@@ -33,7 +33,8 @@ The Overview reads `humanActionOnly=true&allApps=true` separately from
 the current Task page. Loaded App counts exclude retained work from unloaded
 Apps; the all-App lists keep it available for inspection. A missing catalog
 is not an empty catalog. Task details distinguish per-input obligations,
-review deadlines, execution stops and accepted results. Inspection does not
+review deadlines, execution stops and accepted results. Opening a Task focuses
+the rendered detail from the top; background updates do not move focus. Inspection does not
 publish events or grant approval authority.
 
 `task-transcript.ts` supplies `/api/task/transcript?appId=...&taskId=...`.
