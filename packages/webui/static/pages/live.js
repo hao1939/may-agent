@@ -1,27 +1,28 @@
 // ── Liveness & Unified Activity Timeline View ───────────────────────
 
 let livenessRefreshTimer = null;
+let livenessRead = 0;
 
 // Unified activity-timeline kind filter. All kinds enabled by default.
 // 'error' is an overlay: when off, status=error items are hidden
 // regardless of base kind; when on, failed/error runs render in high-contrast red.
 const TIMELINE_CATEGORIES = ['agent', 'codex', 'workflow', 'chat', 'human', 'heartbeat', 'other', 'error'];
 const TIMELINE_CATEGORY_LABELS = {
-  agent: 'agent turn',
-  codex: 'codex / cli',
-  workflow: 'workflow',
-  chat: 'chat',
-  human: 'human ◆',
-  heartbeat: 'heartbeat',
-  other: 'other',
-  error: 'error (any)',
+  agent: 'Agent',
+  codex: 'CLI',
+  workflow: 'Workflow',
+  chat: 'Chat',
+  human: 'Human',
+  heartbeat: 'Heartbeat',
+  other: 'Other',
+  error: 'Errors & blocks',
 };
 const TIMELINE_CATEGORY_COLORS = {
   agent: 'var(--purple)',
   codex: '#39c5cf',
   workflow: 'var(--yellow)',
   chat: 'var(--accent)',
-  human: 'var(--green)',
+  human: 'var(--mint)',
   heartbeat: '#2ea043',
   other: 'var(--fg2)',
   error: 'var(--red)',
@@ -143,12 +144,10 @@ function shortMetricLabel(metric, project) {
 
 function scheduleLivenessRefresh() {
   if (typeof currentTab !== 'undefined' && currentTab !== 'live') return;
-  if (livenessRefreshTimer) clearTimeout(livenessRefreshTimer);
+  if (livenessRefreshTimer) return;
   livenessRefreshTimer = setTimeout(() => {
-    if (typeof loadTopDownOverview === 'function') loadTopDownOverview();
-    loadLiveness();
-    loadWorkflowOverview();
-    loadOverviewTasks();
+    livenessRefreshTimer = null;
+    if (currentTab === 'live') refreshOverview();
   }, 500);
 }
 
@@ -163,15 +162,15 @@ function formatClockShort(ts) {
 function renderTimelineRuler(since, now, windowHours) {
   const ticks = [0, 0.25, 0.5, 0.75, 1].map(frac => {
     const ts = Math.round(since + (now - since) * frac);
-    const hoursBack = windowHours * (1 - frac);
-    const rel = frac === 1 ? 'now' : `-${Number.isInteger(hoursBack) ? hoursBack : hoursBack.toFixed(1)}h`;
-    const clock = formatClockShort(ts);
-    return `<span class="timeline-tick" style="left:${frac * 100}%">${esc(rel)}${clock ? ` · ${esc(clock)}` : ''}</span>`;
+    const clock = windowHours >= 24 ? new Date(ts).toLocaleString([], {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+    }) : formatClockShort(ts);
+    return `<span class="timeline-tick" style="left:${frac * 100}%">${esc(clock)}</span>`;
   }).join('');
-  return `<div class="heartbeat-row timeline-ruler-row" aria-hidden="true">
-    <div class="heartbeat-agent"></div>
+  return `<div class="heartbeat-row timeline-ruler-row${windowHours >= 24 ? ' with-date' : ''}" aria-hidden="true">
+    <div class="heartbeat-agent">Lane · items</div>
     <div class="timeline-ruler">${ticks}</div>
-    <div class="heartbeat-last"></div>
+    <div class="heartbeat-last">Last active</div>
   </div>`;
 }
 
@@ -220,11 +219,11 @@ function renderSwimlaneRow(lane, since, now, span, filter, showError) {
       item.detail || '',
       item.status || '',
       item.isPin ? '' : durLabel,
-      formatAgo(item.startedAt),
+      formatClockShort(item.startedAt),
     ].filter(Boolean).join(' · ');
 
     if (item.isPin) {
-      return `<a class="timeline-pin kind-${esc(item.kind || 'human')}" href="${attrEsc(item.href || '/projects')}" style="left:${left.toFixed(2)}%" title="${attrEsc(tip)}">◆</a>`;
+      return `<a class="timeline-pin kind-${esc(item.kind || 'human')}" href="${attrEsc(item.href || '/projects')}" style="left:${left.toFixed(2)}%" title="${attrEsc(tip)}" aria-label="${attrEsc(tip)}">◆</a>`;
     }
 
     const width = Math.max(0.45, Math.min(100 - left, ((endClamped - startClamped) / span) * 100));
@@ -234,12 +233,11 @@ function renderSwimlaneRow(lane, since, now, span, filter, showError) {
     const style = `left:${left.toFixed(2)}%;width:${width.toFixed(2)}%`;
 
     if (item.sessionId) {
-      return `<span class="heartbeat-dot timeline-bar kind-${esc(item.kind || 'agent')} cat-${esc(item.legacyCategory || 'other')}${errCls}${runCls}${convCls}" style="${style}" title="${attrEsc(tip)}" onclick="navigateToSession(${jsStringAttr(item.sessionId)})"></span>`;
+      return `<a class="heartbeat-dot timeline-bar kind-${attrEsc(item.kind || 'agent')} cat-${attrEsc(item.legacyCategory || 'other')}${errCls}${runCls}${convCls}" style="${style}" title="${attrEsc(tip)}" aria-label="${attrEsc(tip)}" href="/sessions/${encodeURIComponent(item.sessionId)}"></a>`;
     }
-    return `<a class="timeline-bar kind-${esc(item.kind || 'workflow')}${errCls}${runCls}${convCls}" href="${attrEsc(item.href || '/projects')}" style="${style}" title="${attrEsc(tip)}"></a>`;
+    return `<a class="timeline-bar kind-${attrEsc(item.kind || 'workflow')}${errCls}${runCls}${convCls}" href="${attrEsc(item.href || '/projects')}" style="${style}" title="${attrEsc(tip)}" aria-label="${attrEsc(tip)}"></a>`;
   }).join('');
 
-  const subHtml = lane.sublabel ? `<span class="lane-sublabel">${esc(lane.sublabel)}</span>` : '';
   const countBadge = lane.totalCount > 0
     ? `<span class="lane-count-pill ${lane.errorCount > 0 ? 'err' : ''}">${visibleItems.length}</span>`
     : '';
@@ -252,7 +250,7 @@ function renderSwimlaneRow(lane, since, now, span, filter, showError) {
 
   return `<div class="heartbeat-row ${lane.totalCount === 0 ? 'idle-lane' : ''}">
     <div class="heartbeat-agent" title="${attrEsc(`${lane.label}${lane.sublabel ? ' (' + lane.sublabel + ')' : ''} · ${lane.totalCount} items`)}">
-      <span class="lane-title-wrap">${labelHtml}${subHtml}</span>${countBadge}
+      <span class="lane-title-wrap">${labelHtml}</span>${countBadge}
     </div>
     <div class="heartbeat-track">${barsHtml}</div>
     <div class="heartbeat-last">${rightHtml}</div>
@@ -260,12 +258,15 @@ function renderSwimlaneRow(lane, since, now, span, filter, showError) {
 }
 
 async function loadLiveness() {
+  const read = ++livenessRead;
   if (typeof currentTab !== 'undefined' && currentTab !== 'live') return;
-  const panel = document.getElementById('liveness-panel');
+  const panel = document.getElementById('activity-timeline');
+  const health = document.getElementById('live-alerts');
   if (!panel) return;
   try {
     const res = await fetch('/api/liveness?hours=' + encodeURIComponent(livenessHours));
     const data = await res.json();
+    if (read !== livenessRead || currentTab !== 'live') return;
     if (!res.ok) throw new Error(data.error || 'Liveness read failed');
     const summary = data.summary || {};
     const agents = data.agents || [];
@@ -294,12 +295,10 @@ async function loadLiveness() {
     const badgeSuffix = summary.openAlertsTruncated || summary.openAlerts > visibleAlerts.length
       ? ' · showing newest ' + visibleAlerts.length
       : '';
+    document.getElementById('ops-alerts').textContent = badgeText;
 
     let html = `<div class="liveness-top-bar">
-      <div class="liveness-title-group">
-        <h2>Live Activity &amp; Pulse</h2>
-        <span class="subtle">${esc(activeSummaryLabel)}</span>
-      </div>
+      <h2>Alerts &amp; coverage</h2>
       <a class="breach-badge ${(summary.openAlerts || 0) > 0 ? 'alerting' : 'healthy'}" href="/metrics" title="Alert state is not overall health">${esc(badgeText + badgeSuffix)}</a>
     </div>`;
 
@@ -320,7 +319,7 @@ async function loadLiveness() {
         const resolveBtn = alert.alertId
           ? `<button title="Resolve alert" onclick="verbResolveAlert(${Number(alert.alertId)}, event)" class="alert-resolve-btn">resolve</button>`
           : '';
-        html += `<div class="liveness-item liveness-alert ${(alert.priority === 'P0' || alert.priority === 'P1') ? 'p1' : ''}">
+        html += `<div class="liveness-item liveness-alert ${(alert.priority === 'P0' || alert.priority === 'P1') ? 'p1' : ''}" data-alert-app="${attrEsc(alert.scope?.appId || '')}">
           <div class="liveness-alert-head">
             <div class="td-alert-main">
               <span class="td-scope-tag ${scopeClass}">${esc(scopeLabel)} · ${esc(declText)}</span>
@@ -339,51 +338,28 @@ async function loadLiveness() {
       html += `</div></div>`;
     }
 
-    // Compact Agent quick-chat strip.
-    const agentLanesByName = new Map((timeline?.agentLanes || []).map(l => [l.id, l]));
-    html += `<div class="liveness-section agent-strip-row"><span class="agent-strip-label">Talk to agent:</span><div class="agent-contact-strip">`;
-    for (const agent of agents) {
-      const agLane = agentLanesByName.get(agent.name);
-      const lastTs = agLane?.lastActivityAt ?? agent.lastSessionAt ?? null;
-      const runningNow = (agLane?.runningCount || 0) > 0;
-      const hasErr = (agLane?.errorCount || 0) > 0 || agent.lastStatus === 'error';
-      const stale = !runningNow && (lastTs == null || (now - lastTs) > windowHours * 3600 * 1000);
-      const dotColor = hasErr ? 'var(--red)' : runningNow ? '#39c5cf' : stale ? 'var(--fg2)' : 'var(--green)';
-      const ageLabel = runningNow ? 'running now' : lastTs == null ? 'idle' : formatAgo(lastTs);
-      html += `<button type="button" class="agent-tile ${stale ? 'stale' : ''}" onclick="routeTo('/agents/${esc(agent.name)}')" title="Open ${esc(agent.name)} — ${esc(ageLabel)}">
-        <span style="color:${dotColor};font-size:8px">●</span><span>${esc(agent.name)}</span>
-      </button>`;
-    }
-    html += `<a href="/agents" class="agent-strip-more">all agents →</a></div></div>`;
+    const alertsHtml = html;
 
     // Unified Activity Timeline (Task Attempts + Codex CLI + Workflows + Sessions + Human Inputs + Alerts).
     const hasAppLanes = Array.isArray(timeline?.appLanes) && timeline.appLanes.length > 0;
     const effectiveGroup = timelineGroupBy === 'app' && hasAppLanes ? 'app' : 'agent';
-    html += `<div class="liveness-section liveness-timeline">
-      <div class="timeline-head-bar">
-        <h3>Activity timeline · last ${esc(windowLabel)}</h3>
+    html = `<div class="ops-head timeline-head-bar">
+        <div><h3>Activity timeline</h3><span class="health-note">${esc(activeSummaryLabel)}</span></div>
         <div class="timeline-controls">
-          ${hasAppLanes ? `<span class="timeline-mode-switch" role="group" aria-label="Group timeline lanes">
-            <button type="button" class="chip ${effectiveGroup === 'app' ? '' : 'off'}" onclick="setTimelineGroupBy('app')">By App</button>
-            <button type="button" class="chip ${effectiveGroup === 'agent' ? '' : 'off'}" onclick="setTimelineGroupBy('agent')">By Agent</button>
+          ${hasAppLanes ? `<span class="ops-filters" role="group" aria-label="Group timeline lanes">
+            <button type="button" aria-pressed="${effectiveGroup === 'app'}" onclick="setTimelineGroupBy('app')">By App</button>
+            <button type="button" aria-pressed="${effectiveGroup === 'agent'}" onclick="setTimelineGroupBy('agent')">By Agent</button>
           </span>` : ''}
-          <span class="heartbeat-legend" style="margin:0">
+          <span class="ops-filters" role="group" aria-label="Timeline window">
             ${TIMELINE_WINDOW_OPTIONS.map(h => {
               const on = h === windowHours;
-              const lbl = h === 24 ? '1d' : h === 48 ? '2d' : h + 'h';
-              return `<button type="button" class="chip${on ? '' : ' off'}" onclick="setTimelineHours(${h})" title="Show last ${esc(lbl)}" style="padding:1px 7px;font-size:10px">${esc(lbl)}</button>`;
+              return `<button type="button" aria-pressed="${on}" onclick="setTimelineHours(${h})">${h}h</button>`;
             }).join('')}
           </span>
         </div>
       </div>`;
 
-    html += `<div class="heartbeat-legend">`;
-    for (const cat of TIMELINE_CATEGORIES) {
-      const on = TIMELINE_CATEGORY_FILTER.has(cat);
-      const label = TIMELINE_CATEGORY_LABELS[cat] || cat;
-      html += `<span class="chip${on ? '' : ' off'}" onclick="toggleTimelineCategory('${cat}')" title="Click to ${on ? 'hide' : 'show'} ${esc(label)}"><span class="swatch" style="background:${TIMELINE_CATEGORY_COLORS[cat]}"></span>${esc(label)}</span>`;
-    }
-    html += `<span class="note">bar width = duration · glow = running · green tip = converged</span></div>`;
+    html += `<div class="timeline-plot">`;
 
     if (summary.activityRowsTruncated) {
       const srcLabel = Array.isArray(summary.truncatedSources) && summary.truncatedSources.length
@@ -440,10 +416,22 @@ async function loadLiveness() {
         </details>`;
       }
     }
+    html += `</div><div class="heartbeat-legend" role="group" aria-label="Activity filters">`;
+    for (const cat of TIMELINE_CATEGORIES) {
+      const on = filter.has(cat);
+      const label = TIMELINE_CATEGORY_LABELS[cat];
+      html += `<button type="button" class="chip" aria-pressed="${on}" onclick="toggleTimelineCategory('${cat}')" title="${on ? 'Hide' : 'Show'} ${esc(label)}"><span class="swatch" style="background:${TIMELINE_CATEGORY_COLORS[cat]}"></span>${esc(label)}</button>`;
+    }
     html += `</div>`;
+    const idleOpen = panel.querySelector('.idle-lanes-drawer')?.open;
+    const focus = panel.contains(document.activeElement) ? document.activeElement.getAttribute('onclick') : null;
+    panel.innerHTML = html + `<div class="timeline-caption">Width shows duration · Outline means running · Green edge means converged</div>`;
+    if (idleOpen && panel.querySelector('.idle-lanes-drawer')) panel.querySelector('.idle-lanes-drawer').open = true;
+    if (focus) [...panel.querySelectorAll('button')].find(b => b.getAttribute('onclick') === focus)?.focus({ preventScroll: true });
 
     // Collapsible Diagnostics Drawer (houses measurement coverage & project metric matrix without duplicating App cards).
-    html += `<details class="liveness-diagnostics" id="liveness-diagnostics">
+    const diagnosticsOpen = health.querySelector('details')?.open;
+    health.innerHTML = alertsHtml + `<details class="liveness-diagnostics" id="liveness-diagnostics" ${diagnosticsOpen ? 'open' : ''}>
       <summary id="liveness-diagnostics-summary">Diagnostics · Measurement coverage &amp; project metric matrix</summary>
       <div class="liveness-diagnostics-body">
         <div id="liveness-measurement-problems" class="liveness-section">Loading measurement coverage…</div>
@@ -451,12 +439,34 @@ async function loadLiveness() {
       </div>
     </details>`;
 
-    panel.innerHTML = html;
+    labelAlertScopes();
     void renderLivenessProjects();
   } catch (e) {
-    panel.innerHTML = `<h2>Live Activity &amp; Pulse</h2><div class="liveness-item">Failed to load liveness: ${esc(e.message || String(e))}</div>`;
+    if (read !== livenessRead || currentTab !== 'live') return;
+    document.getElementById('ops-alerts').textContent = 'Alerts unavailable';
+    health.textContent = 'Alert data unavailable';
+    panel.innerHTML = `<div class="ops-head"><h3>Activity timeline</h3></div><p class="health-warning">Failed to load liveness: ${esc(e.message || String(e))}</p>`;
   }
 }
+
+// Show the underlying execution without a delay or a change of view.
+function updateTimelineCaption(event) {
+  const panel = event.currentTarget;
+  const caption = panel.querySelector('.timeline-caption');
+  if (!caption) return;
+  const item = event.target.closest('.timeline-bar, .timeline-pin');
+  if (item) caption.dataset.detail = item.title;
+  else delete caption.dataset.detail;
+}
+
+const timelinePanel = document.getElementById('activity-timeline');
+timelinePanel.addEventListener('mouseover', updateTimelineCaption);
+timelinePanel.addEventListener('focusin', updateTimelineCaption);
+timelinePanel.addEventListener('mouseleave', updateTimelineCaption);
+timelinePanel.addEventListener('focusout', () => {
+  const caption = timelinePanel.querySelector('.timeline-caption');
+  if (caption) delete caption.dataset.detail;
+});
 
 // Renders the project metric health strip on the dashboard.
 // The front page should answer whether each active project is still moving,

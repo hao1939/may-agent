@@ -184,14 +184,17 @@ function render() {
   document.getElementById('terminal').classList.toggle('hidden', tab !== 'terminal');
   document.getElementById('events').classList.toggle('hidden', tab !== 'system');
   // Tab highlight
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
+  document.querySelectorAll('.tab').forEach(t => {
+    const selected = t.id === 'may-nav' ? inAgentChat && params.name === humanInterface.agent :
+      t.dataset.tab === tab && !(inAgentChat && params.name === humanInterface.agent);
+    t.classList.toggle('active', !!selected);
+    if (selected) t.setAttribute('aria-current', 'page');
+    else t.removeAttribute('aria-current');
+  });
   // Surface initialization
   if (tab === 'live' && (!liveInitialized || previousTab !== 'live')) {
     liveInitialized = true;
-    if (typeof loadTopDownOverview === 'function') loadTopDownOverview();
-    loadLiveness();
-    loadWorkflowOverview();
-    loadOverviewTasks();
+    refreshOverview();
   }
   if (tab === 'sessions' && params.id) void loadSessionDetail(params.id);
   else if (tab === 'sessions') document.getElementById('session-detail-panel').textContent = 'Open an execution from an App or Task to inspect its retained evidence.';
@@ -201,7 +204,8 @@ function render() {
     if (params.name) initAgentChat(params.name);
     else loadAgentsTab();
   }
-  setRealtimeEnabled(tab === 'live' || tab === 'sessions' || (inAgentChat && currentAgentSubTab === 'chat'));
+  setRealtimeEnabled(tab === 'live' || tab === 'sessions' || (tab === 'projects' && params.surface === 'tasks') ||
+    (inAgentChat && currentAgentSubTab === 'chat'));
   if (tab === 'knowledge') {
     // Deep-link support: #/knowledge/<sub-path>. If sub-path looks like a file, view it.
     const sub = (params.path || '').replace(/^knowledge\//, '');
@@ -262,13 +266,14 @@ function busSubscribe(type, fn) {
 window.busSubscribe = busSubscribe;
 
 // ── Tabs ──────────────────────────────────────────────────────────────
-document.querySelectorAll('.tab').forEach(tab => {
+document.querySelectorAll('button.tab').forEach(tab => {
   tab.addEventListener('click', () => {
     routeTo(tab.dataset.route);
   });
 });
 
 document.addEventListener('click', (event) => {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const anchor = event.target.closest?.('a[href]');
   if (!anchor) return;
   const href = anchor.getAttribute('href') || '';
@@ -382,7 +387,7 @@ function timeAgo(ts) {
 function renderAlertJudgment(alert) {
   const judgment = alert?.latestJudgment;
   if (!judgment) {
-    return '<div style="margin-top:5px;color:var(--yellow);font-size:11px">unjudged: owner still needs to react</div>';
+    return '<div class="health-note">No judgment recorded</div>';
   }
   const operation = judgment.disposition || judgment.operation || judgment.verdict || 'judged';
   const facts = String(judgment.reason ?? judgment.facts ?? judgment.evidence ?? judgment.summary ?? '').trim();

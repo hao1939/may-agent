@@ -13,29 +13,42 @@
 <body>
 <div id="global-error" style="display:none;background:var(--red);color:white;padding:8px 16px;font-size:12px;position:fixed;top:0;left:0;right:0;z-index:999"></div>
 <div class="header">
-  <h1>may-agent</h1>
-  <div class="tabs">
+  <h1><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20V6l10 13L23 6v14"/><path d="m10 5 3 4 3-4" opacity=".55"/></svg>may-agent</h1>
+  <nav class="tabs" aria-label="Main">
     <button id="may-nav" class="tab" hidden type="button">May</button>
-    <div class="tab active" data-tab="live" data-route="/">Overview</div>
-    <div class="tab" data-tab="agents" data-route="/agents">Agents</div>
-    <div class="tab" data-tab="projects" data-route="/projects">Projects</div>
-    <div class="tab" data-tab="metrics" data-route="/metrics">Metrics</div>
-    <div class="tab" data-tab="knowledge" data-route="/knowledge">Knowledge</div>
-    <div class="tab" data-tab="terminal" data-route="/terminal">Terminal</div>
-    <div class="tab" data-tab="system" data-route="/events">Events</div>
+    <a class="tab active" data-tab="live" href="/">Overview</a>
+    <a class="tab" data-tab="projects" href="/projects">Projects</a>
+    <a class="tab" data-tab="agents" href="/agents">Agents</a>
+    <a class="tab" data-tab="metrics" href="/metrics">Metrics</a>
+    <a class="tab" data-tab="system" href="/events">Events</a>
+    <a class="tab" data-tab="knowledge" href="/knowledge">Knowledge</a>
+    <a class="tab" data-tab="terminal" href="/terminal">Terminal</a>
     <!-- Sessions are reachable through deep links (/sessions/:id) and parent surfaces. -->
-  </div>
+  </nav>
 </div>
 
 <div class="main">
   <!-- Dashboard -->
   <div id="dashboard">
-    <div id="liveness-panel" class="liveness"></div>
-    <section id="top-down-overview" class="health-section" aria-live="polite"></section>
-    <div class="overview-bottom-grid">
-      <section id="overview-tasks" class="health-section" aria-live="polite"></section>
-      <section id="workflow-overview" class="health-section" aria-live="polite"></section>
+    <div class="ops-heading">
+      <h2>Operations</h2>
+      <span id="ops-readiness" class="ops-status">Checking Host…</span>
+      <span id="ops-connection" class="ops-status">Connecting…</span>
+      <a id="ops-alerts" href="#live-health">Alerts</a>
+      <button type="button" class="ops-refresh" onclick="refreshOverview()">↻ Refresh</button>
     </div>
+    <div class="ops-grid">
+      <section class="ops-panel" id="ops-decisions" aria-label="Needs you"></section>
+      <section class="ops-panel" id="ops-apps" aria-label="Loaded Apps"></section>
+    </div>
+    <div id="liveness-panel">
+      <section class="ops-panel liveness-timeline" id="activity-timeline" aria-label="Activity timeline"></section>
+      <section class="ops-panel" id="overview-tasks" aria-label="Task activity"></section>
+      <div class="ops-heading" id="live-health"><h2>Execution &amp; health</h2><a href="/metrics">Explore metrics →</a></div>
+      <section class="liveness" id="live-alerts" aria-label="Alerts and coverage"></section>
+    </div>
+    <section id="workflow-overview" class="health-section" aria-live="polite"></section>
+    <section id="top-down-overview" class="health-section" aria-live="polite"></section>
   </div>
   <div id="agents" class="hidden">
     <div id="agents-content"></div>
@@ -121,6 +134,7 @@
 
 <script src="pages/charts.js"></script>
 <script src="pages/metrics.js"></script>
+<script src="pages/operations.js"></script>
 <script src="pages/live.js"></script>
 <script src="pages/sessions.js"></script>
 <script src="pages/agents.js"></script>

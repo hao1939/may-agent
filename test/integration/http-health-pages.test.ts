@@ -1098,6 +1098,18 @@ describe("served workflow and metric health pages", () => {
         expect(await page.$("#liveness-panel .timeline-bar.kind-workflow.blocked")).not.toBeNull();
         expect(await page.$("#liveness-panel .timeline-pin.kind-human")).not.toBeNull();
         expect(await page.$("#liveness-panel .timeline-alert-rail")).not.toBeNull();
+        const order = await page.$$eval("#ops-decisions, #activity-timeline, #overview-tasks, #live-alerts", nodes =>
+          nodes.map(node => node.id));
+        expect(order).toEqual(["ops-decisions", "activity-timeline", "overview-tasks", "live-alerts"]);
+        await page.focus("#activity-timeline .timeline-bar.kind-codex.running");
+        await page.waitForSelector(".timeline-caption[data-detail]");
+        const workflowFilter = '#activity-timeline button[title="Hide Workflow"]';
+        await page.click(workflowFilter);
+        await page.waitForSelector('#activity-timeline button[title="Show Workflow"][aria-pressed="false"]');
+        expect(await page.$("#activity-timeline .timeline-bar.kind-workflow")).toBeNull();
+        expect(await page.$("#activity-timeline .timeline-bar.kind-codex")).not.toBeNull();
+        await page.click('#activity-timeline button[title="Show Workflow"]');
+        await page.waitForSelector("#activity-timeline .timeline-bar.kind-workflow.blocked");
         // R-01 & unified alert strip: rendered once on Overview (in #liveness-panel, not duplicated in #top-down-overview).
         expect(
           await page.$eval('#top-down-overview [data-host-summary] a.breach-badge', (el) => el.getAttribute("href")),
