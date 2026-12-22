@@ -236,6 +236,52 @@ describe("HTTP human Task reads and board", () => {
     await notificationBarrier(page);
   }
 
+  test.skipIf(skipBrowser)("Overview separates decisions from attention and follows exact Task updates without losing drafts", async () => {
+    await installApps("alpha");
+    task("human/one", 1, "waiting");
+    task("old-work", 2, "attention", "archive");
+    for (let i = 3; i < 15; i++) task(`worker/${i}`, i, "attention");
+    db.prepare(`UPDATE app_tasks SET resource_json=json_set(resource_json, '$.status.conditionIds', json('["choice"]'),
+      '$.status.reviewAt', ?, '$.status.facts', json_array(?)) WHERE task_id='human/one'`).run(Date.now() + 3600000, "long".repeat(300));
+    db.prepare("INSERT INTO app_task_conditions VALUES ('alpha','choice','unknown',?)").run(JSON.stringify({
+      metadata: { id: "choice", generation: 1, resourceVersion: 1 },
+      spec: { owner: "human", subject: "task:human/one", type: "human.decision", expected: true, requestedAction: "Confirm the destination" },
+      status: { state: "unknown", observedGeneration: 1 },
+    }));
+    db.exec("INSERT INTO app_task_condition_routes VALUES ('alpha','human/one','choice')");
+    const browser = await puppeteer.launch({ executablePath: chrome!, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    try {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(5000);
+      await page.goto(base, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#ops-decisions .ops-question");
+      expect(await page.$$eval("#ops-decisions .ops-question", nodes => nodes.map(n => n.textContent))).toEqual([
+        expect.stringContaining("Confirm the destination"),
+      ]);
+      expect(await page.$eval("#overview-tasks .ops-away", el => el.textContent)).toContain("old-work");
+      await notificationBarrier(page);
+      task("wake-only", 21, "waiting");
+      for (const listener of listeners) listener({ type: "project.task.reconciled", data: { appId: "alpha", taskId: "wake-only" } });
+      await page.waitForFunction(() => document.querySelector("#overview-tasks")?.textContent?.includes("wake-only"));
+      await page.click("#ops-decisions .ops-question");
+      await page.waitForSelector("#kanban-steer-text");
+      expect(new URL(page.url()).searchParams.get("task")).toBe("human/one");
+      expect(await page.$eval("#task-detail-drawer", el => el.textContent)).toContain("Next review");
+      for (const width of [390, 768, 1440]) {
+        await page.setViewport({ width, height: 900 });
+        expect(await page.$eval("#task-detail-drawer", el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      }
+      await notificationBarrier(page);
+      await page.type("#kanban-steer-text", "Unsent feedback");
+      db.exec(`UPDATE app_tasks SET resource_json=json_set(resource_json,'$.status.summary','New observation') WHERE task_id='human/one'`);
+      for (const listener of listeners) listener({ type: "project.task.reconciled", data: { appId: "alpha", taskId: "human/one" } });
+      await page.waitForFunction(() => document.querySelector(".kanban-board")?.textContent?.includes("New observation"));
+      await page.waitForFunction(() => document.querySelector("#detail-read-status")?.textContent?.includes("New data"));
+      expect(await page.$eval("#kanban-steer-text", el => (el as HTMLTextAreaElement).value)).toBe("Unsent feedback");
+      expect(published).toHaveLength(0);
+    } finally { await browser.close(); }
+  }, 20000);
+
   test.skipIf(skipBrowser)("Overview refreshes its retained panels on lifecycle changes and after missed events during reconnect", async () => {
     const browser = await puppeteer.launch({ executablePath: chrome!, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
     try {

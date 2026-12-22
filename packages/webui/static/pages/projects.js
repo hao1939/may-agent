@@ -113,9 +113,10 @@ async function loadProjects() {
       showHidden;
 
     const totalOpenTasks = loadedApps.reduce((s, a) => s + (a.openTasks ?? a.activeTasks ?? 0), 0);
+    const totalIdle = loadedApps.reduce((sum, app) => sum + (app.idleTasks ?? 0), 0);
     let html = `<div class="agents-toolbar">
       <div>
-        <h2 style="margin:0;font-size:18px">Apps &amp; Projects <span class="health-note" style="font-weight:400">(${loadedApps.length} Loaded Apps · ${totalOpenTasks} open Tasks)</span></h2>
+        <h2 style="margin:0;font-size:18px">Apps &amp; Projects <span class="health-note" style="font-weight:400">${appResult.status === 'fulfilled' ? `(${loadedApps.length} Loaded Apps · ${totalOpenTasks} open Tasks, including ${totalIdle} idle)` : '(App counts unavailable)'}</span></h2>
         <p class="health-note" style="margin:2px 0 0">Loaded Apps own live Task reconciliation, Conditions, and observers. Saved project files record design-time project intent.</p>
       </div>
       <button class="td-window-btn" onclick="loadProjects()">↻ Refresh</button>
@@ -200,12 +201,12 @@ async function showProjectDetail(path, initialTab, explicitAppId) {
       if (r.ok && !body.error) {
         detail = { ...body, explicitAppId, app: { ...(body.app || {}), appId: explicitAppId, appDirName } };
       } else {
-        detail = { name: appDirName, owner: '', status: 'loaded-app', explicitAppId, app: { appId: explicitAppId, appDirName, hasUi: false } };
+        detail = { name: appDirName, owner: '', explicitAppId, app: { appId: explicitAppId, appDirName, hasUi: false } };
       }
       _currentProjectDetail = detail;
     } else if (r.status === 404 && initialTab === 'tasks' && /^projects\/.+\.app$/.test(path)) {
       const appId = path.slice('projects/'.length).replace(/\.app$/, '');
-      detail = { name: `${appId}.app`, owner: '', status: 'loaded-app', app: { appId, appDirName: `${appId}.app`, hasUi: false } };
+      detail = { name: `${appId}.app`, owner: '', app: { appId, appDirName: `${appId}.app`, hasUi: false } };
       _currentProjectDetail = detail;
     } else {
       if (!r.ok || body.error) throw new Error(body.error || `HTTP ${r.status}`);
@@ -221,12 +222,14 @@ async function showProjectDetail(path, initialTab, explicitAppId) {
   // Fetch Loaded App live summary in best-effort mode when this path corresponds to an App.
   const resolvedAppId = explicitAppId || detail.app?.appId || null;
   let loadedAppInfo = null;
+  let catalogAvailable = false;
   if (resolvedAppId) {
     try {
       const appsRes = await fetch('/api/apps');
       if (appsRes.ok) {
         const appsList = await appsRes.json();
-        if (Array.isArray(appsList)) loadedAppInfo = appsList.find(a => a.id === resolvedAppId) || null;
+        catalogAvailable = Array.isArray(appsList);
+        if (catalogAvailable) loadedAppInfo = appsList.find(a => a.id === resolvedAppId) || null;
       }
     } catch { /* Best-effort App metadata. */ }
     if (loadVersion !== projectLoadVersion) return;
@@ -257,6 +260,8 @@ async function showProjectDetail(path, initialTab, explicitAppId) {
     if (loadedAppInfo.attentionTasks > 0) html += `<span class="app-task-pill attn">⚠ ${loadedAppInfo.attentionTasks} needs review</span>`;
     if (loadedAppInfo.waitingTasks > 0) html += `<span class="app-task-pill wait">${loadedAppInfo.waitingTasks} waiting</span>`;
     if (loadedAppInfo.idleTasks > 0) html += `<span class="app-task-pill muted">${loadedAppInfo.idleTasks} idle</span>`;
+  } else if (resolvedAppId) {
+    html += `<span class="health-warning">${catalogAvailable ? 'App not loaded · retained work' : 'App status unavailable'}</span>`;
   } else {
     html += `<span style="color:${statusColor};font-size:11px;text-transform:uppercase;font-weight:600;letter-spacing:0.05em;background:var(--bg);padding:2px 8px;border:1px solid ${statusColor};border-radius:10px">Saved project status: ${esc(detail.status || 'unknown')}</span>`;
   }
@@ -391,6 +396,7 @@ function switchProjectTab(btn, tab) {
   const explicitAppId = _currentProjectDetail?.explicitAppId || null;
   if (tab === 'kanban') history.replaceState({}, '', projectRouteFor(_projectDetailPath, 'tasks', explicitAppId));
   else if (location.pathname.endsWith('/tasks')) history.replaceState({}, '', projectRouteFor(_projectDetailPath, null, explicitAppId));
+  if (tab !== 'kanban') setRealtimeEnabled(false);
   loadProjectTab(tab);
 }
 
@@ -421,7 +427,7 @@ async function loadProjectTab(tab) {
       for (const s of rows) {
         const sessionIdArg = jsStringAttr(s.sessionId);
         const sessionHref = attrEsc('/sessions/' + encodeURIComponent(s.sessionId || ''));
-        h += `<tr style="border-bottom:1px solid var(--border);cursor:pointer" onclick="navigateToSession(${sessionIdArg})" title="Open interactive session">`;
+        h += `<tr style="border-bottom:1px solid var(--border);cursor:pointer" onclick="navigateToSession(${sessionIdArg})" title="Inspect session">`;
         h += `<td style="padding:6px;font-family:monospace;font-size:11px">${esc((s.sessionId||'').slice(-12))}</td>`;
         h += `<td>${esc(s.agent||'')}</td>`;
         h += `<td>${esc(s.status||'')}</td>`;

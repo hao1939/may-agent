@@ -25,11 +25,11 @@ function projectTaskFormatTime(value) {
 
 function projectTaskCard(task) {
   const search = [task.taskId, task.ref, task.outcome, task.summary].filter(Boolean).join(" ").toLowerCase();
-  return `<button class="kanban-card" data-task-search="${attrEsc(search)}" onclick="showTaskDetail(${jsStringAttr(task.taskId)})">
+  return `<button class="kanban-card" data-ref="${attrEsc(task.ref)}" data-task-search="${attrEsc(search)}" onclick="showTaskDetail(${jsStringAttr(task.taskId)})">
     <span class="task-id">${esc(task.ref)} · ${esc(task.taskId)}</span>
     <span class="task-goal">${esc(task.outcome)}</span>
     <span class="task-reason">${esc(task.summary || task.statusDetail || "No current observation")}</span>
-    <span class="task-output">${esc(projectTaskFormatTime(task.updatedAt))} · ${task.humanAction ? "needs you" : "no action from you"}</span>
+    <span class="task-output">${esc(projectTaskFormatTime(task.updatedAt))} · ${task.humanAction ? "needs you" : "no human request"}</span>
   </button>`;
 }
 
@@ -42,11 +42,53 @@ function projectTaskSetSelection(taskId) {
 
 function projectTaskBoardIsCurrent(board) {
   return (
+    currentTab === "projects" &&
     projectTaskBoard === board &&
     board.el.isConnected &&
     board.el.dataset.projectTab === "kanban" &&
     _projectDetailPath === board.path
   );
+}
+
+function scheduleBoardRefresh(appId) {
+  const board = projectTaskBoard;
+  if (!board || !projectTaskBoardIsCurrent(board) || (appId && appId !== board.appId) || board.timer) return;
+  board.timer = setTimeout(async () => {
+    board.timer = null;
+    if (!projectTaskBoardIsCurrent(board)) return;
+    const status = board.el.querySelector("#board-read-status");
+    if (!status) return;
+    const read = {};
+    board.pageRead = read;
+    try {
+      const page = await projectTaskRead("/api/tasks", board.query);
+      if (!projectTaskBoardIsCurrent(board) || board.pageRead !== read) return;
+      if (!Array.isArray(page.items)) throw new Error("Invalid Task page");
+      board.nextCursor = page.nextCursor;
+      board.el.querySelector("#project-tasks-next").disabled = !page.nextCursor;
+      const lanes = board.el.querySelector(".kanban-board");
+      const focused = lanes.contains(document.activeElement) ? document.activeElement.dataset.ref : null;
+      lanes.innerHTML = taskLanes(page.items);
+      filterProjectTasks(board.el.querySelector("#project-task-filter").value);
+      if (focused) lanes.querySelector(`[data-ref="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+      status.textContent = boardReadStatus(board, page.items.length);
+      if (board.selected) await showTaskDetail(board.selected, false, true);
+    } catch (error) {
+      if (board.pageRead === read) status.textContent = `Showing previous page. Refresh failed: ${error.message}`;
+    }
+  }, 500);
+}
+
+function taskLanes(items) {
+  return TASK_SECTIONS.map(s => {
+    const tasks = items.filter(t => t.status === s.id);
+    return tasks.length ? `<section class="kanban-lane"><header><span>${s.label}</span><b>${tasks.length}</b></header>
+      <div class="kanban-lane-body">${tasks.map(projectTaskCard).join("")}</div></section>` : "";
+  }).join("") || '<div class="empty-state">No Tasks in this page/filter.</div>';
+}
+
+function boardReadStatus(board, count) {
+  return `Page ${board.page} · ${count} Tasks · newest changes first. Counts and text filtering apply to this page only. Read ${new Date().toLocaleTimeString()}`;
 }
 
 async function projectTaskRead(path, params) {
@@ -75,13 +117,15 @@ async function renderProjectKanban(el, options = {}) {
   }
   el.innerHTML = '<div class="empty-state">Loading Tasks…</div>';
   try {
-    const page = await projectTaskRead("/api/tasks", {
+    board.query = {
       appId: board.appId,
       limit: String(PROJECT_TASK_PAGE_SIZE),
       includeDone: String(board.includeDone),
       ...(board.status ? { status: board.status } : {}),
       ...(options.cursor ? { cursor: options.cursor } : {}),
-    });
+    };
+    setRealtimeEnabled(true);
+    const page = await projectTaskRead("/api/tasks", board.query);
     if (!projectTaskBoardIsCurrent(board)) return;
     if (!Array.isArray(page.items)) throw new Error("Invalid Task page");
     board.nextCursor = page.nextCursor;
@@ -89,7 +133,7 @@ async function renderProjectKanban(el, options = {}) {
     el.innerHTML = `<div class="kanban-shell">
       <div class="readout-panel readout-compact-panel task-board-controls">
         <h3>${esc(board.appId)} Tasks</h3>
-        <p>Page ${board.page} · ${page.items.length} Tasks · newest changes first. Counts and text filtering apply to this page only.</p>
+        <p id="board-read-status">${esc(boardReadStatus(board, page.items.length))}</p>
         <p class="task-reason">Idle means no work is runnable; the owner retains a specific responsibility or closes the assignment. Open a Task for its full goal, Conditions, dependencies, and history.</p>
         <label>State <select id="project-task-status" onchange="reloadProjectTasks()">
           <option value="">All states</option>${TASK_SECTIONS.map((s) => `<option value="${s.id}"${s.id === board.status ? " selected" : ""}>${s.label}</option>`).join("")}
@@ -100,14 +144,7 @@ async function renderProjectKanban(el, options = {}) {
         <label for="project-task-filter">Filter this page</label>
         <input id="project-task-filter" type="search" placeholder="goal, Task ID, reference, summary" oninput="filterProjectTasks(this.value)">
       </div>
-      <div class="kanban-board">${
-        TASK_SECTIONS.filter((s) => page.items.some((t) => t.status === s.id))
-          .map((s) => {
-            const tasks = page.items.filter((t) => t.status === s.id);
-            return `<section class="kanban-lane"><header><span>${s.label}</span><b>${tasks.length}</b></header><div class="kanban-lane-body">${tasks.map(projectTaskCard).join("")}</div></section>`;
-          })
-          .join("") || '<div class="empty-state">No Tasks in this page/filter.</div>'
-      }</div>
+      <div class="kanban-board">${taskLanes(page.items)}</div>
       <div id="task-detail-drawer" class="task-detail-drawer hidden"></div>
     </div>`;
     const selected = new URLSearchParams(location.search).get("task");
@@ -164,18 +201,45 @@ function projectTaskConditionHtml({ condition, id }) {
     <pre>${esc(JSON.stringify(condition.spec, null, 2))}</pre></li>`;
 }
 
+function taskContinuity(task) {
+  const obligations = task.currentObligations;
+  const waits = obligations?.inputWaits;
+  const stop = task.retryExhausted;
+  const stopped = task.diagnostics?.attempts?.find(a => a.id === stop?.attemptId);
+  const next = obligations?.reviewAt;
+  return `${stop ? `<div class="task-signal"><b>Automatic execution stopped</b>
+    <p>${esc(stopped?.failureReason || "Retry allowance exhausted")} · ${esc(healthTime(Date.parse(stop.exhaustedAt)))}</p>
+    <small>Execution stopped without settling the outstanding work.</small></div>` : ""}
+    ${next ? `<div class="task-signal"><b>Next review</b> · ${esc(healthTime(next))}</div>` : ""}
+    ${task.recurrence?.nextRunAt ? `<p>Next scheduled run · ${esc(healthTime(Date.parse(task.recurrence.nextRunAt)))}</p>` : ""}
+    ${obligations?.available === false ? '<p class="health-warning">Outstanding input evidence unavailable.</p>' : ""}
+    ${waits?.items?.length ? `<details class="task-signal"><summary>Outstanding inputs · ${waits.items.length}${waits.truncated ? "+" : ""}</summary>
+      <ul>${waits.items.map(wait => {
+        const input = wait.correlation?.input;
+        return `<li>${input?.available ? esc(input.kind) + " · " + esc(input.status) : "Input detail unavailable"}
+          ${wait.pending ? " · pending" : ""}${wait.reviewAt ? ` · review ${esc(healthTime(wait.reviewAt))}` : ""}
+          · ${esc(wait.conditionCount)} Conditions<small>${esc(wait.key)}</small></li>`;
+      }).join("")}</ul></details>` : ""}`;
+}
+
 function projectTaskDetailHtml(task) {
   const d = task.diagnostics;
+  const caller = task.requestedBy?.taskId ? task.requestedBy : task.creator;
   const field = (label, value) => `<div><b>${esc(label)}</b><span>${esc(value ?? "unknown")}</span></div>`;
-  return `<div class="task-detail-head"><div class="task-detail-id">${esc(task.appId)} / ${esc(task.taskId)} · ${esc(task.ref)}</div><button onclick="closeTaskDetail()">Close</button></div>
+  return `<div class="task-detail-head"><div><strong>${esc(task.appId)} · ${esc(task.ref)}</strong> · Owner: ${esc(task.agent || d?.owner || "not recorded")}
+    <div class="task-detail-id">${esc(task.taskId)}</div></div><button onclick="closeTaskDetail()">Close</button></div>
+    <div id="detail-read-status" role="status" class="health-note">Read ${esc(new Date().toLocaleTimeString())}</div>
+    ${task.humanAction ? `<div class="task-signal needs-human"><b>Needs you</b><p>${esc(task.humanAction.requestedAction)}</p>
+      ${task.humanAction.task ? `<a href="${attrEsc(taskBoardHref(task.humanAction.task.appId, task.humanAction.task.taskId))}">Open decision owner · ${esc(task.humanAction.task.ref)}</a>`
+        : `<small>Use <code>/task ${esc(task.ref)}</code> in Console or the original Telegram card to respond. Task feedback is not approval.</small>`}</div>` : ""}
     <h4>Goal</h4><p>${esc(task.outcome)}</p>
     <h4>State</h4><p>${esc(task.status)} · ${esc(task.statusDetail)}</p>
+    ${taskContinuity(task)}
     ${task.progress ? `<h4>Current progress</h4><p>${esc(task.progress.stage)} · ${esc(task.progress.message || "")} · ${esc(projectTaskFormatTime(task.progress.updatedAt))}</p>` : ""}
     ${task.summary ? `<h4>Current observation</h4><p>${esc(task.summary)}</p>` : ""}
     ${task.response ? `<h4>Result</h4><pre>${esc(task.response)}</pre>` : ""}
     ${projectTaskList("Expected result", task.acceptance)}
-    <h4>You</h4><p>${esc(task.humanAction?.requestedAction || "Nothing needed right now.")}</p>
-    ${task.humanAction?.task ? `<p>Action belongs to ${esc(task.humanAction.task.appId)} / ${esc(task.humanAction.task.taskId)} · ${esc(task.humanAction.task.ref)}</p>` : ""}
+    ${!task.humanAction && !task.terminal ? "<p>No human decision requested.</p>" : ""}
     ${projectTaskList(
       "Waiting on",
       task.waitingOn?.map((w) =>
@@ -184,7 +248,9 @@ function projectTaskDetailHtml(task) {
           : `${w.appId}${w.taskId ? ` / ${w.taskId}` : ""}: ${w.status}`,
       ),
     )}
-    ${task.requestedBy ? `<h4>Requested by</h4><p>${esc(task.requestedBy.appId)} / ${esc(task.requestedBy.taskId)} · ${esc(task.requestedBy.outcome)}</p>` : ""}
+    ${caller?.taskId ? `<h4>Requested by</h4>
+      <a href="${attrEsc(taskBoardHref(caller.appId, caller.taskId))}">${esc(caller.appId)} / ${esc(caller.taskId)}</a>
+      ${task.requestedBy?.outcome ? `<p>${esc(task.requestedBy.outcome)}</p>` : ""}` : ""}
     <div class="task-detail-grid">
       ${field("Generation", `${d?.observedGeneration ?? "—"} observed / ${task.generation} desired`)}
       ${field("Resource version", task.resourceVersion)}${field("Updated", projectTaskFormatTime(task.updatedAt))}
@@ -197,6 +263,11 @@ function projectTaskDetailHtml(task) {
     ${d?.conditionsTruncated ? "<p>Only the first 100 Conditions are shown.</p>" : ""}
     ${d?.dependencies.length ? `<h4>Dependencies</h4><ul>${d.dependencies.map((dep) => `<li>${["missing", "group"].includes(dep.status) ? esc(dep.id) : `<button onclick="showTaskDetail(${jsStringAttr(dep.id)})">${esc(dep.id)}</button>`} · ${esc(dep.status)}</li>`).join("")}</ul>` : ""}
     ${d?.dependenciesTruncated ? "<p>Only the first 100 dependencies are shown.</p>" : ""}
+    ${d?.attempts?.length ? `<details class="task-signal"><summary>Execution attempts · ${esc(d.attemptCount)}</summary>
+      <ul>${d.attempts.map(a => `<li>${esc(healthTime(Date.parse(a.startedAt)))} · ${esc(a.state)}
+        ${a.acceptedResultState ? ` · accepted result: ${esc(a.acceptedResultState)}` : ""}${a.failureReason ? ` · ${esc(a.failureReason)}` : ""}
+        <small>${esc(a.summary)}</small></li>`).join("")}</ul>
+      ${d.attemptsTruncated ? '<small>Newest retained attempts shown.</small>' : ''}</details>` : ""}
     <h4>Recent reconciliation history</h4><p class="task-reason">Historical facts, including older generations/attempts; not the current Task state.</p>
     ${task.historyError ? `<p>History unavailable: ${esc(task.historyError)}</p>` : projectTaskHistoryHtml(task.history)}
     ${task.historyTruncated ? "<p>Only the newest 20 records are shown.</p>" : ""}
@@ -209,26 +280,44 @@ function projectTaskHistoryHtml(history) {
     : "<p>No task-linked records retained.</p>";
 }
 
-async function showTaskDetail(taskId, updateUrl = true) {
+async function showTaskDetail(taskId, updateUrl = true, background = false) {
   const board = projectTaskBoard;
   const drawer = document.getElementById("task-detail-drawer");
   if (!board || !drawer || !taskId || !projectTaskBoardIsCurrent(board)) return;
   const read = {};
   board.detailRead = read;
-  board.task = null;
-  drawer.classList.remove("hidden");
-  drawer.innerHTML = '<button onclick="closeTaskDetail()">Close</button><p>Loading Task…</p>';
+  board.selected = taskId;
+  if (!background) {
+    syncRealtimeSubscriptions();
+    board.task = null;
+    drawer.classList.remove("hidden");
+    drawer.innerHTML = '<button onclick="closeTaskDetail()">Close</button><p>Loading Task…</p>';
+    drawer.scrollIntoView({ block: "nearest" });
+  }
   if (updateUrl) projectTaskSetSelection(taskId);
-  drawer.scrollIntoView({ block: "nearest" });
   const current = () => projectTaskBoardIsCurrent(board) && board.detailRead === read && drawer.isConnected;
   try {
     const task = await projectTaskRead("/api/task", { appId: board.appId, taskId });
     if (!current()) return;
     if (task.appId !== board.appId || task.taskId !== taskId) throw new Error("Task identity mismatch");
+    const previous = drawer.querySelector("#detail-read-status");
+    if (background && previous) {
+      if (JSON.stringify(board.task) === JSON.stringify(task)) {
+        previous.textContent = `Read ${new Date().toLocaleTimeString()}`;
+        return;
+      }
+      const draft = drawer.querySelector("textarea");
+      if (draft?.value || draft?.disabled || drawer.contains(document.activeElement) || drawer.querySelector("#kanban-steer-status")?.textContent) {
+        previous.textContent = "New data available. Copy any unsent feedback before refreshing.";
+        return;
+      }
+    }
     drawer.innerHTML = projectTaskDetailHtml(task);
     board.task = task;
   } catch (error) {
-    if (current())
+    if (current() && background && drawer.querySelector("#detail-read-status")) {
+      drawer.querySelector("#detail-read-status").textContent = `Showing previous detail. Refresh failed: ${error.message}`;
+    } else if (current())
       drawer.innerHTML = `<button onclick="closeTaskDetail()">Close</button><p>Task read unavailable: ${esc(error.message)}</p>`;
   }
 }
@@ -237,6 +326,8 @@ function closeTaskDetail() {
   if (projectTaskBoard) {
     projectTaskBoard.detailRead = null;
     projectTaskBoard.task = null;
+    projectTaskBoard.selected = null;
+    syncRealtimeSubscriptions();
   }
   document.getElementById("task-detail-drawer")?.classList.add("hidden");
   projectTaskSetSelection("");

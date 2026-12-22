@@ -57,15 +57,32 @@ function syncRealtimeSubscriptions() {
   const conversation = isMayConversation();
   const sessions = currentTab === 'live' || conversation ? ['*']
     : currentTab === 'sessions' && currentRouteParams.id ? [currentRouteParams.id] : [];
+  const board = currentTab === 'projects' && projectTaskBoard && projectTaskBoardIsCurrent(projectTaskBoard)
+    ? projectTaskBoard : null;
   ws.send(JSON.stringify({ type: 'subscribe', sessions,
+    ...(board ? { taskApps: [board.appId] } : {}),
+    ...(board?.selected ? { task: { appId: board.appId, taskId: board.selected } } : {}),
     conversations: conversation ? [humanInterface.conversationId] : [] }));
+}
+
+function showConnection(connected) {
+  const indicator = document.getElementById('ops-connection');
+  if (!indicator) return;
+  indicator.dataset.ok = String(connected);
+  indicator.textContent = connected ? 'Live updates' : 'Reconnecting…';
 }
 
 function setRealtimeEnabled(enabled) {
   realtimeEnabled = !!enabled;
+  if (currentTab === 'projects') {
+    clearInterval(wsPollTimer);
+    wsPollTimer = null;
+  }
   clearTimeout(wsReconnectTimer);
   wsReconnectTimer = null;
   if (realtimeEnabled) {
+    if (ws?.readyState !== WebSocket.OPEN) showConnection(false);
+    else if (currentTab !== 'projects' && !wsPollTimer) wsPollTimer = setInterval(refreshSessionStatus, 15000);
     connectWs();
     syncRealtimeSubscriptions();
     return;
@@ -93,18 +110,21 @@ function connectWs() {
   socket.onopen = () => {
     if (ws !== socket) return socket.close();
     status.textContent = 'Connected';
+    showConnection(true);
     syncRealtimeSubscriptions();
     if (isMayConversation()) {
       void refreshMayConversation();
     } else {
       if (currentTab === 'live') scheduleLivenessRefresh();
+      else if (currentTab === 'projects') scheduleBoardRefresh();
       else if (currentTab === 'sessions' && currentRouteParams.id) void loadSessionDetail(currentRouteParams.id);
     }
     // Poll for active sessions periodically
-    const pollSessions = refreshSessionStatus;
-    pollSessions();
-    clearInterval(wsPollTimer);
-    wsPollTimer = setInterval(pollSessions, 15000);
+    if (currentTab !== 'projects') {
+      refreshSessionStatus();
+      clearInterval(wsPollTimer);
+      wsPollTimer = setInterval(refreshSessionStatus, 15000);
+    }
   };
   socket.onclose = () => {
     if (ws !== socket) return;
@@ -114,6 +134,7 @@ function connectWs() {
     wsPollTimer = null;
     if (!realtimeEnabled) return;
     status.textContent = 'Disconnected — reconnecting...';
+    showConnection(false);
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = setTimeout(connectWs, 3000);
   };
@@ -154,9 +175,20 @@ function connectWs() {
             syncRealtimeSubscriptions();
             refreshSessionStatus();
             if (isMayConversation()) void refreshMayConversation();
+            else if (currentTab === 'projects') scheduleBoardRefresh();
             else if (currentTab === 'sessions' && currentRouteParams.id) void loadSessionDetail(currentRouteParams.id);
             scheduleLivenessRefresh();
           }
+          break;
+        case 'app_task_updated':
+          if (currentTab === 'projects') scheduleBoardRefresh(data.appId);
+          break;
+        case 'project_task_reconciled':
+        case 'project_task_reconcile_started':
+        case 'app_task_cancelled':
+        case 'app_task_reopened':
+        case 'runtime_reload_finished':
+          if (currentTab === 'live') scheduleOperationsRefresh();
           break;
         case 'session_start':
         case 'session_end':

@@ -29,6 +29,13 @@ The handler factory takes only the existing daemon-read and JSON-response
 functions. Server startup and route selection stay in `server.ts`; the read
 module opens no database or socket and performs no Task transitions.
 
+The Overview reads `humanActionOnly=true&allApps=true` separately from
+the current Task page. Loaded App counts exclude retained work from unloaded
+Apps; the all-App lists keep it available for inspection. A missing catalog
+is not an empty catalog. Task details distinguish per-input obligations,
+review deadlines, execution stops and accepted results. Inspection does not
+publish events or grant approval authority.
+
 `task-transcript.ts` supplies `/api/task/transcript?appId=...&taskId=...`.
 It resolves the current Task through `task.get` and checks the exact App, Task
 and generation against the executor's existing `codex-goal-bindings.json`.
@@ -142,7 +149,8 @@ at selection time and are restored on connection, without waiting for history.
 Entering another agent's chat clears the previous binding while its default
 thread loads; input during that read addresses the selected agent.
 One route-based subscription owner serves every realtime consumer: Overview
-receives global lifecycle events, session inspection/direct bound chat receives
+receives global lifecycle events, Task boards subscribe to their App and
+selected Task, session inspection/direct bound chat receives
 its exact session, and unbound direct-agent chat subscribes to no sessions.
 Only generic Sessions chat uses the configured interface-agent `chat` alias.
 May's Conversation retains global diagnostics and its configured Conversation
