@@ -778,6 +778,86 @@ test("ordinary Task publishes before failure, reuses the publication after resta
   }
 });
 
+test("a lost reply acknowledgment survives restart without consuming a sibling's timed obligation", async () => {
+  const due = Date.now() + 3_600_000;
+  const answer: TaskCommunication = {
+    id: "verified-repair", inputId: "repair", message: "Restart replay delivered one reply.",
+    requestUpdates: [{ id: "repair-request", expectedRevision: 0, scope: "Verify reply delivery", disposition: "open" }],
+  };
+  let interrupt = true;
+  let replayId: string | undefined;
+  const f = await fixture(async (attempt) => {
+    if (attempt.events.inputs?.some(input => input.id === "repair")) {
+      const receipt = await attempt.apply({ communication: [answer] });
+      if (interrupt) {
+        interrupt = false;
+        throw new Error("Interrupted after publication, before consuming the receipt");
+      }
+      replayId = receipt.communication?.[0]?.messageId;
+      return {
+        state: "converged", inputKeys: ["task:repair"], summary: "Repair verified", facts: ["replay:one"],
+        communication: [{ id: "settle-repair", inputId: "repair", replyId: answer.id, requestUpdates: [
+          { id: "repair-request", expectedRevision: 1, disposition: "fulfilled", reason: "Reply verified" },
+        ] }],
+      };
+    }
+    if (Date.now() < due) {
+      return {
+        state: "waiting", inputKeys: ["task:training"], summary: "Awaiting training evidence", facts: [], reviewAt: due,
+        communication: [{ id: "accept-training", inputId: "training", requestUpdates: [
+          { id: "training-request", expectedRevision: 0, scope: "Evaluate training", disposition: "open" },
+        ] }],
+      };
+    }
+    return {
+      state: "converged", inputKeys: ["task:training"], summary: "Training verified", facts: ["training:verified"],
+      communication: [{ id: "finish-training", inputId: "training", message: "Training verified.", requestUpdates: [
+        { id: "training-request", expectedRevision: 1, disposition: "fulfilled", reason: "Training verified" },
+      ] }],
+    };
+  });
+  const replies = () => listAppConversationMessages(f.db, "sample", "discussion")
+    .filter(m => m.author.kind === "agent").map(({ replyTo, text }) => ({ replyTo, text }));
+  const repairReply = { replyTo: "repair", text: answer.message };
+  try {
+    f.admit("training");
+    await f.run();
+    f.admit("repair", "message", "discussion", 2);
+    await f.run();
+    expect(f.store.readTask("work")?.status.executionFailures).toBe(1);
+    expect(replies()).toEqual([repairReply]);
+    expect(f.inbox.host.get("repair")?.status).toBe("handling");
+    expect(readConversationRequest(f.db, "sample", "discussion", "repair-request")?.status).toBe("open");
+    const published = listAppConversationMessages(f.db, "sample", "discussion").find(m => m.replyTo === "repair")!;
+    const retryAt = f.store.readTask("work")!.status.executionRetryAt!;
+    expect(retryAt).toBeLessThan(due);
+
+    await f.reopen();
+    setSystemTime(retryAt + 1);
+    await f.run();
+    await f.inbox.host.refreshTaskResults("sample", "work");
+    expect(replayId).toMatch(/^task-message:/);
+    expect(replayId).toBe(published.id);
+    expect(f.inbox.host.get("repair")?.status).toBe("done");
+    expect(readConversationRequest(f.db, "sample", "discussion", "repair-request")?.status).toBe("closed");
+    expect(f.inbox.host.get("training")?.status).toBe("handling");
+    expect(readConversationRequest(f.db, "sample", "discussion", "training-request")?.status).toBe("open");
+    expect(f.store.readTask("work")?.status.inputWaits?.["task:training"]?.reviewAt).toBe(due);
+    expect(replies()).toEqual([repairReply]);
+
+    await f.reopen();
+    setSystemTime(due + 1);
+    await f.run();
+    await f.inbox.host.refreshTaskResults("sample", "work");
+    expect(f.inbox.host.get("training")?.status).toBe("done");
+    expect(readConversationRequest(f.db, "sample", "discussion", "training-request")?.status).toBe("closed");
+    expect(replies()).toEqual([repairReply, { replyTo: "training", text: "Training verified." }]);
+  } finally {
+    setSystemTime();
+    await f.close();
+  }
+});
+
 async function until(check: () => boolean) {
   const deadline = Date.now() + 4000;
   while (!check()) {
